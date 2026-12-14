@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -871,6 +872,20 @@ int run_sdl_frontend(Machine& machine) {
         }
     }
     if (machine.config().perf) std::printf("%s", perf().report().c_str());
+    // A diagnostic stop (--break, the --instr-log limit) ends the run here;
+    // the in-memory logs are written exactly as the headless path writes them.
+    if (!machine.config().trace_file.empty() && !machine.trace_history().empty()) {
+        std::ofstream out(machine.config().trace_file, std::ios::binary);
+        for (const auto& line : machine.trace_history()) out << line << "\n";
+        std::fprintf(stderr, "oldbox: wrote %s (%zu trace lines)\n",
+                     machine.config().trace_file.c_str(), machine.trace_history().size());
+    }
+    if (!machine.config().instr_log_path.empty() && !machine.instr_history().empty()) {
+        std::ofstream out(machine.config().instr_log_path, std::ios::binary);
+        for (const auto& line : machine.instr_history()) out << line << "\n";
+        std::fprintf(stderr, "oldbox: wrote %s (%zu instructions)\n",
+                     machine.config().instr_log_path.c_str(), machine.instr_history().size());
+    }
     if (st.audio) SDL_DestroyAudioStream(st.audio);
     if (st.texture) SDL_DestroyTexture(st.texture);
     if (st.renderer) SDL_DestroyRenderer(st.renderer);

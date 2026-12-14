@@ -20,6 +20,24 @@ u32 parse_hex(std::string_view s, std::string_view what) {
         throw Error("invalid hex " + std::string(what) + ": " + std::string(s));
     return v;
 }
+// CS[:IP][@SECONDS] for --break/--tracepoint.  The @SECONDS suffix arms the
+// point only after that many emulated seconds, so a reset vector that also
+// runs at power-on can be caught at a later pass.
+DebugBreakpoint parse_break_spec(std::string_view spec) {
+    DebugBreakpoint bp;
+    const std::size_t at = spec.find('@');
+    if (at != std::string_view::npos) {
+        bp.after = std::stod(std::string(spec.substr(at + 1)));
+        spec = spec.substr(0, at);
+    }
+    const std::size_t colon = spec.find(':');
+    bp.cs = parse_hex(spec.substr(0, colon), "breakpoint CS");
+    if (colon != std::string_view::npos) {
+        bp.ip = parse_hex(spec.substr(colon + 1), "breakpoint IP");
+        bp.has_ip = true;
+    }
+    return bp;
+}
 std::string next_arg(int& i, int argc, char** argv, std::string_view opt) {
     if (++i >= argc) throw Error("missing value for " + std::string(opt));
     return argv[i];
@@ -160,25 +178,12 @@ CommandLine parse_command_line(int argc, char** argv) {
         else if (a == "--trace-file") c.trace_file = need(a);
         else if (a == "--exc-trace") c.exc_trace = true;
         else if (a == "--exc-vector") c.exc_vectors.push_back(parse_u32(need(a), "exception vector"));
-        else if (a == "--break") {
-            std::string spec = need(a);
-            DebugBreakpoint bp;
-            // CS:IP@SECONDS arms the breakpoint only after SECONDS emulated
-            // seconds, so a reset vector that also runs at power-on can be
-            // caught at a later pass.
-            const std::size_t at = spec.find('@');
-            if (at != std::string::npos) {
-                bp.after = std::stod(spec.substr(at + 1));
-                spec = spec.substr(0, at);
-            }
-            const std::size_t colon = spec.find(':');
-            bp.cs = parse_hex(spec.substr(0, colon), "breakpoint CS");
-            if (colon != std::string::npos) {
-                bp.ip = parse_hex(spec.substr(colon + 1), "breakpoint IP");
-                bp.has_ip = true;
-            }
-            c.breakpoints.push_back(bp);
+        else if (a == "--break" || a == "--tracepoint") {
+            DebugBreakpoint bp = parse_break_spec(need(a));
+            // --break stops the machine; --tracepoint only logs the pass.
+            (a == "--break" ? c.breakpoints : c.tracepoints).push_back(bp);
         }
+        else if (a == "--instr-at") c.instr_at = parse_break_spec(need(a));
         else if (a == "--dump-phys") {
             const std::string spec = need(a);
             const std::size_t c1 = spec.find(':');
@@ -319,6 +324,9 @@ void print_usage(const char* argv0) {
         "  --exc-vector N         restrict --exc-trace to vector N (decimal/hex, repeatable)\n"
         "  --break CS[:IP][@T]    stop and dump state at CS:IP (or first entry into CS);\n"
         "                         @T arms it after T emulated seconds\n"
+        "  --tracepoint CS:IP[@T] log registers and the stack top each time CS:IP is\n"
+        "                         reached (repeatable) and keep running\n"
+        "  --instr-at CS:IP[@T]   start --instr-log on the first pass through CS:IP\n"
         "  --watch-phys LO:HI      log writes to a physical range with CS:IP\n"
         "  --watch-start N         start --watch-phys logging after N emulated seconds\n"
         "  --watch-cs SEL          only log writes made by this CS selector\n"

@@ -254,7 +254,8 @@ void Machine::apply_access_trace_config() {
 
 void Machine::refresh_cpu_trace_hook() {
     const bool needed = cfg_.trace || cfg_.trace_cs || !cfg_.breakpoints.empty() ||
-                        !cfg_.instr_log_path.empty() || std::getenv("OLDBOX_WATCH");
+                        !cfg_.tracepoints.empty() || !cfg_.instr_log_path.empty() ||
+                        std::getenv("OLDBOX_WATCH");
     if (needed && !cpu_trace_hook_installed_) install_cpu_trace_hook();
     else if (!needed && cpu_trace_hook_installed_) {
         cpu_.set_trace({});
@@ -268,7 +269,7 @@ void Machine::install_cpu_trace_hook() {
         // Bus uses this for its own debug watch.  It is one store pair per
         // instruction and only runs while one of the debug features is active.
         bus_.set_watch_pc(s.seg[1].selector, u16(s.eip));
-        const u32 cs_sel = s.seg[1].selector;
+        const u16 cs_sel = s.seg[1].selector;
         if ((cfg_.trace || cfg_.trace_cs) && (!cfg_.trace_cs || cs_sel == *cfg_.trace_cs)) {
             trace_history_.push_back(std::format(
                 "{:04x}:{:08x} op={:04x} ax={:04x} bx={:04x} cx={:04x} dx={:04x} "
@@ -283,7 +284,14 @@ void Machine::install_cpu_trace_hook() {
             // --instr-log: full-width register log of every instruction from
             // --trace-start on; --trace-limit bounds it and stops the machine
             // so that --save-state/--dump-phys capture that exact instant.
-            if (emulated_seconds() >= cfg_.access_trace.start) {
+            // --instr-at arms it on the first pass through CS:IP instead of on
+            // a clock time, which keeps the window tight for an event that is
+            // only roughly periodic.
+            if (cfg_.instr_at && !instr_armed_) {
+                if (breakpoint_matches(*cfg_.instr_at, cs_sel, s.eip, emulated_seconds())) instr_armed_ = true;
+            }
+            const bool armed = cfg_.instr_at ? instr_armed_ : emulated_seconds() >= cfg_.access_trace.start;
+            if (armed) {
                 const u64 limit = cfg_.access_trace.limit;
                 if (limit && instr_history_.size() >= limit) {
                     std::fprintf(stderr, "oldbox: --instr-log reached --trace-limit %llu at %.6f s\n",
@@ -308,7 +316,35 @@ void Machine::install_cpu_trace_hook() {
                 return;
             }
         }
+        // --tracepoint: the register line, the opcode bytes and the eight dwords at SS:ESP, then
+        // the guest continues.  A chain of them shows how a stack frame evolves
+        // through a routine without stopping the machine on the first hit.
+        for (const auto& tp : cfg_.tracepoints) {
+            if (!breakpoint_matches(tp, cs_sel, s.eip, emulated_seconds())) continue;
+            const u32 sp = (s.seg[2].flags & 0x40) ? s.gpr[4] : u16(s.gpr[4]);
+            const u32 stack = s.seg[2].base + sp;
+            std::fprintf(stderr, "TRACEPOINT t=%.6f %04x:%08x eax=%08x ebx=%08x ecx=%08x edx=%08x "
+                                 "esi=%08x edi=%08x ebp=%08x esp=%08x fl=%08x stack:",
+                         emulated_seconds(), unsigned(cs_sel), s.eip, s.gpr[0], s.gpr[3], s.gpr[1], s.gpr[2],
+                         s.gpr[6], s.gpr[7], s.gpr[5], s.gpr[4], s.eflags);
+            std::fprintf(stderr, " code=%s%s",
+                         debug_stack_dword(s.seg[1].base + s.eip).c_str(),
+                         debug_stack_dword(s.seg[1].base + s.eip + 4).c_str());
+            for (u32 i = 0; i < 8; ++i) std::fprintf(stderr, " %s", debug_stack_dword(stack + 4 * i).c_str());
+            std::fprintf(stderr, "\n");
+        }
     });
+}
+
+// One dword of a debug stack dump, read through the CPU's page tables: in
+// Windows 95's flat ring-0 code the linear stack address is not its physical
+// one, and a raw bus read only ever returned 0xFF bytes there.
+std::string Machine::debug_stack_dword(u32 linear) {
+    try {
+        return std::format("{:08x}", cpu_.read_linear32(linear));
+    } catch (const CpuException&) {
+        return "????????";
+    }
 }
 
 void Machine::save_state(const std::string& path) const { save_machine_state(*this, path); }
@@ -810,7 +846,7 @@ void Machine::debug_report(const char* reason, const CpuState& s) {
     const Segment& ss = s.seg[unsigned(SegReg::ss)];
     const u32 sp = (ss.flags & 0x40) ? s.gpr[4] : u16(s.gpr[4]);
     std::fprintf(stderr, "stack ss:sp=%04x:%08x bytes:", ss.selector, sp);
-    for (u32 i = 0; i < 16; ++i) std::fprintf(stderr, " %02x", bus_.read8(ss.base + sp + i));
+    for (u32 i = 0; i < 4; ++i) std::fprintf(stderr, " %s", debug_stack_dword(ss.base + sp + 4 * i).c_str());
     std::fprintf(stderr, "\n");
     std::fprintf(stderr, "pc ring (oldest -> newest):\n");
     const auto ring = cpu_.recent_pcs();

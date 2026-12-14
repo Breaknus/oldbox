@@ -125,6 +125,8 @@ struct SystemConfig {
     std::vector<u32> exc_vectors;                  // restrict --exc-trace to these vectors
     std::optional<u32> trace_cs;                   // keep a trace of one code selector
     std::vector<DebugBreakpoint> breakpoints;      // stop/dump on CS:IP or first CS entry
+    std::vector<DebugBreakpoint> tracepoints;      // log regs + stack top on CS:IP, keep running
+    std::optional<DebugBreakpoint> instr_at;       // arm --instr-log on the first pass through CS:IP
     std::optional<std::pair<u32, u32>> dump_phys;  // physical range to dump on a break
     std::optional<std::pair<u32, u32>> watch_phys; // log writes to a physical range
     double watch_start = 0.0;                     // ignore watch hits before this time

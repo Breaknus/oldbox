@@ -210,6 +210,8 @@ private:
     bool cpu_trace_hook_installed_ = false;
     void debug_report(const char* reason, const CpuState& s);
     void debug_dump_phys();
+    [[nodiscard]] std::string debug_stack_dword(u32 linear);
+    bool instr_armed_ = false;   // --instr-at: the log trigger has fired
     [[nodiscard]] u64 cycles_per_frame() const;
     [[nodiscard]] u64 cycles_per_second() const;
 };
