@@ -468,7 +468,9 @@ TEST(atapi_inquiry_and_iso_read) {
     ata.tick(100'000); // command execution latency before INTRQ
     CHECK_EQ(irq.last_line, 15);
     CHECK_EQ(int(bus.io_read8(0x177)) & 0x08, 0x08); // command packet requested
-    CHECK_EQ(int(bus.io_read8(0x174)), 0x01);       // CoD = command
+    CHECK_EQ(int(bus.io_read8(0x172)), 0x01);       // interrupt reason: CoD=1
+    CHECK_EQ(int(bus.io_read8(0x174)), 0x0C);       // byte count low: 12-byte CDB
+    CHECK_EQ(int(bus.io_read8(0x175)), 0x00);       // byte count high
 
     const u8 inquiry[12] = {0x12, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0, 0};
     for (u8 b : inquiry) bus.io_write8(0x170, b);
@@ -510,6 +512,111 @@ TEST(atapi_inquiry_and_iso_read) {
 
     drop(path);
 }
+
+TEST(atapi_data_in_reports_byte_count_and_interrupt_reason) {
+    // The byte count registers are the ATAPI data transfer contract with the
+    // host driver: after the command packet the device must report the size
+    // of the DRQ data block (capped by the limit the host wrote before
+    // PACKET), and the Sector Count register must hold the interrupt reason
+    // (CoD/IO bits).  QCDROM sizes its rep insw loop from these registers; a
+    // stale phase marker in the byte count low register makes it read
+    // 0x0802 instead of 0x0800 and run a drain loop past the sector buffer.
+    constexpr u32 iso_sectors = 20;
+    std::vector<u8> iso(size_t(iso_sectors) * 2048, 0);
+    u8* pvd = iso.data() + 16 * 2048;
+    pvd[0] = 0x01;
+    std::memcpy(pvd + 1, "CD001", 5);
+    pvd[6] = 0x01;
+    put_le32(pvd + 80, iso_sectors);
+    put_le32(pvd + 84, iso_sectors);
+    std::memcpy(iso.data() + 18 * 2048, "HELLO OLDBOX CD!", 16);
+    const std::string path = unique_path("atapi");
+    write_file(path, iso);
+
+    Bus bus(2u * 1024 * 1024);
+    IrqLog irq;
+    AtaController ata(bus, irq.ata());
+    CHECK(ata.mount_cdrom(path));
+    ata_select(bus, 0x170, 0xA0);
+
+    // Host byte count limit 0x0800 (2048), exactly what QCDROM writes.
+    bus.io_write8(0x174, 0x00);
+    bus.io_write8(0x175, 0x08);
+    bus.io_write8(0x177, 0xA0); // PACKET
+    ata.tick(100'000);
+    // Command packet phase: interrupt reason CoD=1/IO=0, byte count = 12.
+    CHECK_EQ(int(bus.io_read8(0x172)), 0x01);
+    CHECK_EQ(int(bus.io_read8(0x174)), 0x0C);
+    CHECK_EQ(int(bus.io_read8(0x175)), 0x00);
+    const u8 read10[12] = {0x28, 0, 0, 0, 0, 18, 0, 0, 1, 0, 0, 0};
+    for (u8 b : read10) bus.io_write8(0x170, b);
+
+    // Data-in phase: interrupt reason IO=1/CoD=0, byte count = the DRQ block
+    // (one 2048-byte sector: the rest of the transfer, capped by the limit).
+    CHECK_EQ(int(bus.io_read8(0x172)), 0x02);
+    CHECK_EQ(int(bus.io_read8(0x174)), 0x00);
+    CHECK_EQ(int(bus.io_read8(0x175)), 0x08);
+
+    // While the sector drains the byte count follows the rest of the block.
+    for (int i = 0; i < 512; ++i) (void)bus.io_read16(0x170);
+    CHECK_EQ(int(bus.io_read8(0x174)), 0x00);
+    CHECK_EQ(int(bus.io_read8(0x175)), 0x04);
+    for (int i = 0; i < 512; ++i) (void)bus.io_read16(0x170);
+
+    // Completion: DRQ clear, interrupt reason IO=1/CoD=1, byte count 0.
+    CHECK_EQ(int(bus.io_read8(0x177)) & 0x08, 0x00);
+    CHECK_EQ(int(bus.io_read8(0x172)), 0x03);
+    CHECK_EQ(int(bus.io_read8(0x174)), 0x00);
+    CHECK_EQ(int(bus.io_read8(0x175)), 0x00);
+    drop(path);
+}
+
+TEST(atapi_byte_count_limit_splits_large_read_into_blocks) {
+    // A real device never transfers more per DRQ block than the byte count
+    // limit the host wrote before PACKET.  With a 2048-byte limit a
+    // two-sector READ(10) reports 2048 in the byte count registers, keeps
+    // DRQ asserted between the blocks and completes only after both.
+    constexpr u32 iso_sectors = 20;
+    std::vector<u8> iso(size_t(iso_sectors) * 2048, 0);
+    u8* pvd = iso.data() + 16 * 2048;
+    pvd[0] = 0x01;
+    std::memcpy(pvd + 1, "CD001", 5);
+    pvd[6] = 0x01;
+    put_le32(pvd + 80, iso_sectors);
+    put_le32(pvd + 84, iso_sectors);
+    std::memcpy(iso.data() + 18 * 2048, "HELLO OLDBOX CD!", 16);
+    const std::string path = unique_path("atapi");
+    write_file(path, iso);
+
+    Bus bus(2u * 1024 * 1024);
+    IrqLog irq;
+    AtaController ata(bus, irq.ata());
+    CHECK(ata.mount_cdrom(path));
+    ata_select(bus, 0x170, 0xA0);
+
+    bus.io_write8(0x174, 0x00);
+    bus.io_write8(0x175, 0x08);
+    bus.io_write8(0x177, 0xA0);
+    ata.tick(100'000);
+    const u8 read10[12] = {0x28, 0, 0, 0, 0, 18, 0, 0, 2, 0, 0, 0};
+    for (u8 b : read10) bus.io_write8(0x170, b);
+
+    // First DRQ block is capped at 2048 even though the command carries 4096.
+    CHECK_EQ(int(bus.io_read8(0x174)), 0x00);
+    CHECK_EQ(int(bus.io_read8(0x175)), 0x08);
+    for (int i = 0; i < 2048; ++i) (void)bus.io_read8(0x170);
+
+    // DRQ stays asserted for the second block; the byte count reports it.
+    CHECK_EQ(int(bus.io_read8(0x177)) & 0x08, 0x08);
+    CHECK_EQ(int(bus.io_read8(0x174)), 0x00);
+    CHECK_EQ(int(bus.io_read8(0x175)), 0x08);
+    for (int i = 0; i < 2048; ++i) (void)bus.io_read8(0x170);
+
+    CHECK_EQ(int(bus.io_read8(0x177)) & 0x08, 0x00);
+    CHECK_EQ(int(bus.io_read8(0x172)), 0x03);
+    drop(path);
+}
+
 TEST(ata_pci_config_compat_channels) {
     const std::string path = make_image("ata_pci", 1024u * 1024);
     Bus bus(2u * 1024 * 1024);

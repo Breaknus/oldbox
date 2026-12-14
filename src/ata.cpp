@@ -1577,10 +1577,20 @@ void AtaController::write_command(Channel& ch, int drv, u8 command) {
         if (d.atapi) start_identify(ch, drv, true);
         else abort_command(ch, d);
         break;
-    case 0xA0: // PACKET
-        if (d.atapi) atapi_command(ch, drv);
-        else abort_command(ch, d);
+    case 0xA0: { // PACKET
+        if (!d.atapi) {
+            abort_command(ch, d);
+            break;
+        }
+        // The byte count the host wrote before the command is the largest
+        // DRQ data block it accepts (0 decodes as 65536).  The device must
+        // not transfer more per block; QCDROM, for example, sets 0x0800 and
+        // validates the read-back value after the command packet.
+        d.atapi_bc_limit = u16((u16(d.lba_high) << 8) | d.lba_mid);
+        if (d.atapi_bc_limit == 0) d.atapi_bc_limit = 0xFFFF;
+        atapi_command(ch, drv);
         break;
+    }
     case 0xC8: case 0xCA: case 0xCB: // READ/WRITE DMA
     case 0x25: case 0x35:          // READ/WRITE DMA EXT
         abort_command(ch, d);      // bus-master DMA not offered
@@ -1620,7 +1630,11 @@ void AtaController::atapi_command(Channel& ch, int drv) {
     d.phase = Phase::atapi_cmd;
     d.atapi_phase_cmd = true;
     d.atapi_phase_data = false;
-    d.lba_mid = 0x01; // command phase
+    // Interrupt reason (Sector Count register) and byte count for the command
+    // packet: CoD=1/IO=0, and the device transfers the 12-byte CDB.
+    d.sector_count = 0x01;
+    d.lba_mid = 0x0C;
+    d.lba_high = 0x00;
     raise_irq(ch);
 }
 
@@ -1631,7 +1645,10 @@ void AtaController::atapi_complete(Channel& ch, int drv) {
     d.phase = Phase::idle;
     d.atapi_phase_cmd = false;
     d.atapi_phase_data = false;
-    d.lba_mid = 0x01; // command phase on completion
+    // Interrupt reason at command completion: IO=1/CoD=1, byte count 0.
+    d.sector_count = 0x03;
+    d.lba_mid = 0x00;
+    d.lba_high = 0x00;
     d.buffer.clear();
     d.buf_pos = 0;
     d.error = 0;
@@ -1648,7 +1665,9 @@ void AtaController::atapi_error(Channel& ch, int drv, u8 key, u8 asc, u8 ascq) {
     d.atapi_phase_cmd = false;
     d.atapi_phase_data = false;
     d.atapi_check = true;
-    d.lba_mid = 0x01;
+    d.sector_count = 0x03;
+    d.lba_mid = 0x00;
+    d.lba_high = 0x00;
     d.buffer.clear();
     d.buf_pos = 0;
     raise_irq(ch);
@@ -1664,8 +1683,17 @@ void AtaController::atapi_data_in(Channel& ch, int drv, std::vector<u8> data) {
     d.atapi_phase_cmd = false;
     d.atapi_phase_data = true;
     d.atapi_check = false;
-    d.lba_mid = 0x02; // data-in phase
+    // Interrupt reason: IO=1/CoD=0 (data to the host).  The byte count
+    // registers are answered dynamically in io_read8() so they always reflect
+    // the rest of the current DRQ data block.
+    d.sector_count = 0x02;
     raise_irq(ch);
+}
+
+u32 AtaController::atapi_batch_bytes(const IdeDrive& d) {
+    const u32 remaining = u32(d.buffer.size()) - d.buf_pos;
+    const u32 limit = d.atapi_bc_limit ? d.atapi_bc_limit : 0xFFFF;
+    return std::min<u32>(remaining, limit);
 }
 
 void AtaController::atapi_execute(Channel& ch, int drv) {
@@ -2334,9 +2362,17 @@ u8 AtaController::io_read8(u16 port) {
     case 3:
         return (ch.control & 0x80) ? d.lba_low_hi : d.lba_low;
     case 4:
-        return (ch.control & 0x80) ? d.lba_mid_hi : d.lba_mid;
     case 5:
-        return (ch.control & 0x80) ? d.lba_high_hi : d.lba_high;
+        // During an ATAPI data-in phase the byte count registers report the
+        // rest of the current DRQ data block; the host driver reads them to
+        // size its transfer loop.  ATA commands keep the plain register file
+        // semantics (the same registers also store the LBA48 high halves).
+        if ((ch.control & 0x80) == 0 && d.atapi && d.phase == Phase::atapi_in && d.drq) {
+            const u16 bc = u16(std::min<u32>(atapi_batch_bytes(d), 0xFFFF));
+            return reg == 4 ? u8(bc & 0xff) : u8(bc >> 8);
+        }
+        return reg == 4 ? ((ch.control & 0x80) ? d.lba_mid_hi : d.lba_mid)
+                        : ((ch.control & 0x80) ? d.lba_high_hi : d.lba_high);
     case 6: {
         const u64 l = selected_lba(d);
         const u8 head = d.lba_mode || d.lba48 ? u8((l >> 24) & 0x0F) : u8(d.device & 0x0F);

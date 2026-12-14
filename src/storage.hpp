@@ -205,6 +205,10 @@ private:
         bool atapi_phase_cmd = false;
         bool atapi_phase_data = false;
         bool atapi_check = false;
+        // The byte count the host wrote before PACKET: the largest DRQ data
+        // block it accepts for this command (0 decodes as 65536).  The device
+        // reports the same limit back through the byte count registers.
+        u16 atapi_bc_limit = 0;
     };
 
     struct Channel {
@@ -275,6 +279,11 @@ private:
     void atapi_error(Channel& ch, int drv, u8 key, u8 asc, u8 ascq);
     void atapi_data_in(Channel& ch, int drv, std::vector<u8> data);
     void atapi_set_sense(IdeDrive& d, u8 key, u8 asc, u8 ascq);
+    // Bytes still to be transferred in the current DRQ data block: the whole
+    // rest of the transfer, capped by the host byte count limit (SFF-8090
+    // PACKET: the device must not exceed the limit the host wrote before the
+    // command; a limit of 0 means 65536).
+    [[nodiscard]] static u32 atapi_batch_bytes(const IdeDrive& d);
     [[nodiscard]] static u32 cdb_lba(const std::array<u8, 12>& p, int off, int len);
 
     bool load_iso(IdeDrive& d, const std::string& path);

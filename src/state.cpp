@@ -821,6 +821,7 @@ private:
         w.pod(d.sense_key); w.pod(d.asc); w.pod(d.ascq);
         w.pod(d.atapi_block_size); w.pod(d.atapi_speed);
         w.pod(d.atapi_phase_cmd); w.pod(d.atapi_phase_data); w.pod(d.atapi_check);
+        w.pod(d.atapi_bc_limit);
     }
     static void load_ide_drive(AtaController::IdeDrive& d, StateReader& r) {
         // The host-side disk bytes are intentionally not in the snapshot: the
@@ -859,6 +860,7 @@ private:
         r.pod(d.sense_key); r.pod(d.asc); r.pod(d.ascq);
         r.pod(d.atapi_block_size); r.pod(d.atapi_speed);
         r.pod(d.atapi_phase_cmd); r.pod(d.atapi_phase_data); r.pod(d.atapi_check);
+        r.pod(d.atapi_bc_limit);
     }
     static void save_ata(const AtaController& a, StateWriter& w) {
         save_pci_base(a, w);
