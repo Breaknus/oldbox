@@ -1481,6 +1481,9 @@ void Cpu::execute_string(u8 op) {
                 if (repne_ ? z : !z) break;
             }
         }
+        // A REP string operation resumes at the element that faulted: the
+        // elements already done stay done and ECX/ESI/EDI show that progress.
+        save_restart_image();
     }
 }
 
@@ -1682,10 +1685,21 @@ void Cpu::step() {
         }
     } else {
         bool completed = false;
+        save_restart_image();
         try {
             execute_one();
             completed = true;
         } catch (const CpuException& e) {
+            // A fault is precise: the instruction has changed no register, so
+            // a handler that removes the cause simply returns to it and it
+            // runs exactly once.  POP r/m32, for instance, advances ESP before
+            // its store; left advanced, the restart popped a second value and
+            // Windows 95's VDD returned into its own data from a DOS session.
+            std::memcpy(state_.gpr, restart_image_.gpr, sizeof state_.gpr);
+            state_.eip = restart_image_.eip;
+            state_.eflags = restart_image_.eflags;
+            std::memcpy(state_.seg, restart_image_.seg, sizeof state_.seg);
+            state_.mode = restart_image_.mode;
             handle_exception(e.vector, e.error, e.has_error);
         } catch (const std::exception& ex) {
             debug_pending_ = 0;
@@ -1715,6 +1729,14 @@ void Cpu::step() {
     state_.cycles += u64(std::max(cycles_, 1));
     advance_tsc(u64(std::max(cycles_, 1)));
     if (trace_) trace_current();
+}
+
+void Cpu::save_restart_image() {
+    std::memcpy(restart_image_.gpr, state_.gpr, sizeof state_.gpr);
+    restart_image_.eip = state_.eip;
+    restart_image_.eflags = state_.eflags;
+    std::memcpy(restart_image_.seg, state_.seg, sizeof state_.seg);
+    restart_image_.mode = state_.mode;
 }
 
 // The TSC is an architectural clock: it must count at the CPU's nominal
@@ -1970,6 +1992,9 @@ void Cpu::execute_one() {
                 u32 c = (addrsize32_ ? state_.gpr[1] : (state_.gpr[1] & 0xffffu)) - 1;
                 if (addrsize32_) state_.gpr[1] = c; else state_.gpr[1] = (state_.gpr[1] & 0xffff0000u) | (c & 0xffffu);
             }
+            // Same as the other REP string operations: the transfers that
+            // completed (and their port cycles) are not repeated after a fault.
+            save_restart_image();
         }
         break;
     }

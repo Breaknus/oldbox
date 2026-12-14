@@ -1694,3 +1694,124 @@ TEST(mode_idt_limit_type_and_dpl_checks_use_vector_error_codes) {
         CHECK(!h.state().shutdown);
     }
 }
+
+// Ring 0, flat segments, paging on: everything up to 1FFFFh is identity mapped
+// through the page table at 11000h; page 20000h is absent until a handler makes
+// it present.
+static void paged_ring0(CpuHarness& h) {
+    h.enter_flat_protected();
+    h.state().idtr_base = 0x600;
+    h.state().idtr_limit = 0x7ff;
+    gate(h, 14, 0x08, 0x3000);
+    h.bus.write32(0x10000, 0x11007); // PDE[0] -> table at 11000h
+    for (u32 page = 0; page < 0x20; ++page) h.bus.write32(0x11000 + page * 4, page * 0x1000u | 7);
+    h.bus.write32(0x11000 + 0x20 * 4, 0); // 20000h not present
+    h.state().cr3 = 0x10000;
+    h.state().cr0 = 0x80000001;
+    h.cpu.flush_tlb();
+}
+
+// The #PF handler at 3000h: remember the ESP it is entered with, make page
+// 20000h present (the page was never translated, so no TLB entry exists) and
+// return to the faulting instruction.
+static void map_page_20000_handler(CpuHarness& h) {
+    u32 c = 0x3000;
+    auto b = [&](u8 v) { h.bus.write8(c++, v); };
+    auto d = [&](u32 v) { for (int i = 0; i < 4; ++i) b(u8(v >> (8 * i))); };
+    b(0x89); b(0x25); d(0x7f00);    // mov [7f00h], esp
+    b(0xbb); d(0x11000 + 0x20 * 4); // mov ebx, pte (EAX, ECX, ESI, EDI belong to the faulting code)
+    b(0xc7); b(0x03); d(0x20007);   // mov dword [ebx], 20007h
+    b(0x83); b(0xc4); b(0x04);      // add esp, 4 (error code)
+    b(0xcf);                        // iretd
+}
+
+// A fault is precise: the instruction that raised it must have left no
+// register a handler can observe, so a handler that removes the cause simply
+// returns and the instruction runs exactly once.  POP r/m32 reads the stack
+// first and stores afterwards; Windows 95's VDD pops into a demand-paged page
+// (0028:C0246C0A, #PF at C5C0010Ch from a DOS session), and with ESP already
+// advanced by the aborted attempt the restart popped a second value: the
+// handler's frame shifted and it returned into its own data.
+TEST(mode_pop_mem_page_fault_leaves_esp_unchanged) {
+    CpuHarness h;
+    paged_ring0(h);
+    map_page_20000_handler(h);
+    h.set_r(0, 0x20000);
+    h.set_r(4, 0x7000);
+    h.bus.write32(0x7000, 0x11111111u);
+    h.bus.write32(0x7004, 0x22222222u);
+    h.emit(0x8f); h.emit(0x80); h.emit32(0x10c); // pop dword [eax+10Ch]
+    h.halt();
+    h.run(40);
+    CHECK_EQ(h.cpu.last_exception_vector(), 14);
+    CHECK_EQ(h.state().cr2, 0x0002010cu);
+    CHECK_EQ(h.bus.read32(0x7f00), 0x6ff0u);       // frame below the untouched ESP
+    CHECK_EQ(h.bus.read32(0x2010c), 0x11111111u);  // the value that was on top
+    CHECK_EQ(h.r(4), 0x7004u);
+    CHECK(h.cpu.halted());
+    CHECK(!h.state().shutdown);
+}
+
+// A REP string operation is the one exception to full restart: the elements
+// it finished stay done and the registers show that progress, which is what
+// lets a kernel copy across a page boundary.  The source here is one element
+// above the destination, so a restart from the first element would re-read
+// what the earlier elements have already overwritten.
+TEST(mode_rep_movsd_page_fault_resumes_at_faulting_element) {
+    CpuHarness h;
+    paged_ring0(h);
+    map_page_20000_handler(h);
+    for (u32 i = 0; i < 8; ++i) h.bus.write32(0x1fff4 + 4 * i, 0x51510000u + i);
+    h.set_r(6, 0x1fff4);
+    h.set_r(7, 0x1fff0);
+    h.set_r(1, 8);
+    h.emit(0xf3); h.emit(0xa5); // rep movsd
+    h.halt();
+    h.run(40);
+    CHECK_EQ(h.cpu.last_exception_vector(), 14);
+    for (u32 i = 0; i < 8; ++i) CHECK_EQ(h.bus.read32(0x1fff0 + 4 * i), 0x51510000u + i);
+    CHECK_EQ(h.r(1), 0u);
+    CHECK_EQ(h.r(6), 0x20014u);
+    CHECK_EQ(h.r(7), 0x20010u);
+    CHECK(h.cpu.halted());
+    CHECK(!h.state().shutdown);
+}
+
+// The same precision for IRET: a return to a not-present segment raises
+// #NP(selector) with the stack frame still on the stack, so the handler can
+// make the segment present and execute the same IRET again.
+TEST(mode_iret_to_not_present_segment_keeps_frame) {
+    CpuHarness h;
+    h.enter_flat_protected();
+    h.state().idtr_base = 0x600;
+    h.state().idtr_limit = 0x7ff;
+    gate(h, 11, 0x08, 0x3000);                           // #NP handler
+    segment_desc(h, 0x528, 0, 0xffffffff, 0x1a, 0xc0);   // 28h: ring-0 code, not present
+    h.state().gdtr_limit = 0x2f;
+    h.bus.write8(0x3000 + 0, 0x80); // or byte [528h+5], 80h
+    h.bus.write8(0x3000 + 1, 0x0d);
+    h.bus.write32(0x3000 + 2, 0x52d);
+    h.bus.write8(0x3000 + 6, 0x80);
+    h.bus.write8(0x3000 + 7, 0x83); // add esp, 4 (error code)
+    h.bus.write8(0x3000 + 8, 0xc4);
+    h.bus.write8(0x3000 + 9, 0x04);
+    h.bus.write8(0x3000 + 10, 0xcf); // iretd
+    h.bus.write8(0x4000, 0xf4);
+    h.set_r(4, 0x8000);
+    h.emit(0x68); h.emit32(0x00000002); // push flags
+    h.emit(0x6a); h.emit(0x28);         // push 28h
+    h.emit(0x68); h.emit32(0x00004000); // push 4000h
+    h.emit(0xcf);                       // iretd
+    h.halt();
+    h.run(40);
+    CHECK_EQ(h.cpu.last_exception_vector(), 11);
+    CHECK_EQ(h.cpu.last_exception_error(), 0x28u);
+    CHECK_EQ(h.cpu.state().seg[1].selector, 0x28u);
+    CHECK_EQ(h.eip(), 0x4001u); // past the HLT at 4000h
+    CHECK_EQ(h.r(4), 0x8000u);
+    CHECK(h.cpu.halted());
+    CHECK(!h.state().shutdown);
+}
+
+
+

@@ -382,6 +382,21 @@ private:
     int last_exception_vector_ = -1;
     int last_delivery_size_ = 4;
 
+    // Precise faults: the register image as it stood when the current
+    // instruction began.  step() puts it back before delivering a fault the
+    // instruction itself raised, so a handler that removes the cause returns
+    // to an instruction that has had no effect.  CR2, the debug registers and
+    // the page-table A/D bits are not part of the image.
+    struct RestartImage {
+        u32 gpr[8];
+        u32 eip;
+        u32 eflags;
+        Segment seg[6];
+        CpuMode mode;
+    };
+    RestartImage restart_image_{};
+    void save_restart_image();
+
     // Prefixes for the current instruction.
     bool opsize32_ = false;
     bool addrsize32_ = false;
