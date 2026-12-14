@@ -712,3 +712,37 @@ TEST(scripted_key_hold_option_parses) {
     char* plain[] = {a0, a5, a6};
     CHECK_EQ(parse_command_line(3, plain).config.key_hold, 0.0);
 }
+
+TEST(breakpoint_matches_full_eip_and_arming) {
+    // Flat ring-0 breakpoints (Windows 95 VMM at CS=0028) must match the full
+    // 32-bit EIP: the old `eip & 0xffff` mask made CS:EIP breakpoints on
+    // protected-mode code unreachable — the install.exe crash site
+    // 0028:c5d9f203 could never be stopped on.
+    DebugBreakpoint bp;
+    bp.cs = 0x28;
+    bp.ip = 0xc5d9f203;
+    bp.has_ip = true;
+    bp.after = 405.0;
+    CHECK(breakpoint_matches(bp, 0x28, 0xc5d9f203, 406.0));
+    CHECK(!breakpoint_matches(bp, 0x28, 0xf203, 406.0));      // low bits only
+    CHECK(!breakpoint_matches(bp, 0x30, 0xc5d9f203, 406.0));  // wrong CS
+    CHECK(!breakpoint_matches(bp, 0x28, 0xc5d9f204, 406.0));  // wrong EIP
+    CHECK(!breakpoint_matches(bp, 0x28, 0xc5d9f203, 404.0));  // not armed yet
+
+    // 16-bit real/V86 breakpoints keep working under the full-width compare:
+    // in 16-bit modes the CPU itself keeps EIP below 0x10000.
+    DebugBreakpoint rm;
+    rm.cs = 0xf000;
+    rm.ip = 0xfff0;
+    rm.has_ip = true;
+    CHECK(breakpoint_matches(rm, 0xf000, 0xfff0, 0.0));
+    CHECK(!breakpoint_matches(rm, 0xf000, 0xfff1, 0.0));
+
+    // CS-only breakpoint: first entry into the segment, any offset.
+    DebugBreakpoint cs_only;
+    cs_only.cs = 0xff33;
+    cs_only.has_ip = false;
+    CHECK(breakpoint_matches(cs_only, 0xff33, 0x4731, 0.0));
+    CHECK(breakpoint_matches(cs_only, 0xff33, 0x0005, 0.0));
+    CHECK(!breakpoint_matches(cs_only, 0x1723, 0x042f, 0.0));
+}

@@ -302,8 +302,7 @@ void Machine::install_cpu_trace_hook() {
             }
         }
         for (const auto& bp : cfg_.breakpoints) {
-            if (bp.cs == cs_sel && (!bp.has_ip || bp.ip == (s.eip & 0xffffu)) &&
-                emulated_seconds() >= bp.after) {
+            if (breakpoint_matches(bp, cs_sel, s.eip, emulated_seconds())) {
                 debug_report(bp.has_ip ? "breakpoint CS:IP" : "first entry into CS", s);
                 running_ = false;
                 return;

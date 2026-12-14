@@ -29,6 +29,16 @@ namespace oldbox {
 
 class SdlFrontend;
 
+// A breakpoint matches the full 32-bit EIP: flat ring-0 code (Windows 95's
+// VMM at CS=0028) runs at addresses above 0xffff, so masking EIP to 16 bits
+// made CS:EIP breakpoints on protected-mode code unreachable.  For 16-bit
+// modes the CPU itself keeps EIP below 0x10000, so a full-width comparison
+// covers real/V86 breakpoints unchanged.
+[[nodiscard]] inline bool breakpoint_matches(const DebugBreakpoint& bp, u16 cs, u32 eip,
+                                             double emulated_seconds) {
+    return bp.cs == cs && (!bp.has_ip || bp.ip == eip) && emulated_seconds >= bp.after;
+}
+
 class Machine {
     friend class StateCodec;
 public:
