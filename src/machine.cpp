@@ -959,13 +959,10 @@ void Machine::mouse_motion(int dx, int dy) {
     // SDL/frontend coordinates are Y-down; the PS/2 auxiliary device reports
     // Y positive up.  Without this flip the guest's mouse driver receives the
     // opposite vertical direction (MDK's menu cursor moves the wrong way).
-    piix4_.keyboard().mouse_event(dx, -dy, 0);
+    piix4_.keyboard().mouse_motion(dx, -dy);
 }
 void Machine::mouse_button(int button, bool down) {
-    static u8 buttons = 0;
-    const u8 bit = u8(1u << std::min(button, 2));
-    if (down) buttons |= bit; else buttons &= u8(~bit);
-    piix4_.keyboard().mouse_event(0, 0, buttons);
+    piix4_.keyboard().mouse_button(button, down);
 }
 
 bool Machine::self_test(std::string& report) {

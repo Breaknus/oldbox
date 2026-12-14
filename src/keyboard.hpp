@@ -23,7 +23,11 @@ public:
     void reset();
     void tick(u64 cpu_cycles);
     void key_event(u8 scancode, bool down, bool extended = false);
-    void mouse_event(int dx, int dy, u8 buttons);
+    // The device owns the button state: motion packets always report the
+    // currently held buttons (a real PS/2 mouse never clears them while
+    // moving), and button transitions generate their own packets.
+    void mouse_motion(int dx, int dy);
+    void mouse_button(int button, bool down);
 
     u8 io_read8(u16 port) override;
     void io_write8(u16 port, u8 value) override;

@@ -222,14 +222,23 @@ TEST(mouse_enable_reports_movement_packets_on_irq12) {
     // No packet before the mouse moves.
     CHECK_EQ(int(h.status() & 0x01), 0);
 
-    h.kbd.mouse_event(5, -3, 1); // left button held, X+5, Y-3
+    // A button press produces its own packet with zero deltas.
+    h.kbd.mouse_button(0, true); // left button
     CHECK_EQ(int(h.status() & 0x21), 0x21); // OBF + auxiliary source
     CHECK_EQ(h.irq12_edges, 1);
+    CHECK_EQ(int(h.read_byte()), 0x09); // bit 3 always set, left button down
+    CHECK_EQ(int(h.read_byte()), 0);
+    CHECK_EQ(int(h.read_byte()), 0);
+
+    h.irq12_edges = 0; // the harness counts one edge per byte once reads
+                       // interleave with the queue; count only the new packet
+    h.kbd.mouse_motion(5, -3); // X+5, Y-3 with the button still held
+    CHECK_EQ(h.irq12_edges, 1); // a fresh packet raises IRQ12 again
     const u8 b0 = h.read_byte();
     const u8 bx = h.read_byte();
     const u8 by = h.read_byte();
     CHECK_EQ(int(b0 & 0x08), 0x08); // bit 3 is always 1 in a movement packet
-    CHECK_EQ(int(b0 & 0x01), 0x01); // left button
+    CHECK_EQ(int(b0 & 0x01), 0x01); // left button still reported while moving
     CHECK_EQ(int(b0 & 0x10), 0);    // X positive
     CHECK_EQ(int(b0 & 0x20), 0x20); // Y negative
     CHECK_EQ(int(bx), 5);
@@ -242,7 +251,7 @@ TEST(mouse_packets_are_gated_by_reporting_and_interface) {
     h.kbd.io_write8(0x64, 0xa7);
     h.aux_command(0xf4);
     CHECK_EQ(int(h.read_byte()), 0xfa);
-    h.kbd.mouse_event(1, 1, 0);
+    h.kbd.mouse_motion(1, 1);
     CHECK_EQ(int(h.status() & 0x01), 0);
 
     // Interface enabled but data reporting off after a reset.
@@ -251,7 +260,7 @@ TEST(mouse_packets_are_gated_by_reporting_and_interface) {
     CHECK_EQ(int(h.read_byte()), 0xfa);
     CHECK_EQ(int(h.read_byte()), 0xaa);
     CHECK_EQ(int(h.read_byte()), 0x00);
-    h.kbd.mouse_event(1, 1, 0);
+    h.kbd.mouse_motion(1, 1);
     CHECK_EQ(int(h.status() & 0x01), 0);
 
     // Enable reporting and check the sample rate/resolution/status requests.
@@ -274,11 +283,50 @@ TEST(mouse_packets_are_gated_by_reporting_and_interface) {
 
     h.aux_command(0xf4);
     CHECK_EQ(int(h.read_byte()), 0xfa);
-    h.kbd.mouse_event(2, 0, 0);
+    h.kbd.mouse_motion(2, 0);
     CHECK_EQ(int(h.status() & 0x21), 0x21);
     CHECK_EQ(int(h.read_byte() & 0x08), 0x08);
     CHECK_EQ(int(h.read_byte()), 2);
     CHECK_EQ(int(h.read_byte()), 0);
+}
+
+TEST(mouse_movement_packets_carry_held_buttons) {
+    // The guest driver takes the button state from every packet.  Windows 95
+    // aborts a window drag on the first movement packet if that packet reads
+    // as a button release, so movement packets must carry the currently held
+    // buttons exactly like a real PS/2 mouse does.
+    MouseHarness h;
+    h.kbd.io_write8(0x64, 0xa8);
+    h.aux_command(0xf4);
+    CHECK_EQ(int(h.read_byte()), 0xfa);
+
+    // Drag: press, then move with the button held.
+    h.kbd.mouse_button(0, true);
+    CHECK_EQ(int(h.read_byte()), 0x09);
+    CHECK_EQ(int(h.read_byte()), 0);
+    CHECK_EQ(int(h.read_byte()), 0);
+
+    h.kbd.mouse_motion(4, -2);
+    CHECK_EQ(int(h.read_byte()), 0x29); // left button down + Y sign (dy<0)
+    CHECK_EQ(int(h.read_byte()), 4);
+    CHECK_EQ(int(h.read_byte()), 0xfe);
+
+    h.kbd.mouse_motion(-3, 0);
+    CHECK_EQ(int(h.read_byte()), 0x19); // left button down + X sign (dx<0)
+    CHECK_EQ(int(h.read_byte()), 0xfd);
+    CHECK_EQ(int(h.read_byte()), 0);
+
+    // Release: its own packet clears the button bit.
+    h.kbd.mouse_button(0, false);
+    CHECK_EQ(int(h.read_byte()), 0x08);
+    CHECK_EQ(int(h.read_byte()), 0);
+    CHECK_EQ(int(h.read_byte()), 0);
+
+    // Later movement no longer reports the button.
+    h.kbd.mouse_motion(1, 1);
+    CHECK_EQ(int(h.read_byte()), 0x08);
+    CHECK_EQ(int(h.read_byte()), 1);
+    CHECK_EQ(int(h.read_byte()), 1);
 }
 
 TEST(keyboard_output_register_keeps_last_byte_after_read) {

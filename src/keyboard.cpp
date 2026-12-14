@@ -132,8 +132,7 @@ void Keyboard::key_event(u8 scancode, bool down, bool extended) {
 
 // dx/dy are PS/2 device deltas: X positive right, Y positive up.  The
 // frontend-facing Machine::mouse_motion converts host (Y-down) coordinates.
-void Keyboard::mouse_event(int dx, int dy, u8 buttons) {
-    mouse_buttons_ = buttons;
+void Keyboard::mouse_motion(int dx, int dy) {
     if (!mouse_reporting_allowed()) return;
     dx = std::clamp(dx, -255, 255);
     dy = std::clamp(dy, -255, 255);
@@ -144,8 +143,22 @@ void Keyboard::mouse_event(int dx, int dy, u8 buttons) {
         dx = std::clamp(dx * 2, -255, 255);
         dy = std::clamp(dy * 2, -255, 255);
     }
-    const u8 b0 = u8(0x08 | (buttons & 0x07) | ((dx < 0) ? 0x10 : 0) | ((dy < 0) ? 0x20 : 0));
+    // A movement packet always carries the currently held buttons: the guest
+    // driver takes the button state from every packet, so a motion packet
+    // with cleared button bits reads as a release (Windows 95 drops the
+    // window drag on the first movement without this).
+    const u8 b0 = u8(0x08 | (mouse_buttons_ & 0x07) | ((dx < 0) ? 0x10 : 0) | ((dy < 0) ? 0x20 : 0));
     queue_mouse_packet(b0, u8(dx & 0xff), u8(dy & 0xff));
+}
+
+void Keyboard::mouse_button(int button, bool down) {
+    const u8 bit = u8(1u << std::min(button, 2));
+    // The button state latches even while reporting is off: the status
+    // request (E9) and remote-mode read (EB) report it.
+    if (down) mouse_buttons_ |= bit; else mouse_buttons_ &= u8(~bit);
+    if (!mouse_reporting_allowed()) return;
+    // A button transition produces a packet on its own, with zero deltas.
+    queue_mouse_packet(u8(0x08 | (mouse_buttons_ & 0x07)), 0, 0);
 }
 
 void Keyboard::keyboard_device_command(u8 cmd) {
