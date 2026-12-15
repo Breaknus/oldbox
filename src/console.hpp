@@ -14,6 +14,12 @@ class Machine;
 // command and the --key command-line scripting option.
 void press_key_combo(Machine& machine, std::string_view combo, double hold = 0.0);
 
+// Halves of press_key_combo() on their own: `down` queues the make codes of
+// every named key, `!down` the break codes in reverse order.  A console script
+// holds a modifier with `key hold ctrl`, waits, presses the other key, then
+// releases both; the guest sees the same spacing a real keyboard produces.
+void hold_key_combo(Machine& machine, std::string_view combo, bool down);
+
 // Text command console for a running machine ("CLI").  It is deliberately
 // frontend-independent: the SDL window renders log() in an overlay and feeds
 // typed lines to execute(), while the same object is usable from tests or a
@@ -77,6 +83,7 @@ private:
     void insert_cdrom(const std::string& path);
     void eject_cdrom();
     void press_combo(std::string_view combo);
+    void hold_combo(std::string_view combo, bool down);
     void boot_reset();
 };
 

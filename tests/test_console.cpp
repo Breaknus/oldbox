@@ -292,6 +292,66 @@ TEST(console_swaps_floppy_and_cdrom) {
 
 #endif  // full-flow boot test
 
+TEST(console_key_hold_and_release_hold_keys_across_commands) {
+    const std::string bios = find_asset("assets/bios/EP-ZXA.bin");
+    if (bios.empty()) {
+        std::printf("[ SKIP ] console key hold/release: assets/bios/EP-ZXA.bin missing\n");
+        return;
+    }
+    SystemConfig cfg;
+    cfg.firmware.bios_path = bios;
+    cfg.headless = true;
+    cfg.no_sdl_audio = true;
+    cfg.audio.enabled = false;
+    cfg.video.voodoo_enabled = false;
+    Machine machine(cfg);
+    CommandConsole console(machine, false);
+    Keyboard& kbd = machine.piix4().keyboard();
+    for (int i = 0; i < 64 && (kbd.io_read8(0x64) & 0x01); ++i) (void)kbd.io_read8(0x60);
+
+    // `key hold` queues the make codes alone: nothing follows until `key release`,
+    // so a script can hold a modifier the way a hand does instead of the
+    // make/break pair `key` queues in one go.
+    CHECK(console.execute("key hold ctrl"));
+    CHECK_EQ(int(kbd.io_read8(0x60)), 0x1d);
+    CHECK_EQ(int(kbd.io_read8(0x64) & 0x01), 0);
+    CHECK(console.execute("key hold esc"));
+    CHECK_EQ(int(kbd.io_read8(0x60)), 0x01);
+    CHECK_EQ(int(kbd.io_read8(0x64) & 0x01), 0);
+    CHECK(console.execute("key release esc"));
+    CHECK_EQ(int(kbd.io_read8(0x60)), 0x81);
+    CHECK_EQ(int(kbd.io_read8(0x64) & 0x01), 0);
+    CHECK(console.execute("key release ctrl"));
+    CHECK_EQ(int(kbd.io_read8(0x60)), 0x9d);
+    CHECK_EQ(int(kbd.io_read8(0x64) & 0x01), 0);
+    CHECK(console.execute("key hold ctrl+esc"));
+    CHECK_EQ(int(kbd.io_read8(0x60)), 0x1d);
+    CHECK_EQ(int(kbd.io_read8(0x60)), 0x01);
+    CHECK(console.execute("key release ctrl+esc"));
+    CHECK_EQ(int(kbd.io_read8(0x60)), 0x81);
+    CHECK_EQ(int(kbd.io_read8(0x60)), 0x9d);
+    CHECK_EQ(int(kbd.io_read8(0x64) & 0x01), 0);
+
+    // The arrow keys keep their names: `key down` is still the Down arrow.
+    CHECK(console.execute("key down"));
+    CHECK_EQ(int(kbd.io_read8(0x60)), 0xe0);
+    CHECK_EQ(int(kbd.io_read8(0x60)), 0x50);
+    CHECK_EQ(int(kbd.io_read8(0x60)), 0xe0);
+    CHECK_EQ(int(kbd.io_read8(0x60)), 0xd0); // Down break
+    CHECK(console.execute("key up"));
+    CHECK_EQ(int(kbd.io_read8(0x60)), 0xe0);
+    CHECK_EQ(int(kbd.io_read8(0x60)), 0x48);
+    CHECK_EQ(int(kbd.io_read8(0x60)), 0xe0);
+    CHECK_EQ(int(kbd.io_read8(0x60)), 0xc8); // Up break
+    CHECK_EQ(int(kbd.io_read8(0x64) & 0x01), 0);
+
+    // A bare `key hold` or `key release` is a usage error, not a crash.
+    CHECK(console.execute("key hold"));
+    CHECK(contains(last_line(console), "usage:"));
+    CHECK(console.execute("key release"));
+    CHECK(contains(last_line(console), "usage:"));
+}
+
 TEST(console_configures_access_trace_at_runtime) {
     const std::string bios = find_asset("assets/bios/EP-ZXA.bin");
     if (bios.empty()) {

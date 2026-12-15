@@ -72,7 +72,8 @@ insert C:\Isos\Windows95OSR2.iso
 | `insert PATH` | вставить по расширению: `.iso`/`.cue`/`.bin` → CD, `.img`/`.ima` → A: |
 | `eject [floppy\|cdrom\|a\|b]` | вынуть носитель (по умолчанию A:) |
 | `images [DIR]` | список образов в каталоге (по умолчанию текущий) |
-| `key NAME[+NAME…]` | нажать клавиши гостя: `key enter`, `key ctrl+alt+del`, `key f1` |
+| `key NAME[+NAME…]` | нажать клавиши гостя: `key enter`, `key ctrl+alt+del`, `key f1` (пара нажатие/отпускание уходит в 8042 сразу) |
+| `key hold NAME[+NAME…]`, `key release NAME[+NAME…]` | только нажать или только отпустить клавиши: модификатор удерживается между командами, пока в госте не пройдёт нужное время |
 | `mouse DX DY` | сдвинуть курсор мыши гостя на DX,DY (оси SDL: Y вниз) |
 | `type TEXT` | набрать текст в гостя (Enter добавляется автоматически) |
 | `screenshot [FILE]` | сохранить текущий кадр в PPM (по умолчанию `oldbox-console.ppm`) |
@@ -188,6 +189,26 @@ stepped 0.500 s (now 41.913 s emulated)
 oldbox> screenshot
 wrote oldbox-console.ppm (640x480)
 ```
+
+`key ctrl+esc` ставит в очередь 8042 все четыре байта (нажатия Ctrl и Esc и их
+отпускания) в один момент — на реальной клавиатуре байты приходят с интервалом
+в десятки миллисекунд. Гость, которому важен именно такой интервал (Windows 95
+реагирует на удержание модификатора), получает его через `key hold`/`key release`:
+
+```
+oldbox> key hold ctrl
+ctrl down
+oldbox> key esc
+pressed esc
+oldbox> key release ctrl
+ctrl up
+```
+
+Команды подаются по одной, поэтому между `key hold` и следующей командой
+проходит не меньше такта консоли (около секунды реального времени).
+То же относится к переключению раскладки: мгновенная пара Shift при
+удерживаемом Alt его не вызывает, `key hold shift` … `key release shift` при
+удерживаемом Alt — вызывает.
 
 ## Реализация
 

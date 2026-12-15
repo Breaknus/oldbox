@@ -160,7 +160,7 @@ constexpr CommandDoc kDocs[] = {
     {"insert", "insert PATH", "insert media by extension"},
     {"eject", "eject [floppy|cdrom|a|b]", "eject media"},
     {"images", "images [DIR]", "list disk images in a directory"},
-    {"key", "key NAME[+NAME...]", "press guest keys"},
+    {"key", "key [hold|release] NAME[+NAME...]", "press guest keys, or hold/release them"},
     {"mouse", "mouse DX DY", "move the guest mouse pointer by DX,DY (SDL axes: Y down)"},
     {"type", "type TEXT", "type text into the guest"},
     {"screenshot", "screenshot [FILE]", "save the current frame as PPM"},
@@ -625,8 +625,21 @@ void CommandConsole::images(const std::vector<std::string>& args) {
 }
 
 void CommandConsole::key_command(const std::vector<std::string>& args) {
-    if (args.size() < 2) throw Error("usage: key NAME[+NAME...] (e.g. key enter, key ctrl+alt+del)");
-    for (std::size_t i = 1; i < args.size(); ++i) press_combo(args[i]);
+    // `key hold C[+D]` / `key release C[+D]` queue only the make or only the break
+    // codes, so a script can hold a modifier across other commands the way a
+    // hand does; `key C+D` queues the whole make/break pair in one go.  The words
+    // `down` and `up` stay key names, as before.
+    if (args.size() < 2)
+        throw Error("usage: key NAME[+NAME...] | key hold NAME[+NAME...] | key release NAME[+NAME...]");
+    const bool hold = args[1] == "hold";
+    const bool release = args[1] == "release";
+    if ((hold || release) && args.size() == 2)
+        throw Error(hold ? "usage: key hold NAME[+NAME...]" : "usage: key release NAME[+NAME...]");
+    const std::size_t first = (hold || release) ? 2 : 1;
+    for (std::size_t i = first; i < args.size(); ++i) {
+        if (hold || release) hold_combo(args[i], hold);
+        else press_combo(args[i]);
+    }
 }
 
 void CommandConsole::mouse_command(const std::vector<std::string>& args) {
@@ -644,7 +657,7 @@ void CommandConsole::mouse_command(const std::vector<std::string>& args) {
     emit(std::format("mouse motion {} {}", dx, dy));
 }
 
-void press_key_combo(Machine& machine, std::string_view combo, double hold) {
+void hold_key_combo(Machine& machine, std::string_view combo, bool down) {
     std::vector<KeyPress> keys;
     std::size_t start = 0;
     for (;;) {
@@ -660,10 +673,24 @@ void press_key_combo(Machine& machine, std::string_view combo, double hold) {
         start = plus + 1;
     }
     if (keys.empty()) throw Error("key expects at least one key name");
-    for (const KeyPress& k : keys) machine.set1_key_event(k.code, true, k.extended);
+    if (down) {
+        for (const KeyPress& k : keys) machine.set1_key_event(k.code, true, k.extended);
+    } else {
+        // Keys of one combo come up in reverse order, as in press_key_combo().
+        for (auto it = keys.rbegin(); it != keys.rend(); ++it)
+            machine.set1_key_event(it->code, false, it->extended);
+    }
+}
+
+void press_key_combo(Machine& machine, std::string_view combo, double hold) {
+    hold_key_combo(machine, combo, true);
     if (hold > 0.0) machine.run_slice(hold);
-    for (auto it = keys.rbegin(); it != keys.rend(); ++it)
-        machine.set1_key_event(it->code, false, it->extended);
+    hold_key_combo(machine, combo, false);
+}
+
+void CommandConsole::hold_combo(std::string_view combo, bool down) {
+    hold_key_combo(machine_, combo, down);
+    emit(std::format("{} {}", combo, down ? "down" : "up"));
 }
 
 void CommandConsole::press_combo(std::string_view combo) {
