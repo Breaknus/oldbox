@@ -1,0 +1,102 @@
+#include "tests/test.hpp"
+#include "sdl_frame_loop.hpp"
+
+using namespace oldbox;
+
+namespace {
+
+enum class Event { KeyDown, MouseMotion, KeyUp, Pause, Quit };
+
+struct GuestBatch {
+    u64 next_frame = 0;
+    u64 ticks = 0;
+    int polls = 0;
+    bool running = true;
+    bool paused = false;
+    bool stop_on_first_step = false;
+    std::vector<Event> pending;
+    std::vector<Event> arriving_during_first_step;
+    std::vector<Event> dispatched;
+    std::vector<std::vector<Event>> input_at_step;
+
+    int run() {
+        return run_sdl_guest_frames(next_frame,
+            [&] {
+                ++polls;
+                for (const Event event : pending) {
+                    if (event == Event::Pause) paused = true;
+                    else if (event == Event::Quit) running = false;
+                    else dispatched.push_back(event);
+                }
+                pending.clear();
+            },
+            [&] { return running; }, [&] { return paused; },
+            [&] {
+                input_at_step.push_back(dispatched);
+                if (input_at_step.size() == 1) {
+                    pending.swap(arriving_during_first_step);
+                    if (stop_on_first_step) running = false;
+                }
+            },
+            [&] { return ticks; });
+    }
+};
+
+} // namespace
+
+TEST(sdl_frame_loop_polls_once_when_on_time) {
+    GuestBatch batch;
+    batch.pending = {Event::KeyDown};
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.polls, 1);
+    CHECK_EQ(batch.next_frame, sdl_frame_ns);
+    CHECK(batch.input_at_step.front() == std::vector{Event::KeyDown});
+}
+
+TEST(sdl_frame_loop_catch_up_dispatches_input_in_order_before_next_step) {
+    GuestBatch batch;
+    batch.ticks = 4 * sdl_frame_ns;
+    batch.arriving_during_first_step = {Event::KeyDown, Event::MouseMotion, Event::KeyUp};
+    CHECK_EQ(batch.run(), 3);
+    CHECK_EQ(batch.polls, 3);
+    CHECK_EQ(batch.next_frame, 3 * sdl_frame_ns);
+    CHECK(batch.input_at_step.front().empty());
+    CHECK((batch.input_at_step.at(1) == std::vector{Event::KeyDown, Event::MouseMotion, Event::KeyUp}));
+}
+
+TEST(sdl_frame_loop_quit_prevents_further_guest_steps) {
+    GuestBatch initial;
+    initial.pending = {Event::Quit};
+    CHECK_EQ(initial.run(), 0);
+    CHECK_EQ(initial.next_frame, 0u);
+
+    GuestBatch catch_up;
+    catch_up.ticks = 4 * sdl_frame_ns;
+    catch_up.arriving_during_first_step = {Event::Quit};
+    CHECK_EQ(catch_up.run(), 1);
+    CHECK_EQ(catch_up.next_frame, sdl_frame_ns);
+    CHECK_EQ(catch_up.polls, 2);
+}
+
+TEST(sdl_frame_loop_pause_discards_backlog) {
+    GuestBatch batch;
+    batch.ticks = 4 * sdl_frame_ns;
+    batch.arriving_during_first_step = {Event::Pause};
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.next_frame, batch.ticks);
+    batch.ticks += 3 * sdl_frame_ns;
+    CHECK_EQ(batch.run(), 0);
+    CHECK_EQ(batch.next_frame, batch.ticks);
+    batch.paused = false;
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.next_frame, batch.ticks + sdl_frame_ns);
+}
+
+TEST(sdl_frame_loop_machine_stop_ends_batch_without_another_poll) {
+    GuestBatch batch;
+    batch.ticks = 4 * sdl_frame_ns;
+    batch.stop_on_first_step = true;
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.next_frame, sdl_frame_ns);
+    CHECK_EQ(batch.polls, 1);
+}
