@@ -60,6 +60,9 @@ Machine::Machine(SystemConfig cfg)
     if (cfg_.cpu == CpuModel::z86)
         throw Error("the z86 CPU backend needs an OLDBOX_WITH_Z86=ON build (Linux, Verilator >= 5.04)");
 #endif
+#ifndef OLDBOX_WITH_Z86
+    cpu_.set_jit_enabled(!cfg_.no_jit);
+#endif
     usb_.set_cpu_mhz(sched_mhz_);
     cpu_.set_tsc_mhz(cpu_mhz_);
     // The north bridge owns the SMRAM/SMM decode (it needs to know whether
@@ -736,12 +739,17 @@ void Machine::tick_devices(u64 cycles) {
 void Machine::run_to(u64 target_cycles) {
     u64 last_tick = cpu_.state().cycles;
     // The CPU is timed as a phase rather than a scope: everything between two
-    // device tick batches is interpreter work, except the device work that
+    // device tick batches is CPU work, except the device work that
     // scoped itself (a Voodoo triangle command or an ATA block read executed
     // from an I/O port write); the profiler subtracts the latter.
     perf().begin_cpu_phase();
     while (running_ && cpu_.state().cycles < target_cycles) {
-        cpu_.step();
+#ifndef OLDBOX_WITH_Z86
+        const u64 deadline = cpu_.state().cycles +
+            std::min(target_cycles - cpu_.state().cycles, 512 - (cpu_.state().cycles - last_tick));
+        if (!cpu_.try_jit_block(deadline, cfg_.max_instructions))
+#endif
+            cpu_.step();
         // Service the latched INIT#/RESET# pins at a safe point.
         if (cpu_.state().reset_pending) {
             cpu_.state().reset_pending = false;
@@ -900,6 +908,11 @@ std::string Machine::status_text() const {
     o << std::format("Storage {}\n", ata_.status());
     o << std::format("Floppy  {}\n", floppy_.status());
     o << std::format("Time    {:.3f} s, {} frames, {} instructions\n", emulated_seconds(), frames_, cpu_.instruction_count());
+#ifndef OLDBOX_WITH_Z86
+    const auto jit = cpu_.jit_stats();
+    o << std::format("CPU JIT blocks={} instructions={} x87={}\n",
+                     jit.blocks, jit.instructions, jit.x87);
+#endif
     o << perf().summary_line() << "\n";
     o << std::format("CPU at  {:04x}:{:08x}  CSBASE={:08x} CR0={:08x} EFLAGS={:08x} ESP={:08x} SS={:04x} SSBASE={:08x}\n",
                      cpu_.state().seg[1].selector, cpu_.state().eip, cpu_.state().seg[1].base, cpu_.state().cr0, cpu_.state().eflags,

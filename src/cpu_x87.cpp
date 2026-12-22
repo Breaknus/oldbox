@@ -588,4 +588,152 @@ void Cpu::execute_x87(u8 opcode) {
     fpu_update_tag();
 }
 
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(__arm64e__)
+// The emitter selects the operation during translation. Its RAM operand,
+// when present, has already passed all segment, paging and bus checks.
+template<u8 Opcode, u8 Kind, bool Memory>
+bool Cpu::run_native_x87(Cpu* cpu, u32 ip, u32 opcode, u8* ram) noexcept {
+    const u8 raw = u8(opcode);
+    const int i = raw & 7;
+    auto record = [&] {
+        cpu->state_.fpu_last_ip = ip;
+        cpu->state_.fpu_last_cs = cpu->state_.seg[unsigned(SegReg::cs)].selector;
+        cpu->state_.fpu_last_op = u16(((Opcode & 7u) << 8) | raw);
+    };
+    auto invalid = [&] {
+        cpu->state_.fpu_invalid = true;
+        cpu->state_.fpu_status |= 0x0001;
+    };
+    auto pop = [&] {
+        bool empty;
+        cpu->fpu_pop(empty);
+        if (empty) invalid();
+    };
+    auto read_real = [&]() -> long double {
+        if constexpr (Opcode == 0xdd || Opcode == 0xdc) {
+            const u64 bits = u64(le32(ram)) | (u64(le32(ram + 4)) << 32);
+            return std::bit_cast<double>(bits);
+        } else {
+            return std::bit_cast<float>(le32(ram));
+        }
+    };
+    if constexpr (Memory && (Opcode == 0xd9 || Opcode == 0xdd)) {
+        record();
+        if constexpr (Kind == 0) {
+            cpu->fpu_push(read_real());
+        } else {
+            const auto value = cpu->fpu_st(0);
+            if constexpr (Opcode == 0xd9) {
+                put_le32(ram, std::bit_cast<u32>(float(value)));
+            } else {
+                const u64 bits = std::bit_cast<u64>(double(value));
+                put_le32(ram, u32(bits));
+                put_le32(ram + 4, u32(bits >> 32));
+            }
+            if constexpr (Kind == 3) pop();
+        }
+    } else if constexpr (Opcode == 0xd9) {
+        record();
+        if constexpr (Kind == 0xc0) cpu->fpu_push(cpu->fpu_st(i));
+        if constexpr (Kind == 0xc8) {
+            const long double first = cpu->fpu_st(0);
+            cpu->fpu_set_st(0, cpu->fpu_st(i));
+            cpu->fpu_set_st(i, first);
+        }
+        if constexpr (Kind == 0xe0) cpu->fpu_set_st(0, -cpu->fpu_st(0));
+        if constexpr (Kind == 0xe1) cpu->fpu_set_st(0, std::fabs(cpu->fpu_st(0)));
+        if constexpr (Kind == 0xe8) cpu->fpu_push(1.0L);
+        if constexpr (Kind == 0xee) cpu->fpu_push(0.0L);
+    } else if constexpr (Opcode == 0xdd) {
+        record();
+        cpu->fpu_set_st(i, cpu->fpu_st(0));
+        if constexpr (Kind == 3) pop();
+    } else {
+        constexpr bool dst_st0 = Memory || Opcode == 0xd8;
+        const long double st0 = cpu->fpu_st(0);
+        const long double other = Memory ? read_real() : cpu->fpu_st(i);
+        // Clang can choose a different operand order for commutative
+        // operations in the interpreter. With two NaNs that affects which
+        // payload survives. Exit before changing FPU state in that case.
+        if (std::isnan(st0) && std::isnan(other)) return false;
+        record();
+        long double result;
+        if constexpr (Kind == 0) result = st0 + other;
+        if constexpr (Kind == 1) result = st0 * other;
+        if constexpr (Kind == 4) result = st0 - other;
+        if constexpr (Kind == 5) result = other - st0;
+        if constexpr (Kind == 6 || Kind == 7) {
+            const long double num = Kind == 6 ? st0 : other;
+            const long double den = Kind == 6 ? other : st0;
+            if (den == 0.0L) {
+                if (num == 0.0L || std::isnan(num)) invalid();
+                else cpu->state_.fpu_status |= 0x0004;
+            }
+            result = num / den;
+        }
+        cpu->fpu_set_st(dst_st0 ? 0 : i, result);
+        if constexpr (Opcode == 0xde) pop();
+    }
+    auto& fs = cpu->state_.fpu_status;
+    if ((fs & 0x003fu) & ~(cpu->state_.fpu_control & 0x003fu)) fs |= 0x0080u;
+    cpu->fpu_update_tag();
+    return true;
+}
+
+Cpu::NativeX87 Cpu::native_x87(u8 opcode, u8 raw) {
+    const bool memory = raw < 0xc0;
+    const u8 kind = (raw >> 3) & 7;
+
+    if (opcode == 0xd9) {
+        if (memory) {
+            switch (kind) {
+            case 0: return run_native_x87<0xd9, 0, true>;
+            case 2: return run_native_x87<0xd9, 2, true>;
+            case 3: return run_native_x87<0xd9, 3, true>;
+            default: return nullptr;
+            }
+        }
+        if (raw < 0xc8) return run_native_x87<0xd9, 0xc0, false>;
+        if (raw < 0xd0) return run_native_x87<0xd9, 0xc8, false>;
+        switch (raw) {
+        case 0xd0: return run_native_x87<0xd9, 0xd0, false>;
+        case 0xe0: return run_native_x87<0xd9, 0xe0, false>;
+        case 0xe1: return run_native_x87<0xd9, 0xe1, false>;
+        case 0xe8: return run_native_x87<0xd9, 0xe8, false>;
+        case 0xee: return run_native_x87<0xd9, 0xee, false>;
+        default: return nullptr;
+        }
+    }
+    if (opcode == 0xdd) {
+        if (memory) {
+            switch (kind) {
+            case 0: return run_native_x87<0xdd, 0, true>;
+            case 2: return run_native_x87<0xdd, 2, true>;
+            case 3: return run_native_x87<0xdd, 3, true>;
+            default: return nullptr;
+            }
+        }
+        if (kind == 2) return run_native_x87<0xdd, 2, false>;
+        if (kind == 3) return run_native_x87<0xdd, 3, false>;
+        return nullptr;
+    }
+
+    auto binary = [kind]<u8 Opcode, bool Memory>() -> NativeX87 {
+        switch (kind) {
+        case 0: return run_native_x87<Opcode, 0, Memory>;
+        case 1: return run_native_x87<Opcode, 1, Memory>;
+        case 4: return run_native_x87<Opcode, 4, Memory>;
+        case 5: return run_native_x87<Opcode, 5, Memory>;
+        case 6: return run_native_x87<Opcode, 6, Memory>;
+        case 7: return run_native_x87<Opcode, 7, Memory>;
+        default: return nullptr;
+        }
+    };
+    if (opcode == 0xd8) return memory ? binary.operator()<0xd8, true>() : binary.operator()<0xd8, false>();
+    if (opcode == 0xdc) return memory ? binary.operator()<0xdc, true>() : binary.operator()<0xdc, false>();
+    if (opcode == 0xde && !memory) return binary.operator()<0xde, false>();
+    return nullptr;
+}
+#endif
+
 } // namespace oldbox

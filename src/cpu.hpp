@@ -5,10 +5,18 @@
 #include <array>
 #include <functional>
 #include <deque>
+#include <memory>
 
 namespace oldbox {
 
 class Cpu;
+class CpuJit;
+
+struct CpuJitStats {
+    u64 blocks = 0;
+    u64 instructions = 0;
+    u64 x87 = 0;
+};
 
 enum : u32 {
     CF = 1u << 0,  PF = 1u << 2,  AF = 1u << 4,  ZF = 1u << 6,
@@ -126,6 +134,9 @@ public:
 
     void reset();
     void step();
+    void set_jit_enabled(bool enabled) { jit_enabled_ = enabled; }
+    [[nodiscard]] bool try_jit_block(u64 deadline, u64 instruction_limit = 0);
+    [[nodiscard]] CpuJitStats jit_stats() const { return jit_stats_; }
     void run_cycles(u64 cycles);
 
     // ---- Slot 1 / S.E.C. processor interface --------------------------------
@@ -432,8 +443,19 @@ private:
         u8 scale = 0;
         u8 segment = u8(SegReg::ds);
     };
+    friend class CpuJit;
+    struct JitDeleter { void operator()(CpuJit* jit) const; };
+    std::unique_ptr<CpuJit, JitDeleter> jit_;
+    CpuJitStats jit_stats_;
+    bool jit_enabled_ = true;
+    using NativeX87 = bool (*)(Cpu*, u32 ip, u32 opcode, u8* ram) noexcept;
+    static NativeX87 native_x87(u8 opcode, u8 modrm);
+    template<u8 Opcode, u8 Kind, bool Memory>
+    static bool run_native_x87(Cpu* cpu, u32 ip, u32 opcode, u8* ram) noexcept;
+
     std::array<DecodedInstruction, 4096> decode_cache_{};
     u64 decode_cache_hits_ = 0;
+    static void decode_ram_modrm(const u8* code, DecodedInstruction& decoded);
     static DecodedInstruction decode_ram_instruction(const u8* code);
     void execute_instruction();
     void execute_decoded(const DecodedInstruction& entry);
@@ -515,6 +537,17 @@ private:
     [[nodiscard]] u32 debug_instruction_breakpoint() const;
     [[nodiscard]] u32 gdt_base() const { return state_.gdtr_base; }
     [[nodiscard]] u32 idt_base() const { return state_.idtr_base; }
+    static bool segment_limit_fault(const Segment& sg, u32 offset, u32 size) noexcept {
+        if (size == 0) size = 1;
+        const bool code = (sg.access & 0x18) == 0x18;
+        const bool data = (sg.access & 0x10) && !code;
+        const u64 end = u64(offset) + size - 1;
+        if (data && (sg.access & 0x04)) {
+            const u32 max = (sg.flags & 0x40) ? 0xffffffffu : 0xffffu;
+            return offset <= sg.limit || end > max;
+        }
+        return end > sg.limit;
+    }
     void check_segment(SegReg s, u32 offset, u32 size, bool write);
     void exception_gp(u32 error = 0);
     void exception_ss(u32 error = 0);

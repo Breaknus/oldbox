@@ -339,20 +339,6 @@ u32 Cpu::loop_ip(u32 v) const {
     return v & 0xffffu;
 }
 
-namespace {
-bool segment_limit_fault(const Segment& sg, u32 offset, u32 size) {
-    if (size == 0) size = 1;
-    const bool code = (sg.access & 0x18) == 0x18;
-    const bool data = (sg.access & 0x10) && !code;
-    const u64 end = u64(offset) + size - 1;
-    if (data && (sg.access & 0x04)) {
-        const u32 max = (sg.flags & 0x40) ? 0xffffffffu : 0xffffu;
-        return offset <= sg.limit || end > max;
-    }
-    return end > sg.limit;
-}
-}
-
 void Cpu::check_segment(SegReg s, u32 offset, u32 size, bool write) {
     const auto& sg = state_.seg[unsigned(s)];
     if (!sg.valid) { exception_gp(sg.selector & ~3u); return; }
@@ -1808,66 +1794,6 @@ void Cpu::advance_tsc(u64 cycles) {
 void Cpu::run_cycles(u64 cycles) {
     const u64 end = state_.cycles + cycles;
     while (state_.cycles < end && !state_.shutdown) step();
-}
-
-Cpu::DecodedInstruction Cpu::decode_ram_instruction(const u8* code) {
-    DecodedInstruction decoded;
-    const u8 op = code[0];
-    decoded.opcode = op;
-    decoded.size = (op & 1) ? 4 : 1;
-    decoded.mod = 3;
-    if (op < 0x40 && (op & 7) < 4) decoded.op = DecodedOp::alu;
-    else if (op == 0x84 || op == 0x85) decoded.op = DecodedOp::test;
-    else if (op == 0x88 || op == 0x89) decoded.op = DecodedOp::store;
-    else if (op == 0x8a || op == 0x8b) decoded.op = DecodedOp::load;
-    else if (op == 0x8d) decoded.op = DecodedOp::lea;
-    else if (op >= 0x70 && op <= 0x7f) {
-        decoded.op = DecodedOp::jcc;
-        decoded.literal = u32(i32(i8(code[1])));
-        decoded.length = 2;
-        return decoded;
-    } else if (op >= 0xb0 && op <= 0xbf) {
-        decoded.op = DecodedOp::mov_imm;
-        decoded.size = (op & 8) ? 4 : 1;
-        decoded.reg = op & 7;
-        decoded.literal = decoded.size == 4 ? le32(code + 1) : code[1];
-        decoded.length = 1 + decoded.size;
-        return decoded;
-    } else if (op >= 0x40 && op <= 0x4f) {
-        decoded.op = DecodedOp::incdec;
-        decoded.reg = op & 7;
-        decoded.length = 1;
-        return decoded;
-    } else {
-        decoded.length = 1;
-        return decoded;
-    }
-
-    const u8 raw = code[1];
-    decoded.mod = raw >> 6;
-    decoded.reg = (raw >> 3) & 7;
-    decoded.rm = raw & 7;
-    u32 next = 2;
-    if (decoded.mod != 3) {
-        decoded.base = decoded.rm;
-        if (decoded.rm == 4) {
-            const u8 sib = code[next++];
-            decoded.base = sib & 7;
-            decoded.index = (sib >> 3) & 7;
-            decoded.scale = sib >> 6;
-        }
-        const bool no_base = decoded.mod == 0 && decoded.base == 5;
-        if (no_base || decoded.mod == 2) {
-            decoded.literal = le32(code + next);
-            next += 4;
-        } else if (decoded.mod == 1) {
-            decoded.literal = u32(i32(i8(code[next++])));
-        }
-        if (no_base) decoded.base = 8;
-        if (decoded.base == 4 || decoded.base == 5) decoded.segment = u8(SegReg::ss);
-    }
-    decoded.length = u8(next);
-    return decoded;
 }
 
 void Cpu::execute_instruction() {

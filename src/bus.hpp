@@ -55,6 +55,7 @@ struct BusAccess {
 class Bus {
     friend class StateCodec;
     friend class Cpu;
+    friend class CpuJit;
 public:
     explicit Bus(u32 ram_size);
     ~Bus();
@@ -237,10 +238,14 @@ private:
 
     template<u32 Size>
     [[nodiscard]] const u8* code_ram(u32 addr) const {
-        const u32 a = addr & a20_mask_;
-        if (!plain_ram_byte(a) || Size > ram_size_ - a ||
-            Size > 0x10000u - (a & 0xffffu)) return nullptr;
-        return ram_base_ + a;
+        return plain_ram_span(addr & a20_mask_, Size);
+    }
+
+    // JIT and fetch probes use the same RAM mapping and 64 KiB boundaries.
+    [[nodiscard]] u8* plain_ram_span(u32 masked_addr, u32 size) const {
+        if (!plain_ram_byte(masked_addr) || size > ram_size_ - masked_addr ||
+            size > 0x10000u - (masked_addr & 0xffffu)) return nullptr;
+        return ram_base_ + masked_addr;
     }
 
     [[nodiscard]] bool write_slow_required() const {
