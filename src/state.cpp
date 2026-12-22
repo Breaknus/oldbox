@@ -683,13 +683,14 @@ private:
     }
 
     static void save_voodoo(const Voodoo& v, StateWriter& w) {
+        v.flush_raster();
         save_pci_base(v, w);
         w.vec(v.fbi_); w.vec(v.tmu_); w.vec(v.texture_rom_); w.vec(v.output_);
         w.array(v.regs_); w.array(v.fog_table_alpha_); w.array(v.fog_table_delta_);
         w.array(v.clut_); w.array(v.ncc0_); w.array(v.ncc1_);
         w.pod(v.params_);
-        w.pod(v.counter_pixels_in_); w.pod(v.counter_chroma_fail_); w.pod(v.counter_zfunc_fail_);
-        w.pod(v.counter_afunc_fail_); w.pod(v.counter_pixels_out_);
+        w.pod(v.pixel_counts_.in); w.pod(v.pixel_counts_.chroma_fail); w.pod(v.pixel_counts_.z_fail);
+        w.pod(v.pixel_counts_.alpha_fail); w.pod(v.pixel_counts_.out);
         w.pod(v.triangles_); w.pod(v.frames_); w.pod(v.tick_acc_);
         w.pod(v.output_enabled_); w.pod(v.passthrough_);
         w.pod(v.width_); w.pod(v.height_); w.pod(v.draw_buffer_); w.pod(v.display_buffer_);
@@ -698,13 +699,15 @@ private:
         w.pod(v.dac_read_latch_);
     }
     static void load_voodoo(Voodoo& v, StateReader& r, bool has_dac_state) {
+        v.flush_raster();
+        v.clear_raster_queue();
         load_pci_base(v, r);
         r.vec(v.fbi_); r.vec(v.tmu_); r.vec(v.texture_rom_); r.vec(v.output_);
         r.array(v.regs_); r.array(v.fog_table_alpha_); r.array(v.fog_table_delta_);
         r.array(v.clut_); r.array(v.ncc0_); r.array(v.ncc1_);
         r.pod(v.params_);
-        r.pod(v.counter_pixels_in_); r.pod(v.counter_chroma_fail_); r.pod(v.counter_zfunc_fail_);
-        r.pod(v.counter_afunc_fail_); r.pod(v.counter_pixels_out_);
+        r.pod(v.pixel_counts_.in); r.pod(v.pixel_counts_.chroma_fail); r.pod(v.pixel_counts_.z_fail);
+        r.pod(v.pixel_counts_.alpha_fail); r.pod(v.pixel_counts_.out);
         r.pod(v.triangles_); r.pod(v.frames_); r.pod(v.tick_acc_);
         r.pod(v.output_enabled_); r.pod(v.passthrough_);
         r.pod(v.width_); r.pod(v.height_); r.pod(v.draw_buffer_); r.pod(v.display_buffer_);

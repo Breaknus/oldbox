@@ -35,6 +35,8 @@ function(oldbox_warnings target)
     endif()
 endfunction()
 
+find_package(Threads REQUIRED)
+
 add_library(oldbox_core STATIC
     src/common.cpp
     src/config.cpp
@@ -83,6 +85,7 @@ target_include_directories(oldbox_core SYSTEM PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann)
+target_link_libraries(oldbox_core PRIVATE Threads::Threads)
 target_compile_definitions(oldbox_core PUBLIC OLDBOX_VERSION="${PROJECT_VERSION}")
 oldbox_warnings(oldbox_core)
 

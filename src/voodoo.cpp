@@ -12,8 +12,12 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <thread>
+#include <variant>
 
 namespace oldbox {
 namespace {
@@ -343,9 +347,247 @@ u32 register_write_targets(u32 index) {
 
 } // namespace
 
-Voodoo::Voodoo(Bus& bus, u32 memory_mb, TextureLodLayout lod_layout)
+struct Voodoo::Triangle {
+    Params params;
+    TextureSampler sampler;
+    u32 fbz, color_path, alpha_mode, fog_mode, fog_color, za_color, chroma_key;
+    u32 color0, color1, stipple;
+    int y0, y1, clip_left, clip_right, y_origin, buffer;
+    bool textured;
+};
+
+struct Voodoo::Fill {
+    int left, right, low, high, y_origin, buffer;
+    u32 fbz, color;
+    u16 depth;
+};
+
+struct Voodoo::TextureUpload {
+    std::size_t address;
+    u32 value;
+    unsigned count;
+
+    void apply(std::span<u8> memory) const {
+        // Most transfers are fully inside RAM. Indirect mip addressing can
+        // also wrap a transfer at the installed memory boundary.
+        if (address + count <= memory.size()) {
+            for (unsigned i = 0; i < count; ++i) memory[address + i] = u8(value >> (i * 8));
+        } else {
+            for (unsigned i = 0; i < count; ++i) memory[(address + i) % memory.size()] = u8(value >> (i * 8));
+        }
+    }
+};
+
+struct Voodoo::RasterContext {
+    const Voodoo& device;
+    std::span<const u8> texture;
+    PixelCounts counts{};
+
+    void render(const Triangle& draw, int row, int step, u32& stipple);
+    void render(const Fill& fill, int row, int step);
+    void shade_pixel(int x, int y, int screen_y, const Triangle& draw, u32& stipple,
+                     const TextureSampler* sampler);
+    [[nodiscard]] Texel fetch_palette_texel(u8 index, u8 alpha = 255) const;
+    [[nodiscard]] Texel fetch_texel(const TextureSampler& sampler, std::size_t address) const;
+    [[nodiscard]] Texel sample_level(const TextureSampler& sampler, int level, float s, float t,
+                                     bool bilinear) const;
+    [[nodiscard]] Texel sample_texture(const TextureSampler& sampler, float s, float t, float lod,
+                                       float lodmin, float lodmax, bool bilinear) const;
+    [[nodiscard]] u8 fog_alpha(u32 mode, float w, u8 iterated_alpha, u8 z) const;
+    [[nodiscard]] u32 apply_fog(const Triangle& draw, u32 rgb, u8 iterated_alpha, u8 z, float w) const;
+    [[nodiscard]] static u32 combine(const Triangle& draw, u32 iterated_rgb, u8 iterated_alpha,
+                                     u32 tex_rgb, u8 tex_alpha, u8 other_alpha, u8 z);
+    [[nodiscard]] static u32 blend(u32 mode, u32 src, u32 dst, u8 src_alpha, u8 dst_alpha,
+                                   u32 src_before_fog);
+};
+
+namespace {
+
+// Y advances in vertex space, even when the resulting screen row decreases.
+int first_owned_row(int first, int origin, bool bottom_up, int row, int step) {
+    const int screen_y = bottom_up ? origin - first : first;
+    const int delta = bottom_up ? screen_y - row : row - screen_y;
+    return first + (delta % step + step) % step;
+}
+
+} // namespace
+
+struct Voodoo::RasterWorkers {
+    using Command = std::variant<Triangle, Fill, TextureUpload>;
+    static constexpr std::size_t command_limit = 512;
+
+    explicit RasterWorkers(const Voodoo& gpu, unsigned count)
+        : device(gpu), count(count) {
+        commands.reserve(command_limit);
+    }
+
+    ~RasterWorkers() {
+        {
+            std::lock_guard lock(mutex);
+            stopping = true;
+        }
+        work.notify_all();
+        for (auto& thread : threads)
+            if (thread.joinable()) thread.join();
+    }
+
+    void start() {
+        // The owning unique_ptr destroys this pool if any allocation or
+        // thread creation fails, including after some threads have started.
+        refresh_texture();
+        for (unsigned row = 1; row < count; ++row)
+            threads[row - 1] = std::thread([this, row] { wait_for_batches(row); });
+    }
+
+    void refresh_texture() {
+        for (unsigned row = 0; row < count; ++row)
+            lanes[row].texture = device.tmu_;
+        texture_current = true;
+    }
+
+    void broadcast(const TextureUpload& upload) {
+        for (unsigned row = 0; row < count; ++row)
+            upload.apply(lanes[row].texture);
+    }
+
+    [[nodiscard]] bool full() const { return commands.size() == command_limit; }
+
+    // A lane processes commands in guest order. Only this lane reads or writes
+    // its FBI rows, and each lane replays decoded texture uploads into its own
+    // copy. The caller owns the canonical TMU bytes used for immediate reads.
+    void render_lane(unsigned row) {
+        auto& lane = lanes[row];
+        RasterContext raster{device, lane.texture};
+        for (const auto& command : commands) {
+            if (const auto* draw = std::get_if<Triangle>(&command)) {
+                u32 stipple = draw->stipple;
+                raster.render(*draw, int(row), int(count), stipple);
+            } else if (const auto* fill = std::get_if<Fill>(&command)) {
+                raster.render(*fill, int(row), int(count));
+            } else {
+                std::get<TextureUpload>(command).apply(lane.texture);
+            }
+        }
+        lane.counts = raster.counts;
+    }
+
+    void dispatch() {
+        std::unique_lock lock(mutex);
+        remaining = count - 1;
+        ++generation;
+        lock.unlock();
+        work.notify_all();
+        render_lane(0);
+        lock.lock();
+        done.wait(lock, [&] { return remaining == 0; });
+    }
+
+    void wait_for_batches(unsigned row) {
+        std::unique_lock lock(mutex);
+        u64 seen = 0;
+        for (;;) {
+            work.wait(lock, [&] { return stopping || generation != seen; });
+            if (stopping) return;
+            seen = generation;
+            lock.unlock();
+            render_lane(row);
+            lock.lock();
+            if (--remaining == 0) done.notify_one();
+        }
+    }
+
+    struct Lane {
+        std::vector<u8> texture;
+        PixelCounts counts;
+    };
+
+    const Voodoo& device;
+    const unsigned count;
+    std::vector<Command> commands;
+    std::array<Lane, max_raster_threads> lanes;
+    bool texture_current = false;
+
+    std::mutex mutex;
+    std::condition_variable work, done;
+    std::array<std::thread, max_raster_threads - 1> threads;
+    u64 generation = 0;
+    unsigned remaining = 0;
+    bool stopping = false;
+};
+
+bool Voodoo::prepare_raster_workers(bool ordered) {
+    if (raster_threads_ == 1) return false;
+    // Conservative when color/depth ranges alias, including when a stride
+    // overlaps rows that would be owned by different workers.
+    if (ordered || buffer_stride() < color_bytes()) {
+        flush_raster();
+        ++raster_stats_.serial_fallbacks;
+        return false;
+    }
+    try {
+        if (!raster_workers_) {
+            auto workers = std::make_unique<RasterWorkers>(*this, raster_threads_);
+            workers->start();
+            raster_workers_ = std::move(workers);
+            raster_stats_.threads = raster_threads_;
+        } else if (!raster_workers_->texture_current) {
+            raster_workers_->refresh_texture();
+        }
+    } catch (const std::system_error&) {
+        raster_workers_.reset();
+        raster_threads_ = 1;
+        raster_stats_.threads = 1;
+        ++raster_stats_.serial_fallbacks;
+        return false;
+    } catch (const std::bad_alloc&) {
+        raster_workers_.reset();
+        raster_threads_ = 1;
+        raster_stats_.threads = 1;
+        ++raster_stats_.serial_fallbacks;
+        return false;
+    }
+    return true;
+}
+
+void Voodoo::merge_pixels(const PixelCounts& counts) const {
+    pixel_counts_.in += counts.in;
+    pixel_counts_.chroma_fail += counts.chroma_fail;
+    pixel_counts_.z_fail += counts.z_fail;
+    pixel_counts_.alpha_fail += counts.alpha_fail;
+    pixel_counts_.out += counts.out;
+}
+
+void Voodoo::flush_raster() const {
+    if (!raster_workers_ || raster_workers_->commands.empty()) return;
+    PerfScope scope(PerfNode::Voodoo);
+    auto& workers = *raster_workers_;
+    workers.dispatch();
+    for (unsigned row = 0; row < workers.count; ++row) {
+        const auto& counts = workers.lanes[row].counts;
+        merge_pixels(counts);
+        if (row) raster_stats_.worker_pixels += counts.in;
+    }
+    ++raster_stats_.batches;
+    workers.commands.clear();
+}
+
+void Voodoo::clear_raster_queue() {
+    raster_stats_ = {};
+    if (raster_workers_) {
+        raster_workers_->commands.clear();
+        raster_workers_->texture_current = false;
+        raster_stats_.threads = raster_workers_->count;
+    }
+}
+
+Voodoo::RasterStats Voodoo::raster_stats() const {
+    return raster_stats_;
+}
+
+Voodoo::Voodoo(Bus& bus, u32 memory_mb, TextureLodLayout lod_layout, unsigned raster_threads)
     : PciDevice(0x121a, 0x0001, 0x03, 0x80, 0x00, 0x02), bus_(bus),
-      tlod_mask_(lod_layout == TextureLodLayout::Sst1 ? 0x00ffffffu : 0x0fffffffu) {
+      tlod_mask_(lod_layout == TextureLodLayout::Sst1 ? 0x00ffffffu : 0x0fffffffu),
+      raster_threads_(std::clamp(raster_threads, 1u, max_raster_threads)) {
     if (memory_mb < 2) memory_mb = 2;
     if (memory_mb > 8) memory_mb = 8;
     // memory_mb describes the FBI frame buffer as well as the TREX texture
@@ -365,6 +607,7 @@ Voodoo::Voodoo(Bus& bus, u32 memory_mb, TextureLodLayout lod_layout)
 Voodoo::~Voodoo() = default;
 
 void Voodoo::reset() {
+    clear_raster_queue();
     width_ = 640;
     height_ = 480;
     draw_buffer_ = 0;
@@ -374,11 +617,7 @@ void Voodoo::reset() {
     tick_acc_ = 0;
     triangles_ = 0;
     frames_ = 0;
-    counter_pixels_in_ = 0;
-    counter_chroma_fail_ = 0;
-    counter_zfunc_fail_ = 0;
-    counter_afunc_fail_ = 0;
-    counter_pixels_out_ = 0;
+    pixel_counts_ = {};
     params_ = Params{};
     for (auto& r : regs_) r = 0;
     fog_table_alpha_.fill(0);
@@ -439,7 +678,8 @@ u32 Voodoo::status_value() const {
     u32 s = 0x3fu; // PCI FIFO empty
     const bool vretrace = tick_acc_ >= (cycles_per_frame * 15u) / 16u;
     if (!vretrace) s |= 1u << 6; // 0 = vertical retrace active
-    // bits 7,8,9: all engines idle (writes are processed synchronously)
+    // Host raster work is deferred only across independent accesses.
+    // Bits 7, 8 and 9 still report the emulated engines idle.
     s |= u32(display_buffer_ & 0x3) << 10;
     s |= 0xffffu << 12; // memory FIFO empty
     // bits 30:28: no outstanding swap buffers
@@ -450,13 +690,19 @@ u32 Voodoo::status() const { return status_value(); }
 
 u8 Voodoo::read8(u32 offset) {
     if (offset < 0x400000u) return 0; // register space requires dword access
-    if (offset < 0x800000u) return lfb_read8(offset - 0x400000u);
+    if (offset < 0x800000u) {
+        flush_raster();
+        return lfb_read8(offset - 0x400000u);
+    }
     return texture_read8(offset - 0x800000u);
 }
 
 u16 Voodoo::read16(u32 offset) {
     if (offset < 0x400000u) return 0;
-    if (offset < 0x800000u) return lfb_read16(offset - 0x400000u);
+    if (offset < 0x800000u) {
+        flush_raster();
+        return lfb_read16(offset - 0x400000u);
+    }
     const u32 o = offset - 0x800000u;
     return u16(texture_read8(o)) | (u16(texture_read8(o + 1)) << 8);
 }
@@ -474,7 +720,10 @@ u32 Voodoo::read32(u32 offset) {
         if (offset & 3u) return 0;
         return read_reg_internal(mmio_reg_index(offset));
     }
-    if (offset < 0x800000u) return lfb_read32(offset - 0x400000u);
+    if (offset < 0x800000u) {
+        flush_raster();
+        return lfb_read32(offset - 0x400000u);
+    }
     const u32 o = offset - 0x800000u;
     return u32(texture_read8(o)) | (u32(texture_read8(o + 1)) << 8) |
            (u32(texture_read8(o + 2)) << 16) | (u32(texture_read8(o + 3)) << 24);
@@ -482,12 +731,18 @@ u32 Voodoo::read32(u32 offset) {
 
 void Voodoo::write8(u32 offset, u8 value) {
     if (offset < 0x400000u) return; // register space requires dword access
-    if (offset < 0x800000u) lfb_write8(offset - 0x400000u, value);
+    if (offset < 0x800000u) {
+        flush_raster();
+        lfb_write8(offset - 0x400000u, value);
+    }
 }
 
 void Voodoo::write16(u32 offset, u16 value) {
     if (offset < 0x400000u) return;
-    if (offset < 0x800000u) lfb_write16(offset - 0x400000u, value);
+    if (offset < 0x800000u) {
+        flush_raster();
+        lfb_write16(offset - 0x400000u, value);
+    }
 }
 
 void Voodoo::write32(u32 offset, u32 value) {
@@ -498,6 +753,7 @@ void Voodoo::write32(u32 offset, u32 value) {
         if (chips == 0 || (chips & register_write_targets(index)))
             write_reg_internal(index, value, false);
     } else if (offset < 0x800000u) {
+        flush_raster();
         lfb_write32(offset - 0x400000u, value);
     } else {
         texture_write32(offset - 0x800000u, value);
@@ -515,7 +771,18 @@ void Voodoo::tick(u64 cpu_cycles) {
     }
 }
 
+std::span<u8> Voodoo::texture_memory() {
+    // A retained writable span can change texture bytes between any two draws.
+    flush_raster();
+    raster_workers_.reset();
+    raster_threads_ = 1;
+    raster_stats_.threads = 1;
+    return tmu_;
+}
+
 void Voodoo::load_texture_rom(std::span<const u8> data) {
+    flush_raster();
+    if (raster_workers_) raster_workers_->texture_current = false;
     texture_rom_.assign(data.begin(), data.end());
     const std::size_t n = std::min(texture_rom_.size(), tmu_.size());
     std::copy_n(texture_rom_.begin(), n, tmu_.begin());
@@ -575,6 +842,7 @@ void Voodoo::Ics5342::write(u8 port, u8 value) {
 
 u32 Voodoo::read_reg_internal(u32 index) const {
     index &= 0x3ffcu;
+    if (index >= reg_pixels_in && index <= reg_pixels_out) flush_raster();
     switch (index) {
     case reg_status:
         return status_value();
@@ -587,15 +855,15 @@ u32 Voodoo::read_reg_internal(u32 index) const {
     case reg_tlod:
         return texture_lod();
     case reg_pixels_in:
-        return counter_pixels_in_ & 0xffffffu;
+        return pixel_counts_.in & 0xffffffu;
     case reg_chroma_fail:
-        return counter_chroma_fail_ & 0xffffffu;
+        return pixel_counts_.chroma_fail & 0xffffffu;
     case reg_zfunc_fail:
-        return counter_zfunc_fail_ & 0xffffffu;
+        return pixel_counts_.z_fail & 0xffffffu;
     case reg_afunc_fail:
-        return counter_afunc_fail_ & 0xffffffu;
+        return pixel_counts_.alpha_fail & 0xffffffu;
     case reg_pixels_out:
-        return counter_pixels_out_ & 0xffffffu;
+        return pixel_counts_.out & 0xffffffu;
     case reg_vretrace: {
         const u64 line = (tick_acc_ * u64(std::max(height_, 1))) / cycles_per_frame;
         return u32(std::max(0, height_ - int(line))) & 0xfffu;
@@ -708,11 +976,8 @@ void Voodoo::write_reg_internal(u32 index, u32 value, bool force) {
         return;
     case reg_nop_cmd:
         if (value & 1u) {
-            counter_pixels_in_ = 0;
-            counter_chroma_fail_ = 0;
-            counter_zfunc_fail_ = 0;
-            counter_afunc_fail_ = 0;
-            counter_pixels_out_ = 0;
+            flush_raster();
+            pixel_counts_ = {};
         }
         return;
     case reg_fastfill_cmd:
@@ -750,8 +1015,11 @@ void Voodoo::write_reg_internal(u32 index, u32 value, bool force) {
     case reg_fbi_init3:
         set_reg(index, value & ~fbi_strap_mask);
         return;
-    case reg_fbi_init1:
     case reg_fbi_init2:
+        if ((reg(index) ^ value) & (0x1ffu << 11)) flush_raster();
+        set_reg(index, value);
+        return;
+    case reg_fbi_init1:
     case reg_fbi_init4:
     case reg_backporch:
     case reg_hsync:
@@ -772,6 +1040,7 @@ void Voodoo::write_reg_internal(u32 index, u32 value, bool force) {
         const int w = int(value & 0x3ffu);
         const int h = int((value >> 16) & 0x3ffu);
         if (w >= 16 && h >= 16 && w <= 1024 && h <= 1024) {
+            flush_raster();
             width_ = w;
             height_ = h;
             output_.assign(std::size_t(width_) * std::size_t(height_), 0xff000000u);
@@ -803,6 +1072,7 @@ void Voodoo::write_reg_internal(u32 index, u32 value, bool force) {
     }
 
     if (index >= reg_fog_table && index < reg_fog_table + 128u) {
+        flush_raster();
         const unsigned n = (index - reg_fog_table) / 4u;
         fog_table_delta_[n * 2] = u8(value);
         fog_table_alpha_[n * 2] = u8(value >> 8);
@@ -816,6 +1086,7 @@ void Voodoo::write_reg_internal(u32 index, u32 value, bool force) {
         if (value & 0x80000000u) {
             // Palette writes share the NCC table 0 I/Q register space.
             if (slot >= 4 && slot < 12) {
+                flush_raster();
                 const unsigned p0 = (slot - 4) & 1u;
                 const unsigned pi = (((value >> 24) & 0x7fu) << 1) | p0;
                 clut_[pi & 0xffu] = ((value >> 16) & 0xffu) << 16 |
@@ -823,10 +1094,12 @@ void Voodoo::write_reg_internal(u32 index, u32 value, bool force) {
             }
             return;
         }
+        flush_raster();
         ncc0_[slot] = value;
         return;
     }
     if (index >= reg_ncc1 && index < reg_ncc1 + 48u) {
+        flush_raster();
         ncc1_[(index - reg_ncc1) / 4u] = value;
         return;
     }
@@ -870,7 +1143,7 @@ u16 Voodoo::read_color(int buffer, int x, int y) const {
     return u16(fbi_[off]) | (u16(fbi_[off + 1]) << 8);
 }
 
-void Voodoo::write_color(int buffer, int x, int y, u16 value) {
+void Voodoo::write_color(int buffer, int x, int y, u16 value) const {
     if (x < 0 || y < 0 || x >= width_ || y >= height_) return;
     const u32 off = color_base(buffer) + u32(std::size_t(y) * std::size_t(width_) + std::size_t(x)) * 2u;
     if (off + 1u >= fbi_.size()) return;
@@ -885,7 +1158,7 @@ u16 Voodoo::read_depth(int x, int y) const {
     return u16(fbi_[off]) | (u16(fbi_[off + 1]) << 8);
 }
 
-void Voodoo::write_depth(int x, int y, u16 value) {
+void Voodoo::write_depth(int x, int y, u16 value) const {
     if (x < 0 || y < 0 || x >= width_ || y >= height_) return;
     const u32 off = depth_base() + u32(std::size_t(y) * std::size_t(width_) + std::size_t(x)) * 2u;
     if (off + 1u >= fbi_.size()) return;
@@ -1088,8 +1361,15 @@ void Voodoo::texture_write32(u32 offset, u32 value) {
     if (tlod & (1u << 26)) { // tdata_swap: swap 16-bit shorts
         value = (value >> 16) | (value << 16);
     }
-    for (unsigned i = 0; i < count; ++i)
-        tmu_[(address + i) % tmu_.size()] = u8(value >> (i * 8));
+    const TextureUpload upload{address, value, count};
+    upload.apply(tmu_);
+    if (raster_workers_ && raster_workers_->texture_current) {
+        if (raster_workers_->commands.empty()) raster_workers_->broadcast(upload);
+        else {
+            raster_workers_->commands.emplace_back(upload);
+            if (raster_workers_->full()) flush_raster();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1141,7 +1421,10 @@ void Voodoo::level_size(int level, int& width, int& height) const {
 }
 
 bool Voodoo::level_present(int level) const {
-    const u32 tlod = texture_lod();
+    return level_present(texture_lod(), level);
+}
+
+bool Voodoo::level_present(u32 tlod, int level) {
     const bool split = (tlod & (1u << 19)) != 0;
     const int parity = int((tlod >> 18) & 1u);
     return !split || (level & 1) == parity;
@@ -1217,18 +1500,18 @@ Voodoo::Texel Voodoo::decode_texture_argb4444(u16 value) {
             expand4(value & 0xfu), expand4(value >> 12)};
 }
 
-Voodoo::Texel Voodoo::fetch_palette_texel(u8 index, u8 alpha) const {
-    const u32 color = clut_[index];
+Voodoo::Texel Voodoo::RasterContext::fetch_palette_texel(u8 index, u8 alpha) const {
+    const u32 color = device.clut_[index];
     return {u8(color >> 16), u8(color >> 8), u8(color), alpha};
 }
 
-Voodoo::Texel Voodoo::fetch_texel(const TextureSampler& sampler, std::size_t address) const {
+Voodoo::Texel Voodoo::RasterContext::fetch_texel(const TextureSampler& sampler, std::size_t address) const {
     Texel out;
     const int format = sampler.format;
     const bool ncc1 = (sampler.mode & (1u << 5)) != 0;
     address = sampler.mask ? address & sampler.mask : address % sampler.size;
     if (sampler.bytes == 1) {
-        const u8 v = tmu_[address];
+        const u8 v = texture[address];
         switch (format) {
         case 0: // 8-bit RGB 3-3-2
             out.r = expand3((v >> 5) & 7u);
@@ -1237,7 +1520,7 @@ Voodoo::Texel Voodoo::fetch_texel(const TextureSampler& sampler, std::size_t add
             break;
         case 1: { // 8-bit narrow channel YIQ
             const unsigned y = v >> 4;
-            const u8 yy = ncc_y(ncc1 ? ncc1_ : ncc0_, y);
+            const u8 yy = ncc_y(ncc1 ? device.ncc1_ : device.ncc0_, y);
             out.r = out.g = out.b = yy;
             break;
         }
@@ -1262,7 +1545,7 @@ Voodoo::Texel Voodoo::fetch_texel(const TextureSampler& sampler, std::size_t add
         }
     } else {
         const std::size_t next = address + 1 < sampler.size ? address + 1 : 0;
-        const u16 v = u16(tmu_[address]) | (u16(tmu_[next]) << 8);
+        const u16 v = u16(texture[address]) | (u16(texture[next]) << 8);
         switch (format) {
         case 8: // ARGB 8-3-3-2
             out.a = u8(v >> 8);
@@ -1273,7 +1556,7 @@ Voodoo::Texel Voodoo::fetch_texel(const TextureSampler& sampler, std::size_t add
         case 9: { // AYIQ 8-4-2-2
             out.a = u8(v >> 8);
             const unsigned y = (v >> 4) & 0xfu;
-            const u8 yy = ncc_y(ncc1 ? ncc1_ : ncc0_, y);
+            const u8 yy = ncc_y(ncc1 ? device.ncc1_ : device.ncc0_, y);
             out.r = out.g = out.b = yy;
             break;
         }
@@ -1300,7 +1583,7 @@ Voodoo::Texel Voodoo::fetch_texel(const TextureSampler& sampler, std::size_t add
     return out;
 }
 
-Voodoo::Texel Voodoo::sample_level(const TextureSampler& sampler, int level,
+Voodoo::Texel Voodoo::RasterContext::sample_level(const TextureSampler& sampler, int level,
                                   float s, float t, bool bilinear) const {
     const TextureLevel& mip = sampler.levels[level];
     const bool clamp_s = (sampler.mode & (1u << 6)) != 0;
@@ -1343,7 +1626,7 @@ Voodoo::Texel Voodoo::sample_level(const TextureSampler& sampler, int level,
     const auto [c00, c10, c01, c11] = [&] {
         const std::size_t mask = sampler.mask;
         if (mask) {
-            const u8* memory = tmu_.data();
+            const u8* memory = texture.data();
             const auto read16 = [&](std::size_t address) {
                 // Mip bases, row strides and 16-bit columns are even.
                 // The power-of-two mask preserves alignment at the RAM boundary.
@@ -1380,7 +1663,7 @@ Voodoo::Texel Voodoo::sample_level(const TextureSampler& sampler, int level,
     return out;
 }
 
-Voodoo::Texel Voodoo::sample_texture(const TextureSampler& sampler, float s, float t, float lod,
+Voodoo::Texel Voodoo::RasterContext::sample_texture(const TextureSampler& sampler, float s, float t, float lod,
                                     float lodmin, float lodmax, bool bilinear) const {
     if (!sampler.size || !finite(s) || !finite(t)) return {};
     const float clamped_lod = std::clamp(lod, 0.0f, 8.0f);
@@ -1388,8 +1671,8 @@ Voodoo::Texel Voodoo::sample_texture(const TextureSampler& sampler, float s, flo
         const bool valid_range = lodmin <= lodmax;
         const int first = valid_range ? int(std::floor(lodmin + 0.5f)) : 0;
         const int last = valid_range ? int(std::floor(lodmax + 0.5f)) : 8;
-        const int first_resident = first + int(!level_present(first));
-        const int last_resident = last - int(!level_present(last));
+        const int first_resident = first + int(!level_present(sampler.tlod, first));
+        const int last_resident = last - int(!level_present(sampler.tlod, last));
         if (first_resident > last_resident) return {};
 
         // Split packing stores every other level. Use the closest resident
@@ -1445,11 +1728,11 @@ u8 combine_channel(u32 control, u8 other, u8 local, u8 local_alpha, int selected
 
 } // namespace
 
-u32 Voodoo::combine(u32 iterated_rgb, u8 iterated_alpha, u32 tex_rgb,
-                    u8 tex_alpha, u8 other_alpha, u8 z) const {
-    const u32 cp = reg(reg_fbz_color_path);
-    const u32 c0 = reg(reg_color0);
-    const u32 c1 = reg(reg_color1);
+u32 Voodoo::RasterContext::combine(const Triangle& draw, u32 iterated_rgb, u8 iterated_alpha,
+                                   u32 tex_rgb, u8 tex_alpha, u8 other_alpha, u8 z) {
+    const u32 cp = draw.color_path;
+    const u32 c0 = draw.color0;
+    const u32 c1 = draw.color1;
     const auto channel = [](u32 color, unsigned shift) { return u8(color >> shift); };
 
     u32 other_rgb = 0;
@@ -1487,8 +1770,7 @@ u32 Voodoo::combine(u32 iterated_rgb, u8 iterated_alpha, u32 tex_rgb,
     return (u32(alpha) << 24) | pack_rgb(rgb(16), rgb(8), rgb(0));
 }
 
-u8 Voodoo::fog_alpha(float w, u8 iterated_alpha, u8 z) const {
-    const u32 fm = reg(reg_fog_mode);
+u8 Voodoo::RasterContext::fog_alpha(u32 fm, float w, u8 iterated_alpha, u8 z) const {
     if (fm & (1u << 4)) return z;
     if (fm & (1u << 3)) return iterated_alpha;
     float f = std::clamp(w, 0.0f, 1.0f);
@@ -1496,15 +1778,15 @@ u8 Voodoo::fog_alpha(float w, u8 iterated_alpha, u8 z) const {
     if (index < 0) index = 0;
     if (index > 63) index = 63;
     const float frac = f * 64.0f - float(index);
-    const float alpha = float(fog_table_alpha_[index]) +
-                        frac * (float(fog_table_delta_[index]) / 4.0f);
+    const float alpha = float(device.fog_table_alpha_[index]) +
+                        frac * (float(device.fog_table_delta_[index]) / 4.0f);
     return clamp_u8(int(std::lround(alpha)));
 }
 
-u32 Voodoo::apply_fog(u32 rgb, u8 iterated_alpha, u8 z, float w) const {
-    const u32 fm = reg(reg_fog_mode);
+u32 Voodoo::RasterContext::apply_fog(const Triangle& draw, u32 rgb, u8 iterated_alpha, u8 z, float w) const {
+    const u32 fm = draw.fog_mode;
     if (!(fm & 1u)) return rgb;
-    const u32 fog_color = reg(reg_fog_color);
+    const u32 fog_color = draw.fog_color;
     const u8 fr = u8(fog_color >> 16);
     const u8 fg = u8(fog_color >> 8);
     const u8 fb = u8(fog_color);
@@ -1517,7 +1799,7 @@ u32 Voodoo::apply_fog(u32 rgb, u8 iterated_alpha, u8 z, float w) const {
                         clamp_u8(int(u8(source)) + fb));
     }
 
-    const u8 af = fog_alpha(w, iterated_alpha, z);
+    const u8 af = fog_alpha(fm, w, iterated_alpha, z);
     const bool add = (fm & (1u << 1)) == 0;
 
     const auto mix = [&](u8 src, u8 fog_c) -> int {
@@ -1532,9 +1814,8 @@ u32 Voodoo::apply_fog(u32 rgb, u8 iterated_alpha, u8 z, float w) const {
     return pack_rgb(r, g, b);
 }
 
-u32 Voodoo::blend(u32 src, u32 dst, u8 src_alpha, u8 dst_alpha,
-                  u32 src_before_fog) const {
-    const u32 am = reg(reg_alpha_mode);
+u32 Voodoo::RasterContext::blend(u32 am, u32 src, u32 dst, u8 src_alpha,
+                                 u8 dst_alpha, u32 src_before_fog) {
     if (!(am & (1u << 4))) return src;
 
     const auto factor = [&](unsigned code, bool source, u8 src_c, u8 dst_c,
@@ -1579,9 +1860,11 @@ u32 Voodoo::blend(u32 src, u32 dst, u8 src_alpha, u8 dst_alpha,
 // Triangle rasterizer
 // ---------------------------------------------------------------------------
 
-void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpixel,
-                         const TextureSampler* sampler) {
-    const u32 fbz = reg(reg_fbz_mode);
+void Voodoo::RasterContext::shade_pixel(int x, int y, int screen_y, const Triangle& draw,
+                                       u32& stipple, const TextureSampler* sampler) {
+    const Params& p = draw.params;
+    const bool subpixel = (draw.color_path & (1u << 26)) != 0;
+    const u32 fbz = draw.fbz;
     const float px = float(x) + (subpixel ? 0.5f : 0.0f);
     const float py = float(y) + (subpixel ? 0.5f : 0.0f);
     const float ox = px - p.ax;
@@ -1600,11 +1883,10 @@ void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpi
         return;
     }
 
-    ++counter_pixels_in_;
+    ++counts.in;
 
     // ---- stipple masking ----------------------------------------------
     if (fbz & (1u << 2)) {
-        u32 stipple = reg(reg_stipple);
         if (fbz & (1u << 12)) {
             // 4x8 spatial pattern: Y[1:0] selects the byte, X[2:0] the bit.
             const u32 row = u32(screen_y & 3);
@@ -1614,13 +1896,9 @@ void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpi
         } else {
             // Rotate mode: bit 31 masks the pixel and the register is
             // rotated right-to-left for every processed pixel.
-            if ((stipple & 0x80000000u) == 0) {
-                stipple = (stipple << 1) | (stipple >> 31);
-                set_reg(reg_stipple, stipple);
-                return;
-            }
-            stipple = (stipple << 1) | (stipple >> 31);
-            set_reg(reg_stipple, stipple);
+            const bool enabled = (stipple & 0x80000000u) != 0;
+            stipple = std::rotl(stipple, 1);
+            if (!enabled) return;
         }
     }
 
@@ -1635,7 +1913,7 @@ void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpi
     // ---- texture lookup ------------------------------------------------
     u32 tex_rgb = 0x00ffffffu;
     u8 tex_a = 255;
-    const u32 cp = reg(reg_fbz_color_path);
+    const u32 cp = draw.color_path;
     if (sampler) {
         const u32 tmode = sampler->mode;
         float s = sw, t = tw;
@@ -1690,13 +1968,13 @@ void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpi
     // ---- chroma key ----------------------------------------------------
     // The comparison happens immediately after texture lookup, before the
     // colour combine unit and the fog unit.
-    const u32 chroma = reg(reg_chroma_key);
+    const u32 chroma = draw.chroma_key;
     const u32 chroma_rgb = sampler ? tex_rgb : iter_rgb;
     if ((fbz & (1u << 1)) &&
         ((chroma_rgb >> 16) & 0xffu) == ((chroma >> 16) & 0xffu) &&
         ((chroma_rgb >> 8) & 0xffu) == ((chroma >> 8) & 0xffu) &&
         (chroma_rgb & 0xffu) == (chroma & 0xffu)) {
-        ++counter_chroma_fail_;
+        ++counts.chroma_fail;
         return;
     }
 
@@ -1705,19 +1983,19 @@ void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpi
     switch ((cp >> 2) & 3u) {
     case 0: other_alpha = iter_a; break;
     case 1: other_alpha = tex_a; break;
-    case 2: other_alpha = u8(reg(reg_color1) >> 24); break;
+    case 2: other_alpha = u8(draw.color1 >> 24); break;
     }
     // The mask checks the a_other selector output before the ACU arithmetic.
     if ((fbz & (1u << 13)) && (other_alpha & 1u) == 0) {
-        ++counter_afunc_fail_;
+        ++counts.alpha_fail;
         return;
     }
-    const u32 argb = combine(iter_rgb, iter_a, tex_rgb, tex_a, other_alpha, z8);
+    const u32 argb = combine(draw, iter_rgb, iter_a, tex_rgb, tex_a, other_alpha, z8);
     const u32 src_rgb = argb & 0x00ffffffu;
     const u8 src_a = u8(argb >> 24);
 
     // ---- alpha test ----------------------------------------------------
-    const u32 am = reg(reg_alpha_mode);
+    const u32 am = draw.alpha_mode;
     if (am & 1u) {
         const int ref = int((am >> 24) & 0xffu);
         const int val = int(src_a);
@@ -1733,17 +2011,17 @@ void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpi
         case 7: pass = true; break;
         }
         if (!pass) {
-            ++counter_afunc_fail_;
+            ++counts.alpha_fail;
             return;
         }
     }
 
     // ---- fog -----------------------------------------------------------
     const u32 before_fog = src_rgb;
-    u32 shaded = apply_fog(src_rgb, iter_a, z8, winv);
+    u32 shaded = apply_fog(draw, src_rgb, iter_a, z8, winv);
 
     // ---- depth test ----------------------------------------------------
-    const u32 za = reg(reg_za_color);
+    const u32 za = draw.za_color;
     int depth_src = z_int;
     if (fbz & (1u << 3)) {
         depth_src = clamp_int(int(std::lround((1.0f - std::clamp(winv, 0.0f, 1.0f)) * 65535.0f)),
@@ -1753,7 +2031,7 @@ void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpi
     const int depth_cmp = (fbz & (1u << 20)) ? int(za & 0xffffu) : depth_src;
 
     if (fbz & (1u << 4)) {
-        const int dst = int(read_depth(x, screen_y));
+        const int dst = int(device.read_depth(x, screen_y));
         bool pass = false;
         switch ((fbz >> 5) & 7u) {
         case 0: pass = false; break;
@@ -1766,41 +2044,36 @@ void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpi
         case 7: pass = true; break;
         }
         if (!pass) {
-            ++counter_zfunc_fail_;
+            ++counts.z_fail;
             return;
         }
-        if (fbz & (1u << 10)) write_depth(x, screen_y, u16(depth_src));
+        if (fbz & (1u << 10)) device.write_depth(x, screen_y, u16(depth_src));
     }
 
     // ---- alpha blending ------------------------------------------------
-    const int buffer = color_buffer(int((fbz >> 14) & 3u));
-    const u16 dst565 = read_color(buffer, x, screen_y);
+    const u16 dst565 = device.read_color(draw.buffer, x, screen_y);
     const Rgba8 dst8 = expand_565(dst565);
     const u32 dst_rgb = pack_rgb(dst8.r, dst8.g, dst8.b);
     if (am & (1u << 4)) {
         const u8 dst_alpha = 255;
-        shaded = blend(shaded, dst_rgb, src_a, dst_alpha, before_fog);
+        shaded = blend(am, shaded, dst_rgb, src_a, dst_alpha, before_fog);
     }
 
     // ---- write back ----------------------------------------------------
     if (!(fbz & (1u << 9))) {
         // The colour mask disables the memory write but the pixel still
         // counts as processed by the pipeline.
-        ++counter_pixels_out_;
+        ++counts.out;
         return;
     }
     const bool dither = (fbz & (1u << 8)) != 0;
     const bool mode2x2 = (fbz & (1u << 11)) != 0;
     const u16 out = dither_565(u8(shaded >> 16), u8(shaded >> 8), u8(shaded), x, screen_y, dither, mode2x2);
-    write_color(buffer, x, screen_y, out);
-    ++counter_pixels_out_;
+    device.write_color(draw.buffer, x, screen_y, out);
+    ++counts.out;
 }
 
 void Voodoo::execute_triangle() {
-    // Rasterization is triggered by the triangle-command register write, i.e.
-    // inside the guest's MMIO access; charging it to Voodoo (and not to the
-    // CPU phase) is what makes the 3D cost visible in the F3 panel.
-    PerfScope scope(PerfNode::Voodoo);
     ++triangles_;
     perf().add_event(PerfNode::Voodoo);
     const Params& p = params_;
@@ -1841,14 +2114,38 @@ void Voodoo::execute_triangle() {
     if (y0 > y1) return;
 
     const u32 cp = reg(reg_fbz_color_path);
-    const bool subpixel = (cp & (1u << 26)) != 0;
     const bool textured = (cp & (1u << 27)) != 0 && (reg(reg_fbi_init3) & (1u << 6)) == 0;
-    const TextureSampler sampler = textured ? make_texture_sampler() : TextureSampler{};
+    const int buffer = color_buffer(int((fbz >> 14) & 3u));
+    Triangle draw{params_, textured ? make_texture_sampler() : TextureSampler{},
+                  fbz, cp, reg(reg_alpha_mode), reg(reg_fog_mode), reg(reg_fog_color),
+                  reg(reg_za_color), reg(reg_chroma_key), reg(reg_color0), reg(reg_color1),
+                  reg(reg_stipple), y0, y1, clip_left, clip_right, y_origin, buffer, textured};
+
+    const bool rotating_stipple = (fbz & (1u << 2)) && !(fbz & (1u << 12));
+    if (prepare_raster_workers(rotating_stipple)) {
+        raster_workers_->commands.emplace_back(draw);
+        if (raster_workers_->full()) flush_raster();
+        return;
+    }
+
+    PerfScope scope(PerfNode::Voodoo);
+    RasterContext raster{*this, tmu_};
+    raster.render(draw, 0, 1, draw.stipple);
+    merge_pixels(raster.counts);
+    if (rotating_stipple) set_reg(reg_stipple, draw.stipple);
+}
+
+void Voodoo::RasterContext::render(const Triangle& draw, int row, int step, u32& stipple) {
+    const Params& p = draw.params;
+    const bool bottom_up = (draw.fbz & (1u << 17)) != 0;
+    const bool clipping = (draw.fbz & 1u) != 0;
+    const TextureSampler* sampler = draw.textured ? &draw.sampler : nullptr;
     const float vx[3] = {p.ax, p.bx, p.cx};
     const float vy[3] = {p.ay, p.by, p.cy};
 
-    for (int y = y0; y <= y1; ++y) {
-        const int screen_y = bottom_up ? y_origin - y : y;
+    for (int y = first_owned_row(draw.y0, draw.y_origin, bottom_up, row, step);
+         y <= draw.y1; y += step) {
+        const int screen_y = bottom_up ? draw.y_origin - y : y;
         const float yc = float(y) + 0.5f;
         float crossings[4];
         int count = 0;
@@ -1880,47 +2177,58 @@ void Voodoo::execute_triangle() {
         int x0 = int(std::ceil(std::clamp(left, -1.0e6f, 1.0e6f) - 0.5f));
         int x1 = int(std::floor(std::clamp(right, -1.0e6f, 1.0e6f) - 0.5f));
         if (clipping) {
-            x0 = std::max(x0, clip_left);
-            x1 = std::min(x1, clip_right);
+            x0 = std::max(x0, draw.clip_left);
+            x1 = std::min(x1, draw.clip_right);
         }
         x0 = std::max(x0, 0);
-        x1 = std::min(x1, width_ - 1);
+        x1 = std::min(x1, device.width_ - 1);
         for (int x = x0; x <= x1; ++x)
-            shade_pixel(x, y, screen_y, p, subpixel, textured ? &sampler : nullptr);
+            shade_pixel(x, y, screen_y, draw, stipple, sampler);
     }
 }
 
 void Voodoo::fast_fill() {
-    PerfScope scope(PerfNode::Voodoo);
     const u32 lr = reg(reg_clip_lr);
     const u32 ly = reg(reg_clip_y);
+    const u32 fbz = reg(reg_fbz_mode);
+    const bool bottom_up = (fbz & (1u << 17)) != 0;
+    const int y_origin = int(reg(reg_fbi_init3) >> 22);
     const int left = int((lr >> 16) & 0x3ffu);
-    const int right = int(lr & 0x3ffu);
-    const int low = int((ly >> 16) & 0x3ffu);
-    const int high = int(ly & 0x3ffu);
+    const int right = std::min(int(lr & 0x3ffu), width_);
+    const int low = std::max(int((ly >> 16) & 0x3ffu), bottom_up ? y_origin - height_ + 1 : 0);
+    const int high = std::min(int(ly & 0x3ffu), bottom_up ? y_origin + 1 : height_);
     if (right <= left || high <= low) return;
 
-    const u32 fbz = reg(reg_fbz_mode);
-    const int buffer = color_buffer(int((fbz >> 14) & 3u));
-    const u32 c1 = reg(reg_color1);
-    const u8 r = u8(c1 >> 16), g = u8(c1 >> 8), b = u8(c1);
-    const u16 depth = u16(reg(reg_za_color) & 0xffffu);
+    const Fill fill{left, right, low, high, y_origin, color_buffer(int((fbz >> 14) & 3u)),
+                    fbz, reg(reg_color1), u16(reg(reg_za_color))};
+    if (prepare_raster_workers()) {
+        raster_workers_->commands.emplace_back(fill);
+        if (raster_workers_->full()) flush_raster();
+        return;
+    }
+
+    PerfScope scope(PerfNode::Voodoo);
+    RasterContext raster{*this, tmu_};
+    raster.render(fill, 0, 1);
+    merge_pixels(raster.counts);
+}
+
+void Voodoo::RasterContext::render(const Fill& fill, int row, int step) {
+    const u8 r = u8(fill.color >> 16), g = u8(fill.color >> 8), b = u8(fill.color);
+    const u32 fbz = fill.fbz;
     const bool dither = (fbz & (1u << 8)) != 0;
     const bool mode2x2 = (fbz & (1u << 11)) != 0;
     const bool bottom_up = (fbz & (1u << 17)) != 0;
-    const int y_origin = int(reg(reg_fbi_init3) >> 22);
-
-    for (int y = low; y < high; ++y) {
-        const int sy = bottom_up ? y_origin - y : y;
-        if (sy < 0 || sy >= height_) continue;
-        for (int x = left; x < right; ++x) {
-            if (x < 0 || x >= width_) continue;
+    for (int y = first_owned_row(fill.low, fill.y_origin, bottom_up, row, step);
+         y < fill.high; y += step) {
+        const int sy = bottom_up ? fill.y_origin - y : y;
+        for (int x = fill.left; x < fill.right; ++x) {
             if (fbz & (1u << 9)) {
                 const u16 color = dither_565(r, g, b, x, sy, dither, mode2x2);
-                write_color(buffer, x, sy, color);
-                ++counter_pixels_out_;
+                device.write_color(fill.buffer, x, sy, color);
+                ++counts.out;
             }
-            if (fbz & (1u << 10)) write_depth(x, sy, depth);
+            if (fbz & (1u << 10)) device.write_depth(x, sy, fill.depth);
         }
     }
 }
@@ -1936,6 +2244,7 @@ void Voodoo::swap_buffers() {
 }
 
 void Voodoo::update_output() {
+    flush_raster();
     // 565 framebuffer -> host XRGB surface.  It runs from tick() once per
     // frame and from the guest's swapbuffer command; both are Voodoo work.
     PerfScope scope(PerfNode::Voodoo);

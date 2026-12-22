@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "voodoo.hpp"
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
@@ -111,6 +112,11 @@ CommandLine parse_command_line(int argc, char** argv, SystemConfig defaults) {
         else if (a == "--floppy-b") c.storage.floppy_b_path = need(a);
         else if (a == "--s3-memory") c.video.s3_memory_mb = parse_u32(need(a), "S3 memory");
         else if (a == "--voodoo-memory") c.video.voodoo_memory_mb = parse_u32(need(a), "Voodoo memory");
+        else if (a == "--voodoo-threads") {
+            const u32 n = parse_u32(need(a), "Voodoo threads");
+            if (n < 1 || n > Voodoo::max_raster_threads) throw Error("--voodoo-threads expects 1..4");
+            c.video.voodoo_threads = n;
+        }
         else if (a == "--no-voodoo") c.video.voodoo_enabled = false;
         else if (a == "--no-audio") c.audio.enabled = false;
         else if (a == "--sb-irq") {
@@ -273,6 +279,7 @@ void print_usage(const char* argv0) {
         "oldbox %s - 1998 Pentium II reference machine emulator\n"
         "usage: %s [options]\n"
         "       %s                      (no options, or --launcher: open the game library)\n\n"
+        "  --voodoo-threads N     Raster threads, 1..4 (default 4, 1 uses serial rasterization)\n"
         "  --no-jit               Use the interpreter for all CPU instructions\n"
         "  --cpu 233|333|z86      Pentium II model, or the Verilated z86 RTL core (OLDBOX_WITH_Z86 build, Linux)\n"
         "  --memory MiB           SDRAM size, power of two (default 64)\n"

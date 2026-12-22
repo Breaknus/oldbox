@@ -52,7 +52,10 @@ Machine::Machine(SystemConfig cfg)
       }),
       s3_(bus_, cfg_.video.s3_memory_mb, sched_mhz_,
           [this](int irq, bool level) { piix4_.pic().set_line(irq, level); }),
-      voodoo_(cfg_.video.voodoo_enabled ? std::make_unique<Voodoo>(bus_, cfg_.video.voodoo_memory_mb) : nullptr),
+      voodoo_(cfg_.video.voodoo_enabled
+                  ? std::make_unique<Voodoo>(bus_, cfg_.video.voodoo_memory_mb,
+                                             Voodoo::TextureLodLayout::Sst1, cfg_.video.voodoo_threads)
+                  : nullptr),
       ata_(bus_, [this](int irq, bool level) { piix4_.pic().set_line(irq, level); }),
       floppy_(bus_, piix4_.dma(), [this](int irq, bool level) { piix4_.pic().set_line(irq, level); }),
       usb_(bus_, &piix4_) {
@@ -913,6 +916,11 @@ std::string Machine::status_text() const {
     o << std::format("CPU JIT blocks={} instructions={} x87={}\n",
                      jit.blocks, jit.instructions, jit.x87);
 #endif
+    if (voodoo_) {
+        const auto raster = voodoo_->raster_stats();
+        o << std::format("Voodoo raster threads={} batches={} worker_pixels={} serial_fallbacks={}\n",
+                         raster.threads, raster.batches, raster.worker_pixels, raster.serial_fallbacks);
+    }
     o << perf().summary_line() << "\n";
     o << std::format("CPU at  {:04x}:{:08x}  CSBASE={:08x} CR0={:08x} EFLAGS={:08x} ESP={:08x} SS={:04x} SSBASE={:08x}\n",
                      cpu_.state().seg[1].selector, cpu_.state().eip, cpu_.state().seg[1].base, cpu_.state().cr0, cpu_.state().eflags,

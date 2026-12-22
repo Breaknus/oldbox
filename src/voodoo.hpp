@@ -15,7 +15,17 @@ class Voodoo : public PciDevice, public MemoryDevice, public VideoSource {
 public:
     enum class TextureLodLayout { Sst1, Extended28 };
 
-    Voodoo(Bus& bus, u32 memory_mb, TextureLodLayout lod_layout = TextureLodLayout::Sst1);
+    static constexpr unsigned max_raster_threads = 4;
+
+    struct RasterStats {
+        unsigned threads = 1;
+        u64 batches = 0;
+        u64 worker_pixels = 0;
+        u64 serial_fallbacks = 0;
+    };
+
+    Voodoo(Bus& bus, u32 memory_mb, TextureLodLayout lod_layout = TextureLodLayout::Sst1,
+           unsigned raster_threads = max_raster_threads);
     ~Voodoo() override;
 
     void reset();
@@ -27,12 +37,13 @@ public:
     [[nodiscard]] u64 frames() const { return frames_; }
     [[nodiscard]] u64 triangles() const { return triangles_; }
     [[nodiscard]] u32 status() const;
+    [[nodiscard]] RasterStats raster_stats() const;
     // index is the documented register byte address (e.g. 0x104 for
     // fbzColorPath), not a dword index.
     [[nodiscard]] u32 read_reg(u32 index) const;
     void write_reg(u32 index, u32 value);
     [[nodiscard]] std::span<const u8> texture_memory() const { return tmu_; }
-    [[nodiscard]] std::span<u8> texture_memory() { return tmu_; }
+    [[nodiscard]] std::span<u8> texture_memory();
 
     void on_bar_written(u8 index, u32 value, u32 size) override;
     u32 config_read32(u8 off) override;
@@ -68,6 +79,16 @@ private:
         unsigned bytes;
         std::size_t size, mask;
     };
+    struct Triangle;
+    struct Fill;
+    struct TextureUpload;
+    struct RasterContext;
+    struct RasterWorkers;
+
+    struct PixelCounts {
+        u32 in = 0, chroma_fail = 0, z_fail = 0, alpha_fail = 0, out = 0;
+    };
+
     struct Ics5342 {
         static constexpr u8 pll_control = 0x0e;
         // Power-on M/N pairs from the CLK0 and CLK1 frequency tables.
@@ -100,42 +121,32 @@ private:
     [[nodiscard]] u32 color_base(int buffer) const;
     [[nodiscard]] u32 depth_base() const;
     [[nodiscard]] u16 read_color(int buffer, int x, int y) const;
-    void write_color(int buffer, int x, int y, u16 value);
+    void write_color(int buffer, int x, int y, u16 value) const;
     [[nodiscard]] u16 read_depth(int x, int y) const;
-    void write_depth(int x, int y, u16 value);
+    void write_depth(int x, int y, u16 value) const;
 
     // ---- rendering -----------------------------------------------------
     void execute_triangle();
-    void shade_pixel(int x, int y, int screen_y, const Params& p, bool subpixel,
-                     const TextureSampler* sampler);
     void fast_fill();
     void swap_buffers();
     void update_output();
-    [[nodiscard]] u8 fog_alpha(float w, u8 iterated_alpha, u8 z) const;
-    [[nodiscard]] u32 apply_fog(u32 rgb, u8 iterated_alpha, u8 z, float w) const;
-    [[nodiscard]] u32 combine(u32 iterated_rgb, u8 iterated_alpha, u32 tex_rgb,
-                              u8 tex_alpha, u8 other_alpha, u8 z) const;
-    [[nodiscard]] u32 blend(u32 src, u32 dst, u8 src_alpha, u8 dst_alpha,
-                            u32 src_before_fog) const;
+    void flush_raster() const;
+    void clear_raster_queue();
+    [[nodiscard]] bool prepare_raster_workers(bool ordered = false);
+    void merge_pixels(const PixelCounts& counts) const;
 
     // ---- texture -------------------------------------------------------
     [[nodiscard]] u32 texture_lod() const;
     [[nodiscard]] unsigned texel_bytes() const;
     void level_size(int level, int& width, int& height) const;
     [[nodiscard]] bool level_present(int level) const;
+    [[nodiscard]] static bool level_present(u32 tlod, int level);
     [[nodiscard]] u32 level_offset(int first, int level) const;
     [[nodiscard]] u32 texture_base(int first) const;
     [[nodiscard]] std::size_t texture_address(int level, int s, int t) const;
     [[nodiscard]] TextureSampler make_texture_sampler() const;
     [[nodiscard]] static Texel decode_texture_rgb565(u16 value);
     [[nodiscard]] static Texel decode_texture_argb4444(u16 value);
-    [[nodiscard]] Texel fetch_palette_texel(u8 index, u8 alpha = 255) const;
-    [[nodiscard]] Texel fetch_texel(const TextureSampler& sampler, std::size_t address) const;
-    [[nodiscard]] Texel sample_level(const TextureSampler& sampler, int level,
-                                     float s, float t, bool bilinear) const;
-    [[nodiscard]] Texel sample_texture(const TextureSampler& sampler, float s, float t, float lod,
-                                       float lodmin, float lodmax, bool bilinear) const;
-
     // ---- linear frame buffer / texture windows ------------------------
     [[nodiscard]] u8 lfb_read8(u32 offset) const;
     [[nodiscard]] u16 lfb_read16(u32 offset) const;
@@ -148,7 +159,8 @@ private:
 
     Bus& bus_;
     const u32 tlod_mask_;
-    std::vector<u8> fbi_;
+    // Const device reads can commit preceding raster work before observing it.
+    mutable std::vector<u8> fbi_;
     std::vector<u8> tmu_;
     std::vector<u8> texture_rom_;
     std::vector<u32> output_;
@@ -159,11 +171,7 @@ private:
     std::array<u32, 12> ncc0_{};
     std::array<u32, 12> ncc1_{};
     Params params_{};
-    u32 counter_pixels_in_ = 0;
-    u32 counter_chroma_fail_ = 0;
-    u32 counter_zfunc_fail_ = 0;
-    u32 counter_afunc_fail_ = 0;
-    u32 counter_pixels_out_ = 0;
+    mutable PixelCounts pixel_counts_;
     u64 triangles_ = 0;
     u64 frames_ = 0;
     u64 tick_acc_ = 0;
@@ -176,6 +184,10 @@ private:
     u32 bar_base_ = 0;
     Ics5342 dac_;
     u8 dac_read_latch_ = 0;
+
+    unsigned raster_threads_;
+    std::unique_ptr<RasterWorkers> raster_workers_;
+    mutable RasterStats raster_stats_;
 };
 
 } // namespace oldbox

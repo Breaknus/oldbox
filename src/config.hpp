@@ -14,6 +14,7 @@ struct VideoConfig {
     u32 s3_memory_mb = 4;
     u32 voodoo_memory_mb = 4;
     bool voodoo_enabled = true;
+    unsigned voodoo_threads = 4;
 };
 
 struct AudioConfig {
