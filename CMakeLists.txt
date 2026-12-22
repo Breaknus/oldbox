@@ -71,8 +71,17 @@ add_library(oldbox_core STATIC
     src/emu8000.cpp
     src/ata.cpp
     src/floppy.cpp
+    src/sha256.cpp
+    src/scan_process.cpp
+    src/disk_inspect.cpp
+    src/game_library.cpp
+    src/launch_plan.cpp
 )
 target_include_directories(oldbox_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(oldbox_core SYSTEM PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann)
 target_compile_definitions(oldbox_core PUBLIC OLDBOX_VERSION="${PROJECT_VERSION}")
 oldbox_warnings(oldbox_core)
 
@@ -178,9 +187,10 @@ if(OLDBOX_WITH_SDL)
     else()
         find_package(SDL3 3.2 REQUIRED)
     endif()
-    add_executable(oldbox src/main.cpp src/sdl3.cpp)
+    add_executable(oldbox src/main.cpp src/sdl3.cpp src/launcher.cpp src/ui_text.cpp)
     target_compile_definitions(oldbox PRIVATE OLDBOX_WITH_SDL)
     target_link_libraries(oldbox PRIVATE oldbox_core SDL3::SDL3)
+    target_include_directories(oldbox SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
     if(WIN32)
         target_compile_definitions(oldbox PRIVATE SDL_MAIN_HANDLED NOMINMAX WIN32_LEAN_AND_MEAN)
     endif()
@@ -198,13 +208,19 @@ if(WIN32)
     target_sources(oldbox PRIVATE src/oldbox.rc)
 endif()
 
+# Batch scan preprocessor (disc deskew/restoration, cover deskew).  The
+# launcher applies the same code when importing scans.
+add_executable(oldbox_scans src/scan_tool.cpp)
+target_link_libraries(oldbox_scans PRIVATE oldbox_core)
+oldbox_warnings(oldbox_scans)
+
 if(OLDBOX_BUILD_TESTS)
     enable_testing()
     add_executable(oldbox_tests tests/test_main.cpp tests/test_cpu_z86_fuzz.cpp tests/test_cpu.cpp tests/test_cpu_audit.cpp tests/test_cpu_instructions.cpp tests/test_cpu_modes.cpp tests/test_cpu_system.cpp tests/test_cpu_pins.cpp tests/test_cpu_fpu.cpp tests/test_io.cpp tests/test_trace.cpp tests/test_voodoo.cpp
         tests/test_s3.cpp tests/test_audio.cpp tests/test_audio_config.cpp tests/test_opl_timing.cpp tests/test_opl_envelope.cpp tests/test_storage.cpp tests/test_devices.cpp
         tests/test_chipset.cpp
         tests/test_keyboard.cpp tests/test_machine.cpp tests/test_console.cpp tests/test_perf.cpp
-        tests/test_usb.cpp tests/test_state.cpp)
+        tests/test_usb.cpp tests/test_state.cpp tests/test_launcher_core.cpp)
     target_link_libraries(oldbox_tests PRIVATE oldbox_core)
     target_include_directories(oldbox_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     oldbox_warnings(oldbox_tests)

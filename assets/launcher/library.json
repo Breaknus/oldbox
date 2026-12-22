@@ -1,0 +1,926 @@
+{
+  "schema": 1,
+  "fingerprint_version": "v1",
+  "updated": "2026-12-22T11:25:23Z",
+  "games": [
+    {
+      "id": "starcraft-brood-war",
+      "title": "StarCraft: Brood War",
+      "year": 1998,
+      "publisher": "Blizzard Entertainment",
+      "developer": "Blizzard Entertainment",
+      "genre": "Стратегия в реальном времени",
+      "platform": "Windows 95",
+      "description": "StarCraft: Brood War (с англ. — «Звёздное ремесло: Война стай») — дополнение к компьютерной игре в жанре стратегии в реальном времени StarCraft, которое было выпущено в США 30 ноября 1998 года компанией Blizzard Entertainment.\nДополнение Brood War добавило три новые кампании, продолжающие игровую историю там, где остановилось повествование оригинального StarCraft. Также каждая раса получила новые юниты, технические улучшения, музыкальные треки и тайл-изображения для карт.\nBrood War была хорошо принята игровой прессой, отметившей её игровую полноценность, отличающуюся от обычного дополнения. К 31 мая 2007 года StarCraft и Brood War разошлись общим тиражом в 10 000 000 копий. Дополнение, как и оригинальная игра, стало особенно популярным в Южной Корее, где в турнирах по ней участвуют профессиональные игроки и команды. StarCraft предлагает игроку выбор из трёх отличных друг от друга игровых рас. Это протоссы — владеющие псионическими способностями и высокими технологиями гуманоиды, терраны — потомки переселенцев с планеты Земля, и зерги — раса существ, по своему устройству и внешнему виду напоминающих общественных насекомых.\nКонечной целью большинства игровых заданий...",
+      "description_source": "wikipedia",
+      "description_url": "https://ru.wikipedia.org/wiki/StarCraft:_Brood_War",
+      "requirements": {
+        "os": [
+          "win95"
+        ],
+        "install_mb": 0,
+        "requires_hdd": false
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [],
+      "artwork": {
+        "cover": "launcher/scans/starcraft-brood-war/cover.jpg",
+        "back": "launcher/scans/starcraft-brood-war/back.jpg",
+        "disc": "launcher/scans/starcraft-brood-war/disc.png",
+        "gallery": [],
+        "discs": [
+          {
+            "label": "",
+            "path": "launcher/scans/starcraft-brood-war/disc.png"
+          }
+        ]
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "mechcommander",
+      "title": "MechCommander",
+      "year": 1998,
+      "publisher": "MicroProse",
+      "developer": "FASA Interactive",
+      "genre": "Тактическая стратегия",
+      "platform": "Windows 95",
+      "description": "MechCommander — компьютерная тактическая игра, действие которой происходит во вселенной BattleTech, разработанная компанией FASA Interactive и изданная MicroProse в 1998 году. В 1999 году для игры вышло дополнение MechCommander: Desperate Measures.",
+      "description_source": "wikipedia",
+      "description_url": "https://ru.wikipedia.org/wiki/MechCommander",
+      "requirements": {
+        "os": [
+          "win95"
+        ],
+        "install_mb": 0,
+        "requires_hdd": false
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [],
+      "artwork": {
+        "cover": "launcher/scans/mechcommander/cover.jpg",
+        "back": "launcher/scans/mechcommander/back.jpg",
+        "disc": "launcher/scans/mechcommander/disc.png",
+        "gallery": [],
+        "discs": [
+          {
+            "label": "",
+            "path": "launcher/scans/mechcommander/disc.png"
+          }
+        ]
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "programming-aya-1999",
+      "title": "Программирование AЯ (1999)",
+      "year": 1999,
+      "publisher": "",
+      "developer": "",
+      "genre": "Программное обеспечение",
+      "platform": "IBM PC",
+      "description": "Сборник «Программирование AЯ» (1999) — коллекция программ и утилит для программистов: среды разработки, компиляторы, библиотеки и вспомогательные инструменты. На обложке надпись «ПРОГРАММИРОВАНИЕ 1999 … ОТ … ДО …». Диск из серии «AЯ».",
+      "description_source": "manual",
+      "description_url": "",
+      "requirements": {
+        "os": [],
+        "install_mb": 0,
+        "requires_hdd": false
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [],
+      "artwork": {
+        "cover": "launcher/scans/programming-aya-1999/cover.jpg",
+        "back": "launcher/scans/programming-aya-1999/back.jpg",
+        "disc": "launcher/scans/programming-aya-1999/disc.png",
+        "gallery": [],
+        "discs": [
+          {
+            "label": "",
+            "path": "launcher/scans/programming-aya-1999/disc.png"
+          }
+        ]
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "quake-2",
+      "title": "Quake II",
+      "year": 1997,
+      "publisher": "Activision",
+      "developer": "id Software",
+      "genre": "Шутер от первого лица",
+      "platform": "Windows 95",
+      "description": "Quake II — компьютерная игра в жанре шутера от первого лица, вышедшая 9 декабря 1997 года. Разработана компанией id Software, издана Activision. Музыка к игре написана Sonic Mayhem.\n10 августа 2023 года вышла ремастированная версия Quake II, разработанная Nightdive Studios для платформ Nintendo Switch, PlayStation 4, PlayStation 5, Microsoft Windows, Xbox One и Xbox Series X/S. Обновлённая версия включает в себя основную игру, два дополнения, эпизод из версии игры для Nintendo 64, а также совершенно новый эпизод, разработанный компанией MachineGames. Игра разделена на 36 уровней, обязательных для прохождения игры, и 3 секретных. На каждом уровне раскиданы различные бонусы — оружие, аптечки и боеприпасы. По мере продвижения главный герой получает всё более мощное оружие и броню; в свою очередь, его противники строгги становятся сильнее и многочисленнее, появляются новые виды противников, обладающие специальными способностями — например медики, воскрешающие убитых.",
+      "description_source": "wikipedia",
+      "description_url": "https://ru.wikipedia.org/wiki/Quake_II",
+      "requirements": {
+        "os": [
+          "win95"
+        ],
+        "install_mb": 50,
+        "requires_hdd": true
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [],
+      "artwork": {
+        "cover": "launcher/scans/quake-2/cover.jpg",
+        "back": "launcher/scans/quake-2/back.jpg",
+        "disc": "launcher/scans/quake-2/disc.png",
+        "gallery": [],
+        "discs": [
+          {
+            "label": "",
+            "path": "launcher/scans/quake-2/disc.png"
+          }
+        ]
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "might-and-magic-ix",
+      "title": "Might and Magic IX",
+      "year": 2002,
+      "publisher": "3DO / Бука",
+      "developer": "New World Computing",
+      "genre": "Ролевая игра",
+      "platform": "Windows",
+      "description": "Might and Magic IX — компьютерная ролевая игра, созданная компанией New World Computing для Windows и изданная компанией 3DO в 2002 году. Является девятой частью серии Might and Magic, продолжением Might and Magic VIII: Day of the Destroyer. Это первая игра, в которой был проведен значительный пересмотр игрового движка после Might and Magic VI: The Mandate of Heaven 1998 года. В России издана компанией Бука. Основанная на движке Lithtech 1.5, она также стала первой игрой в серии, в которой была полностью трёхмерная графика. Во время производства она была известна под рабочим названием Might and Magic IX: Writ of Fate, и обычно упоминается под этим названием поклонниками серии.\nМузыкальный саундтрек написан Полом Энтони Ромеро, Робом Кингом и Стивом Бакой. Герои в начале игры оказываются в городе Равенсфорд, в котором под руководством «дедушки» изучают основы игрового процесса. Также они могут наблюдать показательную битву Злобоглаза со Злым Архимагом (в которой, как правило, побеждает первый), а монах демонстрирует опасности, возникающие при открытии сундуков. Далее группа отправляется в порт, чтобы отправиться на корабле в Мендос. Но после отплытия корабль терпит крушение...",
+      "description_source": "wikipedia",
+      "description_url": "https://ru.wikipedia.org/wiki/Might_and_Magic_IX",
+      "requirements": {
+        "os": [
+          "win95"
+        ],
+        "install_mb": 0,
+        "requires_hdd": false
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [],
+      "artwork": {
+        "cover": "launcher/scans/might-and-magic-ix/cover.jpg",
+        "back": "launcher/scans/might-and-magic-ix/back.jpg",
+        "disc": "launcher/scans/might-and-magic-ix/disc.png",
+        "gallery": [],
+        "discs": [
+          {
+            "label": "Игровой диск",
+            "path": "launcher/scans/might-and-magic-ix/disc.png"
+          },
+          {
+            "label": "Установочный диск",
+            "path": "launcher/scans/might-and-magic-ix/disc-2.png"
+          }
+        ]
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "classic-fond-disk-1",
+      "title": "Classic Fond. Лучшие игры для IBM PC. Диск 1",
+      "year": 0,
+      "publisher": "IMPEKS / Classic Fond",
+      "developer": "",
+      "genre": "Сборник игр",
+      "platform": "DOS",
+      "description": "Сборник «Лучшие игры для IBM PC» (Classic Fond), диск 1 — коллекция из более чем 150 игр для DOS. На диске есть разделы ADVENTUR, ARCADE, LOGIC, ROLE-PLA, SIMULATO, SPORT и STRATEGI; для навигации используются GAMES-N.TXT, BROWSE.COM и BASE.BAT. Среди упомянутых на обложке игр — Doom II, Dune, Heroes of Might and Magic, The Secret of Monkey Island и Wolfenstein 3D. Образ ISO содержит исполняемые файлы и меню-оболочку с описанием коллекции (README.TXT).",
+      "description_source": "manual",
+      "description_url": "",
+      "requirements": {
+        "os": [
+          "dos"
+        ],
+        "install_mb": 0,
+        "requires_hdd": false
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [
+        {
+          "id": "classic-fond-disk-1-d1",
+          "label": "CD (ISO)",
+          "media": "cd",
+          "format": "iso",
+          "fingerprint": "v1:8e9e262c816073c6cc00a45af1339663f9dce57ac993b897e4072363b9a49143",
+          "bootable": false,
+          "files": [
+            {
+              "role": "iso",
+              "name": "ClassicFond01.iso",
+              "size": 651778048,
+              "sample_sha256": "004130a89c47298721c3e587ab206f200fffd7aa379df909514aa54c77eb010d"
+            }
+          ]
+        }
+      ],
+      "artwork": {
+        "cover": "launcher/scans/classic-fond-disk-1/cover.jpg",
+        "back": "launcher/scans/classic-fond-disk-1/back.jpg",
+        "disc": "launcher/scans/classic-fond-disk-1/disc.png",
+        "gallery": [
+          "launcher/scans/classic-fond-disk-1/gallery-1.jpg"
+        ],
+        "discs": [
+          {
+            "label": "",
+            "path": "launcher/scans/classic-fond-disk-1/disc.png"
+          }
+        ]
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "reanimator-xp-9",
+      "title": "Reanimator XP 9.0. Диск 1 «Системный»",
+      "year": 0,
+      "publisher": "",
+      "developer": "",
+      "genre": "Сборник программ",
+      "platform": "Windows XP",
+      "description": "Reanimator XP 9.0 — русскоязычный сборник программ и драйверов для Windows XP. Диск 1 «Системный» (надпись на конверте «Диск#1 “Системный”») содержит системные утилиты, драйверы и инструменты для настройки, диагностики и восстановления Windows XP.",
+      "description_source": "manual",
+      "description_url": "",
+      "requirements": {
+        "os": [],
+        "install_mb": 0,
+        "requires_hdd": false
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [],
+      "artwork": {
+        "cover": "launcher/scans/reanimator-xp-9/cover.jpg",
+        "back": "launcher/scans/reanimator-xp-9/back.jpg",
+        "disc": "launcher/scans/reanimator-xp-9/disc.png",
+        "gallery": [],
+        "discs": [
+          {
+            "label": "",
+            "path": "launcher/scans/reanimator-xp-9/disc.png"
+          }
+        ]
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "chaos-legion",
+      "title": "Chaos Legion",
+      "year": 2003,
+      "publisher": "Capcom / Акелла",
+      "developer": "Capcom",
+      "genre": "Слэшер, action-adventure",
+      "platform": "Windows",
+      "description": "Chaos Legion (яп. カオス レギオン Каосу Рэгион, рус. Легион Хаоса, в российской локализации — Рыцари Хаоса) — компьютерная игра в жанрах слэшер и action-adventure, разработанная и изданная компанией Capcom. Версия для PlayStation 2 вышла в Японии 6 марта 2003 года, в США — 5 августа, в Европе — 5 сентября того же года; версия для Windows появилась в Европе 14 ноября и в США 5 декабря 2003 года. Российское издание для PC выпустила 1 июля 2005 года фирма «Акелла». Работу над игрой возглавлял Макото Маэда, продюсером выступил Ёсинори Оно, музыку написал Хидэюки Фукасава. По мотивам игры вышла серия ранобэ из семи томов, написанная То Убукатой с иллюстрациями Сатору Юиги.\nДействие игры начинается в ноябре 791 года по счёту Anno Satanis. Главный герой, рыцарь Тёмных Глифов Зиг Вархейт, по приказу Ордена Святой Оверии разыскивает своего бывшего друга Виктора Делакруа, который похитил запретную книгу «Апокриф Изарка» и намеревается освободить духа Азраила, способного уничтожить три мира — Нижний, Средний и Небесный.",
+      "description_source": "wikipedia",
+      "description_url": "https://ru.wikipedia.org/wiki/Chaos_Legion",
+      "requirements": {
+        "os": [
+          "win95"
+        ],
+        "install_mb": 0,
+        "requires_hdd": false
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [],
+      "artwork": {
+        "cover": "launcher/scans/chaos-legion/cover.jpg",
+        "back": "launcher/scans/chaos-legion/back.jpg",
+        "disc": "launcher/scans/chaos-legion/disc.png",
+        "gallery": [],
+        "discs": [
+          {
+            "label": "",
+            "path": "launcher/scans/chaos-legion/disc.png"
+          }
+        ]
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "full-throttle",
+      "title": "Full Throttle",
+      "year": 1995,
+      "publisher": "LucasArts",
+      "developer": "LucasArts",
+      "genre": "Квест",
+      "platform": "DOS",
+      "description": "Full Throttle (буквально с англ. — «на полную катушку» или «полный газ») — приключенческая компьютерная игра, разработанная и изданная компанией LucasArts в 1995 году.\n18 апреля 2017 года вышло переиздание игры Full Throttle Remastered для macOS, iOS, Windows и PlayStation 4. Позднее вышли версии для Linux и PlayStation Vita.",
+      "description_source": "wikipedia",
+      "description_url": "https://ru.wikipedia.org/wiki/Full_Throttle_(игра,_1995)",
+      "requirements": {
+        "os": [
+          "dos"
+        ],
+        "install_mb": 25,
+        "requires_hdd": true
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [],
+      "artwork": {
+        "cover": "launcher/scans/full-throttle/cover.jpg",
+        "back": "",
+        "disc": "launcher/scans/full-throttle/disc.png",
+        "gallery": [],
+        "discs": [
+          {
+            "label": "",
+            "path": "launcher/scans/full-throttle/disc.png"
+          }
+        ]
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "slepaya-yarost",
+      "title": "Слепая ярость",
+      "year": 2001,
+      "publisher": "Медиа-Сервис-2000",
+      "developer": "Fluid Games",
+      "genre": "Action (3D)",
+      "platform": "Windows 95/98/2000/Me",
+      "description": "«Слепая ярость» — 3D-экшен от третьего лица в русской локализации издания «Медиа-Сервис-2000» (2001). Криминальная организация испытывает новые наркотики на посетителях бара; Брюс, девушку которого отравили, вместе с другом пытается найти химика. На задней обложке указаны требования: Windows 95/98/2000/Me, DirectX 7.0, Pentium 200, 32 МБ ОЗУ, 3D-видеокарта 8 МБ, 4x CD-ROM и 200 МБ на жёстком диске.",
+      "description_source": "manual",
+      "description_url": "",
+      "requirements": {
+        "os": [
+          "win95"
+        ],
+        "install_mb": 200,
+        "requires_hdd": true
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [],
+      "artwork": {
+        "cover": "launcher/scans/slepaya-yarost/cover.jpg",
+        "back": "launcher/scans/slepaya-yarost/back.jpg",
+        "disc": "launcher/scans/slepaya-yarost/disc.png",
+        "gallery": [
+          "launcher/scans/slepaya-yarost/gallery-1.jpg",
+          "launcher/scans/slepaya-yarost/gallery-2.jpg"
+        ],
+        "discs": [
+          {
+            "label": "",
+            "path": "launcher/scans/slepaya-yarost/disc.png"
+          }
+        ]
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "microsoft-encarta-97",
+      "title": "Microsoft Encarta 97",
+      "year": 1997,
+      "publisher": "Microsoft",
+      "developer": "Microsoft",
+      "genre": "Электронная энциклопедия",
+      "platform": "Windows 95",
+      "description": "Microsoft Encarta 97 — издание электронной мультимедийной энциклопедии Microsoft Encarta 1997 года на CD-ROM. На обложке указано более 30 000 статей, 8 000 иллюстраций, 1 000 звуков и 300 видеосюжетов. В комплект входит буклет с инструкцией по установке и обзором возможностей; его страницы добавлены в галерею сканов.",
+      "description_source": "wikipedia+manual",
+      "description_url": "https://ru.wikipedia.org/wiki/Encarta",
+      "requirements": {
+        "os": [
+          "win95"
+        ],
+        "install_mb": 0,
+        "requires_hdd": false
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [],
+      "artwork": {
+        "cover": "launcher/scans/microsoft-encarta-97/cover.jpg",
+        "back": "launcher/scans/microsoft-encarta-97/back.jpg",
+        "disc": "launcher/scans/microsoft-encarta-97/disc.png",
+        "gallery": [
+          "launcher/scans/microsoft-encarta-97/gallery-1.jpg",
+          "launcher/scans/microsoft-encarta-97/gallery-2.jpg",
+          "launcher/scans/microsoft-encarta-97/gallery-3.jpg",
+          "launcher/scans/microsoft-encarta-97/gallery-4.jpg",
+          "launcher/scans/microsoft-encarta-97/gallery-5.jpg",
+          "launcher/scans/microsoft-encarta-97/gallery-6.jpg",
+          "launcher/scans/microsoft-encarta-97/gallery-7.jpg",
+          "launcher/scans/microsoft-encarta-97/gallery-8.jpg",
+          "launcher/scans/microsoft-encarta-97/gallery-9.jpg",
+          "launcher/scans/microsoft-encarta-97/gallery-10.jpg",
+          "launcher/scans/microsoft-encarta-97/gallery-11.jpg",
+          "launcher/scans/microsoft-encarta-97/gallery-12.jpg",
+          "launcher/scans/microsoft-encarta-97/gallery-13.jpg",
+          "launcher/scans/microsoft-encarta-97/gallery-14.jpg",
+          "launcher/scans/microsoft-encarta-97/gallery-15.jpg",
+          "launcher/scans/microsoft-encarta-97/gallery-16.jpg"
+        ],
+        "discs": [
+          {
+            "label": "",
+            "path": "launcher/scans/microsoft-encarta-97/disc.png"
+          }
+        ]
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T11:25:23Z"
+    },
+    {
+      "id": "new-world-disk-9",
+      "title": "New World. Диск 9",
+      "year": 1996,
+      "publisher": "New World",
+      "developer": "",
+      "genre": "Сборник игр",
+      "platform": "DOS",
+      "description": "«New World», диск 9 (1996) — сборник игр и программ для IBM PC. Список изданий напечатан на задней стороне обложки; запуск программ предполагается из MS-DOS. Диск содержит каталоги с играми и демоверсиями.",
+      "description_source": "manual",
+      "description_url": "",
+      "requirements": {
+        "os": [
+          "dos"
+        ],
+        "install_mb": 0,
+        "requires_hdd": false
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [],
+      "artwork": {
+        "cover": "launcher/scans/new-world-disk-9/cover.jpg",
+        "back": "launcher/scans/new-world-disk-9/back.jpg",
+        "disc": "launcher/scans/new-world-disk-9/disc.png",
+        "gallery": [],
+        "discs": [
+          {
+            "label": "",
+            "path": "launcher/scans/new-world-disk-9/disc.png"
+          }
+        ]
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "sbornik-programm-windows-1",
+      "title": "Сборник программ для Microsoft Windows. Диск 1",
+      "year": 0,
+      "publisher": "",
+      "developer": "",
+      "genre": "Сборник программ",
+      "platform": "Windows",
+      "description": "«Сборник программ для Microsoft Windows», диск 1 (маркировка CH-002) — коллекция прикладных программ и утилит для Microsoft Windows. Перечень программ приведён на задней стороне обложки.",
+      "description_source": "manual",
+      "description_url": "",
+      "requirements": {
+        "os": [
+          "win95"
+        ],
+        "install_mb": 0,
+        "requires_hdd": false
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [],
+      "artwork": {
+        "cover": "launcher/scans/sbornik-programm-windows-1/cover.jpg",
+        "back": "launcher/scans/sbornik-programm-windows-1/back.jpg",
+        "disc": "launcher/scans/sbornik-programm-windows-1/disc.png",
+        "gallery": [],
+        "discs": [
+          {
+            "label": "",
+            "path": "launcher/scans/sbornik-programm-windows-1/disc.png"
+          }
+        ]
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "sbornik-programm-windows-2",
+      "title": "Сборник программ для Microsoft Windows. Диск 2",
+      "year": 0,
+      "publisher": "",
+      "developer": "",
+      "genre": "Сборник программ",
+      "platform": "Windows",
+      "description": "«Сборник программ для Microsoft Windows», диск 2 (маркировка CH-003) — продолжение коллекции прикладных программ и утилит для Microsoft Windows. Перечень программ приведён на задней стороне обложки.",
+      "description_source": "manual",
+      "description_url": "",
+      "requirements": {
+        "os": [
+          "win95"
+        ],
+        "install_mb": 0,
+        "requires_hdd": false
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [],
+      "artwork": {
+        "cover": "launcher/scans/sbornik-programm-windows-2/cover.jpg",
+        "back": "launcher/scans/sbornik-programm-windows-2/back.jpg",
+        "disc": "launcher/scans/sbornik-programm-windows-2/disc.png",
+        "gallery": [],
+        "discs": [
+          {
+            "label": "",
+            "path": "launcher/scans/sbornik-programm-windows-2/disc.png"
+          }
+        ]
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "doom-shareware",
+      "title": "DOOM (Shareware)",
+      "year": 1993,
+      "publisher": "id Software",
+      "developer": "id Software",
+      "genre": "Шутер от первого лица",
+      "platform": "DOS",
+      "description": "DOOM (Shareware) — шутер от первого лица, разработанный id Software и выпущенный в 1993 году. Shareware-выпуск содержит первый эпизод «Knee-Deep in the Dead» и распространялся на дискетах; на первом диске находится INSTALL.BAT. Для установки и запуска нужны MS-DOS и жёсткий диск.",
+      "description_source": "manual",
+      "description_url": "",
+      "requirements": {
+        "os": [
+          "dos"
+        ],
+        "install_mb": 4,
+        "requires_hdd": true
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [
+        {
+          "id": "doom-shareware-1-d1",
+          "label": "Диск 1",
+          "media": "floppy",
+          "format": "floppy",
+          "fingerprint": "v1:e2b5a2cbbc8881578eaad79edb84c33ca37d853833d10a026ac9777a44bcf4f6",
+          "bootable": false,
+          "files": [
+            {
+              "role": "floppy",
+              "name": "doom_1.img",
+              "size": 1474560,
+              "sample_sha256": "e3838f99d5e84f932920fed9a4d8ccce14ce50434c4cf33072d8c297335ebb4d"
+            }
+          ]
+        },
+        {
+          "id": "doom-shareware-2-d1",
+          "label": "Диск 2",
+          "media": "floppy",
+          "format": "floppy",
+          "fingerprint": "v1:319b6e09ce5d75a1bd6ccb4e29ee955059c8e4917d496dde76bfd80ed94d2f92",
+          "bootable": false,
+          "files": [
+            {
+              "role": "floppy",
+              "name": "doom_2.img",
+              "size": 1474560,
+              "sample_sha256": "c2a32906191ed61911f870dc5d6e6cff77f1f825710b3317a38babf68e23ee6c"
+            }
+          ]
+        },
+        {
+          "id": "doom-shareware-3-d1",
+          "label": "Диск 3",
+          "media": "floppy",
+          "format": "floppy",
+          "fingerprint": "v1:1adc56fe0b821a1a09b05c67cdab11752316a2133007f8306271a800fa5c4e61",
+          "bootable": false,
+          "files": [
+            {
+              "role": "floppy",
+              "name": "doom_3.img",
+              "size": 1474560,
+              "sample_sha256": "6e522765ea8449d670f3ab66912a1fb9a09075fd3ba01ad9ea721ecebd5d1585"
+            }
+          ]
+        },
+        {
+          "id": "doom-shareware-4-d1",
+          "label": "Диск 4",
+          "media": "floppy",
+          "format": "floppy",
+          "fingerprint": "v1:e2da85587c5570a00860ab275eb0253f74bfac502417734b77efe4dddbda4f98",
+          "bootable": false,
+          "files": [
+            {
+              "role": "floppy",
+              "name": "doom_4.img",
+              "size": 1474560,
+              "sample_sha256": "e7ce8a63ebe018e9b7b387ef6ffa9dd7a63db984b4e0db4a600f974e19fe5743"
+            }
+          ]
+        }
+      ],
+      "artwork": {
+        "cover": "",
+        "back": "",
+        "disc": "",
+        "gallery": [],
+        "discs": []
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "secret-of-monkey-island",
+      "title": "The Secret of Monkey Island",
+      "year": 1990,
+      "publisher": "LucasArts (издание Kixx)",
+      "developer": "LucasArts",
+      "genre": "Квест",
+      "platform": "DOS",
+      "description": "The Secret of Monkey Island — графический квест LucasArts, созданный Роном Гилбертом, Дэйвом Гроссманом и Тимом Шафером и выпущенный в 1990 году. Издание Kixx для PC поставлялось на трёх 3,5-дюймовых дискетах: на первом диске INSTALL.BAT, файлы игры упакованы архиватором LHA. Устанавливается на жёсткий диск.",
+      "description_source": "manual",
+      "description_url": "",
+      "requirements": {
+        "os": [
+          "dos"
+        ],
+        "install_mb": 5,
+        "requires_hdd": true
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [
+        {
+          "id": "secret-of-monkey-island-1-d1",
+          "label": "Диск 1",
+          "media": "floppy",
+          "format": "floppy",
+          "fingerprint": "v1:0d790b072bb72e8093497e9e7a7e54a75a50f69ccebeb3138b468646d2bf5d5f",
+          "bootable": false,
+          "files": [
+            {
+              "role": "floppy",
+              "name": "The_Secret_of_Monkey_Island(Kixx)_3.5_Disk1.IMA",
+              "size": 737280,
+              "sample_sha256": "eee8034deeee2b88d4caa50265aa46a9608a4f34d6c88317e7a2ece99d99eb1b"
+            }
+          ]
+        },
+        {
+          "id": "secret-of-monkey-island-2-d1",
+          "label": "Диск 2",
+          "media": "floppy",
+          "format": "floppy",
+          "fingerprint": "v1:6d934de655fc2856b41924e271ef648051531608394e294a43783387d3b7b681",
+          "bootable": false,
+          "files": [
+            {
+              "role": "floppy",
+              "name": "The_Secret_of_Monkey_Island(Kixx)_3.5_Disk2.IMA",
+              "size": 1474560,
+              "sample_sha256": "11f194c7d3e5b40562b3eeb2e24eeea44d722d0211aaf9cd3404daa3e88bd534"
+            }
+          ]
+        },
+        {
+          "id": "secret-of-monkey-island-3-d1",
+          "label": "Диск 3",
+          "media": "floppy",
+          "format": "floppy",
+          "fingerprint": "v1:cab028cd5e178a7346194123ceeea369e8f662398dabc83325500466543941d4",
+          "bootable": false,
+          "files": [
+            {
+              "role": "floppy",
+              "name": "The_Secret_of_Monkey_Island(Kixx)_3.5_Disk3.IMA",
+              "size": 1474560,
+              "sample_sha256": "7001a14740604048abf7ba43733c3c810615adfe6a25a022bdd4048e4af5b04d"
+            }
+          ]
+        }
+      ],
+      "artwork": {
+        "cover": "",
+        "back": "",
+        "disc": "",
+        "gallery": [],
+        "discs": []
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "megafortress",
+      "title": "Megafortress",
+      "year": 1991,
+      "publisher": "Mindscape",
+      "developer": "",
+      "genre": "Авиасимулятор",
+      "platform": "DOS",
+      "description": "Megafortress (Mindscape, 1991) — авиационный симулятор стратегического бомбардировщика B-52. DOS-версия устанавливается с дискеты на жёсткий диск программой INSTALL.COM; файлы данных находятся на той же дискете. После установки игра запускается из каталога C:\\MEGA.",
+      "description_source": "manual",
+      "description_url": "",
+      "requirements": {
+        "os": [
+          "dos"
+        ],
+        "install_mb": 3,
+        "requires_hdd": true
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [
+        {
+          "id": "megafortress-1-d1",
+          "label": "Дискета",
+          "media": "floppy",
+          "format": "floppy",
+          "fingerprint": "v1:1f060f2c7d565758edd35f65da5bc359766fa0116ff3cbd1967d067ef456e791",
+          "bootable": false,
+          "files": [
+            {
+              "role": "floppy",
+              "name": "Megafortress_3.5_Disk.IMA",
+              "size": 737280,
+              "sample_sha256": "4eb0da325a5eb3920fb6ac7d1d0f84f6690801ae142d774cc20def41a0300efa"
+            }
+          ]
+        }
+      ],
+      "artwork": {
+        "cover": "",
+        "back": "",
+        "disc": "",
+        "gallery": [],
+        "discs": []
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "xenon-2-megablast",
+      "title": "Xenon 2: Megablast",
+      "year": 1989,
+      "publisher": "Image Works",
+      "developer": "The Bitmap Brothers",
+      "genre": "Скролл-шутер",
+      "platform": "DOS",
+      "description": "Xenon 2: Megablast — вертикальный скролл-шутер студии The Bitmap Brothers, выпущенный Image Works в 1989 году. DOS-версия запускается непосредственно с дискеты (XENON2.EXE); для работы нужен MS-DOS.",
+      "description_source": "manual",
+      "description_url": "",
+      "requirements": {
+        "os": [
+          "dos"
+        ],
+        "install_mb": 0,
+        "requires_hdd": false
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [
+        {
+          "id": "xenon-2-megablast-1-d1",
+          "label": "Дискета",
+          "media": "floppy",
+          "format": "floppy",
+          "fingerprint": "v1:a94643cd2a56b28422dcf96d48d187072236efeac0a861ac507d6a8eabd4e685",
+          "bootable": false,
+          "files": [
+            {
+              "role": "floppy",
+              "name": "xenon2.ima",
+              "size": 1474560,
+              "sample_sha256": "2b883ffdda3f601a73130dd029f72c5b62a0b706384ecc43e8d565825e4a1e17"
+            }
+          ]
+        }
+      ],
+      "artwork": {
+        "cover": "",
+        "back": "",
+        "disc": "",
+        "gallery": [],
+        "discs": []
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "dangerous-dave-2",
+      "title": "Dangerous Dave 2",
+      "year": 1990,
+      "publisher": "Softdisk",
+      "developer": "id Software",
+      "genre": "Платформер",
+      "platform": "DOS",
+      "description": "Dangerous Dave 2 — платформер id Software, изданный Softdisk в 1990 году. Загрузочная дискета содержит FreeDOS и игру; AUTOEXEC.BAT запускает DAVE2.EXE, поэтому диск можно загрузить напрямую.",
+      "description_source": "manual",
+      "description_url": "",
+      "requirements": {
+        "os": [
+          "dos"
+        ],
+        "install_mb": 0,
+        "requires_hdd": false
+      },
+      "community_media_bootable": true,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [
+        {
+          "id": "dangerous-dave-2-1-d1",
+          "label": "Загрузочная дискета",
+          "media": "floppy",
+          "format": "floppy",
+          "fingerprint": "v1:74d3cdd3db0c1e7bfb2daccd6b88be95721d8d2a8852c2a390f9b9b6ab1163ff",
+          "bootable": true,
+          "files": [
+            {
+              "role": "floppy",
+              "name": "dd2.img",
+              "size": 1474560,
+              "sample_sha256": "38148fc56f4b09ba9cdef1ba37625d2de8d3b01f67a07eee49c35376e17ee8fa"
+            }
+          ]
+        }
+      ],
+      "artwork": {
+        "cover": "",
+        "back": "",
+        "disc": "",
+        "gallery": [],
+        "discs": []
+      },
+      "created": "2026-12-22T09:54:17Z",
+      "modified": "2026-12-22T09:54:17Z"
+    },
+    {
+      "id": "tekken-3",
+      "title": "Tekken 3",
+      "year": 1997,
+      "publisher": "Namco",
+      "developer": "Namco",
+      "genre": "Файтинг",
+      "platform": "Windows 95 / PlayStation (Bleem)",
+      "description": "Tekken 3 — компьютерная игра в жанре файтинг, разработанная Namco; третья основная часть серии. Аркадная версия вышла в 1997 году, версия для PlayStation — в 1998-м.\n\nДанный диск — гибридный выпуск «для PC и PlayStation»: на нём записаны игра и эмулятор Bleem!, позволяющий запускать её на компьютере под Windows 95/98. По задней стороне обложки требуются минимум Pentium 200 МГц и 32 МБ ОЗУ (желательно Pentium 300 МГц и 64 МБ) и DirectX 6.1; запуск выполняется с диска через bleem.exe (если автозапуск отключён) либо с копии на HDD.",
+      "description_source": "wikipedia+manual",
+      "description_url": "https://ru.wikipedia.org/wiki/Tekken_3",
+      "requirements": {
+        "os": [
+          "win95"
+        ],
+        "install_mb": 0,
+        "requires_hdd": true
+      },
+      "community_media_bootable": false,
+      "sound_blaster_irq": 0,
+      "extra_args": [],
+      "dumps": [],
+      "artwork": {
+        "cover": "launcher/scans/tekken-3/cover.jpg",
+        "back": "launcher/scans/tekken-3/back.jpg",
+        "disc": "launcher/scans/tekken-3/disc.png",
+        "gallery": [],
+        "discs": [
+          {
+            "label": "PC / PlayStation",
+            "path": "launcher/scans/tekken-3/disc.png"
+          }
+        ]
+      },
+      "created": "2026-12-22T11:25:23Z",
+      "modified": "2026-12-22T11:25:23Z"
+    }
+  ]
+}

@@ -42,6 +42,7 @@ build-windows.bat
 ```text
 build\vs2026\Release\oldbox.exe
 build\vs2026\Release\oldbox_tests.exe
+build\vs2026\Release\oldbox_scans.exe
 ```
 
 ## Вручную через CMake presets

@@ -269,7 +269,8 @@ CommandLine parse_command_line(int argc, char** argv) {
 void print_usage(const char* argv0) {
     std::printf(
         "oldbox %s - 1998 Pentium II reference machine emulator\n"
-        "usage: %s [options]\n\n"
+        "usage: %s [options]\n"
+        "       %s                      (no options, or --launcher: open the game library)\n\n"
         "  --cpu 233|333|z86      Pentium II model, or the Verilated z86 RTL core (OLDBOX_WITH_Z86 build, Linux)\n"
         "  --memory MiB           SDRAM size, power of two (default 64)\n"
         "  --sched MHz            CPU scheduler clock (default 48 for 233, 64 for 333;\n"
@@ -343,6 +344,6 @@ void print_usage(const char* argv0) {
         "  --log level            trace|debug|info|warn|error\n"
         "  --list-devices         print machine configuration and exit\n"
         "  --selftest             run on-board device self-tests and exit\n",
-        OLDBOX_VERSION, argv0);
+        OLDBOX_VERSION, argv0, argv0);
 }
 }

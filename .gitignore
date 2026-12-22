@@ -15,6 +15,7 @@
 compile_commands.json
 *.ppm
 /temp
+/assets/launcher/settings.json
 *.pyc
 .vs
 /*.exe# z86 fork (issue #3): microcode images and the Verilated model build

@@ -5,8 +5,10 @@
 #include "perf.hpp"
 #ifdef OLDBOX_WITH_SDL
 #include "sdl_frontend.hpp"
+#include "launcher.hpp"
 #endif
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <cmath>
 #include <optional>
@@ -29,6 +31,13 @@ struct CmosImageSession {
 
 int main(int argc, char** argv) {
     try {
+#ifdef OLDBOX_WITH_SDL
+        // A bare `oldbox` (no options) opens the local game library.  The
+        // launcher builds the emulator command line and spawns a child
+        // process with it; selecting a game with explicit options bypasses it.
+        if (argc == 1) return run_launcher(argc, argv);
+        if (argc == 2 && std::strcmp(argv[1], "--launcher") == 0) return run_launcher(argc, argv);
+#endif
         CommandLine cli = parse_command_line(argc, argv);
         log_set_level(cli.config.trace ? LogLevel::debug : LogLevel::info);
         if (cli.config.no_perf) perf().set_enabled(false);
