@@ -76,6 +76,7 @@ add_library(oldbox_core STATIC
     src/disk_inspect.cpp
     src/game_library.cpp
     src/launch_plan.cpp
+    src/ui_scroll.cpp
 )
 target_include_directories(oldbox_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_include_directories(oldbox_core SYSTEM PRIVATE
