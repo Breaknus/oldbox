@@ -106,7 +106,8 @@ private:
     // ---- texture -------------------------------------------------------
     [[nodiscard]] unsigned texel_bytes() const;
     void level_size(int level, int& width, int& height) const;
-    [[nodiscard]] u32 level_offset(int level) const;
+    [[nodiscard]] bool level_present(int level) const;
+    [[nodiscard]] u32 level_offset(int first, int level) const;
     [[nodiscard]] std::size_t texture_address(int level, int s, int t) const;
     [[nodiscard]] Texel fetch_texel(std::size_t address) const;
     [[nodiscard]] Texel sample_level(int level, float s, float t, bool bilinear) const;
@@ -120,7 +121,6 @@ private:
     void lfb_write16(u32 offset, u16 value);
     void lfb_write32(u32 offset, u32 value);
     [[nodiscard]] u8 texture_read8(u32 offset) const;
-    void texture_write8(u32 offset, u8 value);
     void texture_write32(u32 offset, u32 value);
 
     Bus& bus_;

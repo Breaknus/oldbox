@@ -23,6 +23,11 @@ namespace {
 // accurate enough to make retrace polling and frame pacing behave.
 constexpr u64 cycles_per_frame = 4'000'000;
 
+// Reference board strap configuration (SST-1 sections 5.42 and 5.45).
+constexpr u32 vga_pass_reset = 1u;
+constexpr u32 fbi_strap_mask = 0x1f00u;
+constexpr u32 fbi_straps = vga_pass_reset << 11; // EDO DRAM, programmable BAR.
+
 // Documented register byte addresses.
 enum : u32 {
     reg_status = 0x000,
@@ -269,6 +274,20 @@ u16 dither_565(u8 r, u8 g, u8 b, int x, int y, bool dither, bool mode2x2) {
     return u16((u32(r >> 3) << 11) | (u32(g >> 2) << 5) | u32(b >> 3));
 }
 
+inline float fixed_vertex(u32 value) {
+    return float(sign_extend<i32>(value & 0xffffu, 16)) / 16.0f;
+}
+
+inline float float_vertex(u32 bits) {
+    const float value = std::bit_cast<float>(bits);
+    if (!std::isfinite(value)) return value; // Triangle setup rejects this vertex.
+
+    // Keep the low 16 bits after truncation to 12.4. Reduce before casting
+    // so even the largest finite single-precision coordinates fit the cast.
+    const double reduced = std::fmod(double(value) * 16.0, 65536.0);
+    return fixed_vertex(u32(i32(reduced)));
+}
+
 inline float fixed_color(u32 value) {
     return float(sign_extend<i32>(value & 0xffffffu, 24)) / 4096.0f;
 }
@@ -282,14 +301,17 @@ inline bool finite(float v) { return std::isfinite(v); }
 // When fbiInit3 bit 0 is set, PCI addresses with ad[21] set use the compact
 // triangle-parameter register layout from section 5 of the specification.
 u32 remap_triangle_reg(u32 address) {
-    if (address < 0x020u || address > 0x07cu) return address;
+    // The floating-point parameter block has the same layout at +0x80.
+    const u32 block = address & ~0x7fu;
+    const u32 parameter = address & 0x7fu;
+    if (block > 0x80u || parameter < 0x020u) return address;
     static constexpr u32 alias[24] = {
         0x020, 0x040, 0x060, 0x024, 0x044, 0x064, // start/delta R, G
         0x028, 0x048, 0x068, 0x02c, 0x04c, 0x06c, // B, Z
         0x030, 0x050, 0x070, 0x034, 0x054, 0x074, // A, S
         0x038, 0x058, 0x078, 0x03c, 0x05c, 0x07c, // T, W
     };
-    return alias[(address - 0x020u) / 4u];
+    return block + alias[(parameter - 0x020u) / 4u];
 }
 
 constexpr u32 chip_fbi = 1u << 0;
@@ -347,7 +369,7 @@ void Voodoo::reset() {
     draw_buffer_ = 0;
     display_buffer_ = 0;
     output_enabled_ = false;
-    passthrough_ = true;
+    passthrough_ = vga_pass_reset != 0;
     tick_acc_ = 0;
     triangles_ = 0;
     frames_ = 0;
@@ -381,7 +403,7 @@ void Voodoo::reset() {
     set_reg(reg_fbz_mode, 0x00000100); // RGB buffer writes enabled
     set_reg(reg_clip_lr, u32(width_));
     set_reg(reg_clip_y, u32(height_));
-    set_reg(reg_fbi_init0, 0x00000001); // VGA passthrough selected
+    set_reg(reg_fbi_init0, vga_pass_reset);
     set_reg(reg_fbi_init1, 0x00000100); // video timing held in reset
     set_reg(reg_tlod, 8u << 6);         // lodmax = 8.0, lodmin = 0
     set_reg(reg_stipple, 0xffffffffu);
@@ -460,17 +482,11 @@ u32 Voodoo::read32(u32 offset) {
 void Voodoo::write8(u32 offset, u8 value) {
     if (offset < 0x400000u) return; // register space requires dword access
     if (offset < 0x800000u) lfb_write8(offset - 0x400000u, value);
-    else texture_write8(offset - 0x800000u, value);
 }
 
 void Voodoo::write16(u32 offset, u16 value) {
     if (offset < 0x400000u) return;
     if (offset < 0x800000u) lfb_write16(offset - 0x400000u, value);
-    else {
-        const u32 o = offset - 0x800000u;
-        texture_write8(o, u8(value));
-        texture_write8(o + 1, u8(value >> 8));
-    }
 }
 
 void Voodoo::write32(u32 offset, u32 value) {
@@ -564,6 +580,9 @@ u32 Voodoo::read_reg_internal(u32 index) const {
     case reg_fbi_init2:
         if (cfg_[0x40] & 0x04u) return dac_read_latch_;
         return reg(index);
+    case reg_fbi_init3:
+        // Drive the strap bits on every read, including from old save states.
+        return (reg(index) & ~fbi_strap_mask) | fbi_straps;
     case reg_pixels_in:
         return counter_pixels_in_ & 0xffffffu;
     case reg_chroma_fail:
@@ -607,23 +626,21 @@ void Voodoo::write_reg_internal(u32 index, u32 value, bool force) {
                            index == reg_fbi_init3);
     if (init_reg && !force && !(cfg_[0x40] & 0x01u)) return;
 
-    const auto fixed16 = [](u32 v) { return float(sign_extend<i32>(v & 0xffffu, 16)) / 16.0f; };
-
     switch (index) {
     // ---- vertices -----------------------------------------------------
-    case reg_vertex_ax: set_reg(index, value); params_.ax = fixed16(value); return;
-    case reg_vertex_ay: set_reg(index, value); params_.ay = fixed16(value); return;
-    case reg_vertex_bx: set_reg(index, value); params_.bx = fixed16(value); return;
-    case reg_vertex_by: set_reg(index, value); params_.by = fixed16(value); return;
-    case reg_vertex_cx: set_reg(index, value); params_.cx = fixed16(value); return;
-    case reg_vertex_cy: set_reg(index, value); params_.cy = fixed16(value); return;
+    case reg_vertex_ax: set_reg(index, value); params_.ax = fixed_vertex(value); return;
+    case reg_vertex_ay: set_reg(index, value); params_.ay = fixed_vertex(value); return;
+    case reg_vertex_bx: set_reg(index, value); params_.bx = fixed_vertex(value); return;
+    case reg_vertex_by: set_reg(index, value); params_.by = fixed_vertex(value); return;
+    case reg_vertex_cx: set_reg(index, value); params_.cx = fixed_vertex(value); return;
+    case reg_vertex_cy: set_reg(index, value); params_.cy = fixed_vertex(value); return;
 
-    case reg_fvertex_ax: set_reg(index, value); params_.ax = as_float(value); return;
-    case reg_fvertex_ay: set_reg(index, value); params_.ay = as_float(value); return;
-    case reg_fvertex_bx: set_reg(index, value); params_.bx = as_float(value); return;
-    case reg_fvertex_by: set_reg(index, value); params_.by = as_float(value); return;
-    case reg_fvertex_cx: set_reg(index, value); params_.cx = as_float(value); return;
-    case reg_fvertex_cy: set_reg(index, value); params_.cy = as_float(value); return;
+    case reg_fvertex_ax: set_reg(index, value); params_.ax = float_vertex(value); return;
+    case reg_fvertex_ay: set_reg(index, value); params_.ay = float_vertex(value); return;
+    case reg_fvertex_bx: set_reg(index, value); params_.bx = float_vertex(value); return;
+    case reg_fvertex_by: set_reg(index, value); params_.by = float_vertex(value); return;
+    case reg_fvertex_cx: set_reg(index, value); params_.cx = float_vertex(value); return;
+    case reg_fvertex_cy: set_reg(index, value); params_.cy = float_vertex(value); return;
 
     // ---- colour / Z / texture starts ---------------------------------
     case reg_start_r: set_reg(index, value); params_.r = fixed_color(value); return;
@@ -727,9 +744,11 @@ void Voodoo::write_reg_internal(u32 index, u32 value, bool force) {
         passthrough_ = (value & 1u) != 0;
         if (passthrough_) output_enabled_ = false;
         return;
+    case reg_fbi_init3:
+        set_reg(index, value & ~fbi_strap_mask);
+        return;
     case reg_fbi_init1:
     case reg_fbi_init2:
-    case reg_fbi_init3:
     case reg_fbi_init4:
     case reg_backporch:
     case reg_hsync:
@@ -1025,14 +1044,32 @@ u8 Voodoo::texture_read8(u32 offset) const {
     return tmu_[std::size_t(offset) % tmu_.size()];
 }
 
-void Voodoo::texture_write8(u32 offset, u8 value) {
-    if (tmu_.empty()) return;
-    tmu_[std::size_t(offset) % tmu_.size()] = value;
-}
-
 void Voodoo::texture_write32(u32 offset, u32 value) {
-    if (tmu_.empty()) return;
+    // SST-1 section 8: only aligned DWORD writes to the installed TREX0.
+    if (tmu_.empty() || (offset & 3u) || offset >= (1u << 21)) return;
+
     const u32 tlod = reg(reg_tlod);
+    const bool sequential = (reg(reg_texture_mode) & (1u << 31)) != 0;
+    std::size_t address = offset;
+    unsigned count = 4;
+    if (tlod & (1u << 27)) { // Direct writes use a raw byte address.
+        if (sequential) return;
+    } else {
+        const int level = int((offset >> 17) & 0xfu);
+        if (level > 8 || !level_present(level)) return;
+
+        const unsigned bytes = texel_bytes();
+        const int t = int((offset >> 9) & 0xffu);
+        const u32 word = (offset >> 2) & 0x7fu;
+        if (bytes == 1 && sequential && (word & 0x40u)) return;
+        const int s = int(bytes == 2 ? word * 2 : sequential ? word * 4 : (word & ~1u) * 2);
+        int width = 0, height = 0;
+        level_size(level, width, height);
+        if (s >= width || t >= height) return;
+
+        address = texture_address(level, s, t);
+        count = std::min(4u, unsigned(width - s) * bytes);
+    }
     if (tlod & (1u << 25)) { // tdata_swizzle: reverse byte order
         value = ((value & 0x000000ffu) << 24) | ((value & 0x0000ff00u) << 8) |
                 ((value & 0x00ff0000u) >> 8) | ((value & 0xff000000u) >> 24);
@@ -1040,8 +1077,8 @@ void Voodoo::texture_write32(u32 offset, u32 value) {
     if (tlod & (1u << 26)) { // tdata_swap: swap 16-bit shorts
         value = (value >> 16) | (value << 16);
     }
-    for (unsigned i = 0; i < 4; ++i)
-        tmu_[(std::size_t(offset) + i) % tmu_.size()] = u8(value >> (i * 8));
+    for (unsigned i = 0; i < count; ++i)
+        tmu_[(address + i) % tmu_.size()] = u8(value >> (i * 8));
 }
 
 // ---------------------------------------------------------------------------
@@ -1071,18 +1108,22 @@ void Voodoo::level_size(int level, int& width, int& height) const {
     }
 }
 
-u32 Voodoo::level_offset(int level) const {
+bool Voodoo::level_present(int level) const {
     const u32 tlod = reg(reg_tlod);
     const bool split = (tlod & (1u << 19)) != 0;
-    const bool odd = (tlod & (1u << 18)) != 0;
+    const int parity = int((tlod >> 18) & 1u);
+    return !split || (level & 1) == parity;
+}
+
+u32 Voodoo::level_offset(int first, int level) const {
     const unsigned bytes = texel_bytes();
     u32 offset = 0;
-    for (int i = 0; i < level; ++i) {
-        if (split && ((i & 1) != 0) != odd) continue;
+    for (int i = first; i < level; ++i) {
+        if (!level_present(i)) continue;
         int w = 0, h = 0;
         level_size(i, w, h);
-        offset += u32(w) * u32(h) * bytes;
-        if (bytes == 1) offset = align_up(offset, 4u);
+        // Section 8 packs each level into at least four texels.
+        offset += std::max(4u, u32(w) * u32(h)) * bytes;
     }
     return offset;
 }
@@ -1090,20 +1131,10 @@ u32 Voodoo::level_offset(int level) const {
 std::size_t Voodoo::texture_address(int level, int s, int t) const {
     int w = 0, h = 0;
     level_size(level, w, h);
-    const u32 tlod = reg(reg_tlod);
-    const bool multibase = (tlod & (1u << 24)) != 0;
-    u32 base = 0;
-    u32 offset = 0;
-    if (multibase) {
-        const u32 addr = level <= 0 ? reg_tex_base0
-                        : level == 1 ? reg_tex_base1
-                        : level == 2 ? reg_tex_base2
-                                     : reg_tex_base38;
-        base = (reg(addr) & 0x7ffffu) << 3;
-    } else {
-        base = (reg(reg_tex_base0) & 0x7ffffu) << 3;
-        offset = level_offset(level);
-    }
+    const bool multibase = (reg(reg_tlod) & (1u << 24)) != 0;
+    const int first = multibase ? std::min(level, 3) : 0;
+    const u32 base = (reg(reg_tex_base0 + 4u * u32(first)) & 0x7ffffu) << 3;
+    const u32 offset = level_offset(first, level);
     const std::size_t linear = std::size_t(t) * std::size_t(w) + std::size_t(s);
     u64 address = u64(base) + u64(offset) + u64(linear) * texel_bytes();
     if (tmu_.empty()) return 0;
@@ -1230,14 +1261,17 @@ Voodoo::Texel Voodoo::sample_level(int level, float s, float t, bool bilinear) c
         return i;
     };
 
+    // The iterators count level-0 texels on both axes. Mipmapping scales
+    // both by the level; the aspect ratio controls the wrap/clamp bounds.
+    const float scale = 1.0f / float(1u << level);
+    const float u = std::clamp(s * scale - 0.5f, -1.0e6f, 1.0e6f);
+    const float v = std::clamp(t * scale - 0.5f, -1.0e6f, 1.0e6f);
     if (!bilinear) {
-        const int iu = wrap_coord(s * float(w) - 0.5f, w, clamp_s);
-        const int iv = wrap_coord(t * float(h) - 0.5f, h, clamp_t);
+        const int iu = wrap_coord(u, w, clamp_s);
+        const int iv = wrap_coord(v, h, clamp_t);
         return fetch_texel(texture_address(level, iu, iv));
     }
 
-    const float u = std::clamp(s * float(w) - 0.5f, -1.0e6f, 1.0e6f);
-    const float v = std::clamp(t * float(h) - 0.5f, -1.0e6f, 1.0e6f);
     const int i0 = int(std::floor(u));
     const int j0 = int(std::floor(v));
     const float fu = u - float(i0);
@@ -1265,6 +1299,7 @@ Voodoo::Texel Voodoo::sample_level(int level, float s, float t, bool bilinear) c
 }
 
 Voodoo::Texel Voodoo::sample_texture(float s, float t, float lod, bool bilinear) const {
+    if (!finite(s) || !finite(t)) return {};
     const float clamped_lod = std::clamp(lod, 0.0f, 8.0f);
     const u32 mode = reg(reg_texture_mode);
     const bool trilinear = (mode & (1u << 30)) != 0;
@@ -1616,7 +1651,7 @@ void Voodoo::shade_pixel(int x, int y, const Params& p, bool subpixel) {
         }
         const float gx = std::hypot(dsdx, dtdx);
         const float gy = std::hypot(dsdy, dtdy);
-        const float texels = std::max(gx, gy) * 256.0f;
+        const float texels = std::max(gx, gy);
         float lod = texels > 1e-9f ? std::log2(texels) : 0.0f;
 
         const u32 tlod = reg(reg_tlod);

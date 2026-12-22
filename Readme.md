@@ -414,7 +414,10 @@ ATAPI-устройством и отвечает `NOT READY / 3Ah`, пока л�
   S3 unlock, packed MMIO 2D engine (fill/blit/line).
 - Voodoo SST-1: PCI 121a:0001, 16 MiB BAR, регистровый файл, triangle setup,
   edge walking, Z/alpha/chroma/fog/stipple, перспективно-корректные текстуры,
-  mip/bilinear, LFB и swapbuffer. При загрузке снимка окно MMIO
+  mip/bilinear, LFB и swapbuffer. FBI преобразует float-вершины в 12.4.
+  TREX0 загружает текстуры через MMIO с адресацией по LOD, S и T. Конфигурация VGA_PASS доступна в `fbiInit3`.
+  [Регистры и раскладка текстур](specs/voodoo-graphics.md).
+  При загрузке снимка окно MMIO
   восстанавливается из PCI BAR. FBI читает и записывает параметры PLL и
   регистр команд внешнего ЦАП ICS5342 через `dacData` и `fbiInit2`.
   Это именно растровый софтверный конвейер,

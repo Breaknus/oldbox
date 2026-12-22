@@ -7,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 using namespace oldbox;
@@ -82,8 +83,8 @@ struct Gpu {
         if (!f.valid() || x < 0 || y < 0 || x >= f.width || y >= f.height) return 0xffffffffu;
         return f.pixels[std::size_t(y) * std::size_t(f.stride) + std::size_t(x)] & 0x00ffffffu;
     }
-    [[nodiscard]] u32 tex_addr(int s, int t, int width = 256) const {
-        return 0x800000u + u32((t * width + s) * 2);
+    static u32 texture_load16(int s, int t, int level = 0) {
+        return 0x800000u + (u32(level) << 17) + (u32(t) << 9) + ((u32(s) / 2u) << 2);
     }
     static u32 fixed12(float v) {
         return u32(i32(std::lround(v * 4096.0f))) & 0xffffffu;
@@ -106,7 +107,7 @@ void textured_triangle(Gpu& g) {
 
 void setup_texture(Gpu& g, u32 texture_mode) {
     g.voodoo.write_reg(0x300, texture_mode);
-    g.voodoo.write_reg(0x304, 8u << 6);          // lodmax = 8.0
+    g.voodoo.write_reg(0x304, 32u << 6);         // lodmax = 8.0
     g.voodoo.write_reg(0x30c, 0);                // texBaseAddr = 0
     g.voodoo.write_reg(0x104, (1u << 27) | 1u);  // texture enable, RGB from TREX
 }
@@ -279,9 +280,8 @@ TEST(voodoo_chip_select_trex_palette) {
     constexpr u32 base = 0xe6000000u;
     g.voodoo.config_write32(0x10, base);
     setup_texture(g, (5u << 8) | 1u); // 8-bit palette with perspective correction.
-    g.voodoo.texture_memory()[0] = 4;
-    g.voodoo.texture_memory()[1] = 6;
-    g.set_st(0.875f / 256.0f, 0.625f / 256.0f);
+    g.bus.write32(base + 0x800000, 0x0604); // Two palette entries in a DWORD.
+    g.set_st(0.875f, 0.625f);
 
     g.bus.write32(base + 0x334, 0x82ff0000u); // Broadcast sets palette index 4 to red.
     textured_triangle(g);
@@ -458,22 +458,21 @@ TEST(voodoo_fog_table) {
 TEST(voodoo_texture_nearest_and_perspective) {
     Gpu g;
     setup_texture(g, 10u << 8); // RGB565, point sampled, no perspective
-    g.voodoo.write16(g.tex_addr(64, 64), 0xf800); // red
-    g.voodoo.write16(g.tex_addr(65, 64), 0x07e0); // green
+    g.voodoo.write32(Gpu::texture_load16(64, 64), 0x07e0f800); // red, green
 
-    g.set_st(64.75f / 256.0f, 64.75f / 256.0f);
+    g.set_st(64.75f, 64.75f);
     textured_triangle(g);
     g.swap();
     CHECK_EQ(g.pixel(5, 5), 0x00ff0000u);
 
-    g.set_st(65.75f / 256.0f, 64.75f / 256.0f);
+    g.set_st(65.75f, 64.75f);
     textured_triangle(g);
     g.swap();
     CHECK_EQ(g.pixel(5, 5), 0x0000ff00u);
 
     // Perspective division: S/W = 0.5 * S and 1/W = 0.5 gives back S.
     g.voodoo.write_reg(0x300, (10u << 8) | 1u);
-    g.set_st(64.75f / 256.0f * 0.5f, 64.75f / 256.0f * 0.5f, 0.5f);
+    g.set_st(64.75f * 0.5f, 64.75f * 0.5f, 0.5f);
     textured_triangle(g);
     g.swap();
     CHECK_EQ(g.pixel(5, 5), 0x00ff0000u);
@@ -482,13 +481,11 @@ TEST(voodoo_texture_nearest_and_perspective) {
 TEST(voodoo_texture_bilinear) {
     Gpu g;
     setup_texture(g, (10u << 8) | (1u << 2)); // RGB565, magnify bilinear
-    g.voodoo.write16(g.tex_addr(64, 64), 0xf800);
-    g.voodoo.write16(g.tex_addr(65, 64), 0x07e0);
-    g.voodoo.write16(g.tex_addr(64, 65), 0xf800);
-    g.voodoo.write16(g.tex_addr(65, 65), 0x07e0);
+    g.voodoo.write32(Gpu::texture_load16(64, 64), 0x07e0f800);
+    g.voodoo.write32(Gpu::texture_load16(64, 65), 0x07e0f800);
 
     // u = 64.5 and v = 64.5: an even blend of the two texels.
-    g.set_st(65.0f / 256.0f, 65.0f / 256.0f);
+    g.set_st(65.0f, 65.0f);
     textured_triangle(g);
     g.swap();
     const u32 px = g.pixel(5, 5);
@@ -502,16 +499,16 @@ TEST(voodoo_texture_bilinear) {
 TEST(voodoo_texture_wrap_and_clamp) {
     Gpu g;
     setup_texture(g, 10u << 8);
-    g.voodoo.write16(g.tex_addr(63, 0), 0xf800);  // red
-    g.voodoo.write16(g.tex_addr(255, 0), 0x07e0); // green
+    g.voodoo.write32(Gpu::texture_load16(62, 0), 0xf8000000);  // red at S=63
+    g.voodoo.write32(Gpu::texture_load16(254, 0), 0x07e00000); // green at S=255
 
-    g.set_st(1.25f, 0.5f / 256.0f);
+    g.set_st(320.0f, 0.5f);
     textured_triangle(g);
     g.swap();
     CHECK_EQ(g.pixel(5, 5), 0x00ff0000u); // wrapped to texel 63
 
     g.voodoo.write_reg(0x300, (10u << 8) | (1u << 6)); // clamp S
-    g.set_st(1.25f, 0.5f / 256.0f);
+    g.set_st(320.0f, 0.5f);
     textured_triangle(g);
     g.swap();
     CHECK_EQ(g.pixel(5, 5), 0x0000ff00u); // clamped to texel 255
@@ -553,15 +550,19 @@ TEST(voodoo_passthrough_and_init_enable) {
     Voodoo v(bus, 2);
     CHECK(v.passthrough());
     CHECK(!v.output_active());
+    CHECK_EQ(v.read32(0x21cu), 1u << 11); // VGA_PASS strap at reset.
 
     // Memory mapped writes to fbiInit0 require initEnable bit 0.
     v.write32(0x210u, 0);
     CHECK(v.passthrough());
     v.config_write32(0x40, 1);
+    v.write32(0x21cu, 1u << 12); // Attempt to clear the strap and set an unstrapped bit.
+    CHECK_EQ(v.read32(0x61cu), 1u << 11);
     v.write32(0x210u, 0);
     CHECK(!v.passthrough());
     v.write32(0x128u, 0); // swap
     CHECK(v.output_active());
+    CHECK_EQ(v.read32(0x21cu), 1u << 11); // Independent of the live output selection.
 
     v.write32(0x210u, 1);
     CHECK(v.passthrough());
@@ -637,18 +638,151 @@ TEST(voodoo_triangle_register_remap) {
     CHECK_EQ(g.voodoo.read_reg(0x024), Gpu::fixed12(128.0f)); // startG
 }
 
+TEST(voodoo_mmio_aliased_float_texture_and_depth_starts) {
+    Gpu g;
+    constexpr u32 base = 0xe6000000u;
+    constexpr u32 aliased = base + 0x200000u;
+    const auto f = [](float v) { return std::bit_cast<u32>(v); };
+    g.voodoo.reset();
+    g.voodoo.config_write32(0x10, base);
+    g.voodoo.config_write32(0x40, 1);
+    g.bus.write32(base + 0x210, 0); // Select SST-1.
+    g.bus.write32(base + 0x214, 0);
+    g.bus.write32(base + 0x21c, 1);
+    g.bus.write32(base + 0x110, 0x4200); // Back buffer, RGB writes.
+    g.bus.write32(base + 0x104, (1u << 27) | 1u);
+    g.bus.write32(base + 0xb00, (10u << 8) | 1u); // TREX0, RGB565, perspective.
+    g.bus.write32(base + 0xb04, 32u << 6); // Select LOD from gradients.
+    g.bus.write32(base + 0xb0c, 0x100);
+    g.bus.write32(base + 0x8a0200, 0x07e0f800); // LOD 5, T=1, S=0 and 1.
+    g.bus.write32(base + 0xaa0200, 0x001f001f); // Absent TREX1.
+
+    g.bus.write32(aliased + 0x088, f(786432.0f + 370.0f));
+    g.bus.write32(aliased + 0x08c, f(10.0f));
+    g.bus.write32(aliased + 0x090, f(786432.0f + 390.0f));
+    g.bus.write32(aliased + 0x094, f(10.0f));
+    g.bus.write32(aliased + 0x098, f(786432.0f + 370.0f));
+    g.bus.write32(aliased + 0x09c, f(30.0f));
+    g.bus.write32(aliased + 0x0c4, f(32767.5f)); // fstartZ.
+    CHECK_EQ(g.bus.read32(base + 0x0ac), f(32767.5f));
+    CHECK_EQ(g.bus.read32(base + 0x0c4), 0u); // Normal fdGdX untouched.
+    g.bus.write32(aliased + 0x0dc, f(48.0f)); // S = 1.5 texels at LOD 5.
+    g.bus.write32(aliased + 0x0e0, f(32.0f)); // 32 LOD-0 texels per pixel selects LOD 5.
+    g.bus.write32(aliased + 0x0e8, f(48.0f)); // T = 1.5 texels at LOD 5.
+    g.bus.write32(aliased + 0x0f4, f(1.0f));
+    g.bus.write32(aliased + 0x100, 0);
+    g.bus.write32(base + 0x128, 0);
+    CHECK(g.voodoo.output_active());
+    CHECK_EQ(g.pixel(370, 14), 0x0000ff00u);
+}
+
+TEST(voodoo_float_vertex_quantization_and_invalid_vertices) {
+    Gpu g;
+    const auto f = [](float v) { return std::bit_cast<u32>(v); };
+    g.set_color(0xff0000u);
+    g.voodoo.write_reg(0x088, f(5.53f)); // Truncates to 5.5.
+    g.voodoo.write_reg(0x08c, f(-1.53f)); // Truncates toward zero to -1.5.
+    g.voodoo.write_reg(0x090, f(20.0f));
+    g.voodoo.write_reg(0x094, f(0.0f));
+    g.voodoo.write_reg(0x098, f(5.53f));
+    g.voodoo.write_reg(0x09c, f(20.0f));
+    g.voodoo.write_reg(0x100, 0);
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), 0x00ff0000u);
+    CHECK_EQ(g.pixel(4, 5), 0u);
+
+    g.set_color(0x00ff00u);
+    for (float invalid : {std::numeric_limits<float>::infinity(),
+                          std::numeric_limits<float>::quiet_NaN()}) {
+        g.voodoo.write_reg(0x088, f(invalid));
+        g.voodoo.write_reg(0x100, 0);
+    }
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), 0x00ff0000u);
+
+    // Largest finite magnitudes are multiples of 4096 and wrap to zero.
+    constexpr float max = std::numeric_limits<float>::max();
+    g.voodoo.write_reg(0x088, f(max));
+    g.voodoo.write_reg(0x098, f(-max));
+    g.voodoo.write_reg(0x100, 0);
+    g.swap();
+    CHECK_EQ(g.pixel(0, 5), 0x0000ff00u);
+}
+
 TEST(voodoo_texture_mip_level) {
     Gpu g;
     setup_texture(g, 10u << 8);
     g.voodoo.write_reg(0x304, 8u | (8u << 6)); // lodmin = lodmax = 2.0
-    // 64x64 level 2 starts after levels 0 and 1: 131072 + 32768 bytes.
-    const u32 level2 = 0x28000u;
-    const u32 offset = level2 + (32u * 64u + 32u) * 2u;
-    g.voodoo.write16(0x800000u + offset, 0xf800);
-    g.set_st(32.75f / 64.0f, 32.75f / 64.0f);
+    g.voodoo.write32(Gpu::texture_load16(32, 32, 2), 0xf800);
+    g.set_st(32.75f * 4.0f, 32.75f * 4.0f);
     textured_triangle(g);
     g.swap();
     CHECK_EQ(g.pixel(5, 5), 0x00ff0000u);
+}
+
+TEST(voodoo_texture_packed_split_download_and_address_guards) {
+    Gpu g;
+    constexpr u32 base = 0xe6000000u;
+    g.voodoo.config_write32(0x10, base);
+    const auto memory = g.voodoo.texture_memory();
+    const auto write = [&](u32 address, u32 value) { g.bus.write32(base + address, value); };
+
+    // Section 8, example 3: 8:1, only even levels. Here T is wider,
+    // so level 6 is a 1x4 map. The end of level 6 meets the start of level 8.
+    write(0x300, (1u << 31) | (3u << 8)); // Sequential 8-bit intensity.
+    write(0x304, (3u << 21) | (1u << 19));
+    write(0x30c, 0xfbc0);
+    write(0x900000, 0x000000a8); // LOD 8 at 0x80024, one byte only.
+    write(0x8c0600, 0xdeadbeef); // LOD 6, T=3, S=0, one byte only.
+    CHECK_EQ(memory[0x80023], 0xefu);
+    CHECK_EQ(memory[0x80024], 0xa8u);
+    CHECK_EQ(memory[0x80025], 0u);
+
+    write(0x8c0604, 0xffffffff); // S=4 outside the map.
+    write(0x8c0800, 0xffffffff); // T=4 outside the map.
+    write(0x8e0000, 0xffffffff); // LOD 7 absent on the even chain.
+    write(0x920000, 0xffffffff); // Invalid LOD.
+    write(0x8c0601, 0xffffffff); // Unaligned DWORD.
+    g.bus.write16(base + 0x8c0600, 0xffff);
+    g.bus.write8(base + 0x8c0600, 0xff);
+    CHECK_EQ(memory[0x80023], 0xefu);
+    CHECK_EQ(memory[0x80024], 0xa8u);
+    CHECK_EQ(memory[0x80025], 0u);
+}
+
+TEST(voodoo_texture_download_modes_and_multibase_mip_offsets) {
+    Gpu g;
+    constexpr u32 base = 0xe6000000u;
+    g.voodoo.config_write32(0x10, base);
+    const auto memory = g.voodoo.texture_memory();
+    const auto write = [&](u32 address, u32 value) { g.bus.write32(base + address, value); };
+
+    // For an 8-bit map, legacy downloads use even DWORD addresses.
+    write(0x300, 3u << 8);
+    write(0x304, 1u << 24); // Multi-base.
+    write(0x318, 0x100);    // LODs 3–8 start at 0x800.
+    write(0x880208, 0x44332211); // LOD 4, T=1, S=4 in legacy mode.
+    constexpr u32 texels = 0x800 + 32 * 32 + 16 + 4;
+    CHECK_EQ(memory[texels], 0x11u);
+    CHECK_EQ(memory[texels + 3], 0x44u);
+
+    write(0x300, (1u << 31) | (3u << 8));
+    write(0x880204, 0x88776655); // Sequential mode places the data at the same S=4.
+    CHECK_EQ(memory[texels], 0x55u);
+    CHECK_EQ(memory[texels + 3], 0x88u);
+
+    // Direct mode ignores texBaseAddr; sequential and direct cannot be combined.
+    write(0x304, (1u << 27) | (1u << 26) | (1u << 25));
+    write(0x800040, 0x44332211);
+    CHECK_EQ(memory[0x40], 0u);
+    write(0x300, 3u << 8);
+    write(0x800040, 0x44332211);
+    CHECK_EQ(memory[0x40], 0x22u);
+    CHECK_EQ(memory[0x41], 0x11u);
+    CHECK_EQ(memory[0x42], 0x44u);
+    CHECK_EQ(memory[0x43], 0x33u);
+    write(0xa00040, 0xffffffff); // Raw address, absent TREX1.
+    CHECK_EQ(memory[0x40], 0x22u);
 }
 
 TEST(voodoo_texture_alpha_test) {
@@ -656,13 +790,12 @@ TEST(voodoo_texture_alpha_test) {
     setup_texture(g, 12u << 8); // ARGB4444
     g.voodoo.write_reg(0x104, (1u << 27) | 1u | (1u << 2)); // RGB + A from TREX
     g.voodoo.write_reg(0x10c, 1u | (4u << 1));               // alpha greater than 0
-    g.voodoo.write16(g.tex_addr(10, 10), 0xff00); // opaque red
-    g.voodoo.write16(g.tex_addr(11, 10), 0x0f00); // transparent red
+    g.voodoo.write32(Gpu::texture_load16(10, 10), 0x0f00ff00); // opaque, transparent red
 
-    g.set_st(10.75f / 256.0f, 10.75f / 256.0f);
+    g.set_st(10.75f, 10.75f);
     g.set_vertices(0, 0, 20, 0, 0, 20);
     g.voodoo.write_reg(0x080, 0);
-    g.set_st(11.75f / 256.0f, 10.75f / 256.0f);
+    g.set_st(11.75f, 10.75f);
     g.set_vertices(100, 0, 120, 0, 100, 20);
     g.voodoo.write_reg(0x080, 0);
     CHECK(g.voodoo.read_reg(0x158) > 0);
