@@ -1427,6 +1427,28 @@ TEST(voodoo_parallel_bounded_batches_and_order_sensitive_fallbacks) {
     check_same_counters(reference.voodoo, parallel.voodoo);
 }
 
+TEST(voodoo_parallel_rotating_stipple_on_disjoint_buffers) {
+    Gpu reference(Voodoo::TextureLodLayout::Sst1, 4, 1);
+    Gpu parallel(Voodoo::TextureLodLayout::Sst1, 4, 4);
+    for (Gpu* g : {&reference, &parallel}) {
+        // Keep the default, non-overlapping color and depth planes. Only the
+        // middle triangle depends on the previous pixel's stipple position.
+        g->triangle(0, 0, 70, 0, 0, 70, 0x884400);
+        g->fbz(0x4204u);
+        g->voodoo.write_reg(0x140, 0x2afed6dbu);
+        g->triangle(0, 0, 29, 0, 0, 31, 0x66ff99);
+        CHECK(g->voodoo.read_reg(0x140) != 0x2afed6dbu);
+        g->fbz(0x4200u);
+        g->triangle(18, 14, 65, 20, 14, 53, 0x442266);
+        g->swap();
+    }
+    check_same_frame(reference.voodoo, parallel.voodoo);
+    check_same_counters(reference.voodoo, parallel.voodoo);
+    CHECK_EQ(reference.voodoo.read_reg(0x140), parallel.voodoo.read_reg(0x140));
+    CHECK_EQ(parallel.voodoo.raster_stats().serial_fallbacks, 1u);
+    CHECK(parallel.voodoo.raster_stats().worker_pixels > 0);
+}
+
 TEST(voodoo_parallel_save_and_load_pending_commands) {
     namespace fs = std::filesystem;
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
