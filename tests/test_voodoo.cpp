@@ -720,6 +720,45 @@ TEST(voodoo_texture_mip_level) {
     CHECK_EQ(g.pixel(5, 5), 0x00ff0000u);
 }
 
+TEST(voodoo_texture_split_samples_resident_mip_levels) {
+    Gpu g;
+    constexpr u32 rgb565 = 10u << 8;
+    constexpr u32 trilinear_minification = (1u << 30) | (1u << 1);
+    constexpr u32 odd_split = (1u << 19) | (1u << 18);
+    constexpr u32 range_1_to_3 = 4u | (12u << 6);
+    setup_texture(g, rgb565);
+    g.voodoo.write_reg(0x304, odd_split | range_1_to_3);
+
+    // Fill the two adjacent rows used by sampling each resident LOD at T=160.
+    for (int s = 0; s < 128; s += 2) {
+        g.voodoo.write32(Gpu::texture_load16(s, 79, 1), 0xf800f800);
+        g.voodoo.write32(Gpu::texture_load16(s, 80, 1), 0xf800f800);
+    }
+    for (int s = 0; s < 32; s += 2) {
+        g.voodoo.write32(Gpu::texture_load16(s, 19, 3), 0x07e007e0);
+        g.voodoo.write32(Gpu::texture_load16(s, 20, 3), 0x07e007e0);
+    }
+
+    const auto draw = [&](u32 filter, float gradient, u32 lod_range) {
+        g.voodoo.write_reg(0x300, rgb565 | filter);
+        g.voodoo.write_reg(0x304, odd_split | lod_range);
+        g.set_st(0.0f, 160.0f);
+        g.voodoo.write_reg(0x054, Gpu::fixed18(gradient));
+        textured_triangle(g);
+        g.swap();
+        return g.pixel(5, 5);
+    };
+
+    // LOD 2 is absent. At T=160 its 64-wide map would extend past the
+    // packed 32-wide LOD 3. The model picks the coarser mip on this tie.
+    CHECK_EQ(draw(0, 4.0f, range_1_to_3), 0x0000ff00u);
+    // Lowering lodmax to 2 leaves only the red LOD 1 in range.
+    CHECK_EQ(draw(0, 4.0f, 4u | (8u << 6)), 0x00ff0000u);
+    // The trilinear route uses a single resident map on this split TREX.
+    CHECK_EQ(draw(trilinear_minification, 4.0f, range_1_to_3), 0x0000ff00u);
+    CHECK_EQ(draw(trilinear_minification, 3.0f, range_1_to_3), 0x00ff0000u);
+}
+
 TEST(voodoo_texture_packed_split_download_and_address_guards) {
     Gpu g;
     constexpr u32 base = 0xe6000000u;
@@ -781,8 +820,37 @@ TEST(voodoo_texture_download_modes_and_multibase_mip_offsets) {
     CHECK_EQ(memory[0x41], 0x11u);
     CHECK_EQ(memory[0x42], 0x44u);
     CHECK_EQ(memory[0x43], 0x33u);
-    write(0xa00040, 0xffffffff); // Raw address, absent TREX1.
+    write(0xa00040, 0x44332211); // Swizzling also applies above 2 MiB.
+    CHECK_EQ(memory[0x200040], 0x22u);
+    CHECK_EQ(memory[0x200041], 0x11u);
+    CHECK_EQ(memory[0x200042], 0x44u);
+    CHECK_EQ(memory[0x200043], 0x33u);
     CHECK_EQ(memory[0x40], 0x22u);
+}
+
+TEST(voodoo_texture_direct_write_respects_memory_capacity) {
+    Gpu g;
+    constexpr u32 base = 0xe6000000u;
+    g.voodoo.config_write32(0x10, base);
+    const auto memory = g.voodoo.texture_memory();
+    const auto write = [&](u32 address, u32 value) { g.bus.write32(base + address, value); };
+
+    write(0x300, 10u << 8); // RGB565 with seq_8_downld disabled.
+    write(0x304, 1u << 27);
+    write(0x800040, 0x88776655);
+    write(0xa00040, 0x44332211);
+    write(0xbffffc, 0xccbbaa99); // Last DWORD of the installed 4 MiB.
+    write(0xc00040, 0xffffffff); // Out of range, must not alias 0x40.
+    CHECK_EQ(memory[0x40], 0x55u);
+    CHECK_EQ(memory[0x200040], 0x11u);
+    CHECK_EQ(memory[0x200043], 0x44u);
+    CHECK_EQ(memory[0x3ffffc], 0x99u);
+    CHECK_EQ(memory[0x3fffff], 0xccu);
+
+    write(0x304, 0); // Ordinary download, same PCI bits now select absent TREX1.
+    write(0xa00040, 0xffffffff);
+    CHECK_EQ(memory[0x40], 0x55u);
+    CHECK_EQ(memory[0x200040], 0x11u);
 }
 
 TEST(voodoo_texture_alpha_test) {

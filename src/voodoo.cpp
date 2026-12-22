@@ -1045,16 +1045,17 @@ u8 Voodoo::texture_read8(u32 offset) const {
 }
 
 void Voodoo::texture_write32(u32 offset, u32 value) {
-    // SST-1 section 8: only aligned DWORD writes to the installed TREX0.
-    if (tmu_.empty() || (offset & 3u) || offset >= (1u << 21)) return;
+    // SST-1 section 8: only aligned DWORD writes.
+    if (tmu_.empty() || (offset & 3u)) return;
 
     const u32 tlod = reg(reg_tlod);
     const bool sequential = (reg(reg_texture_mode) & (1u << 31)) != 0;
     std::size_t address = offset;
     unsigned count = 4;
     if (tlod & (1u << 27)) { // Direct writes use a raw byte address.
-        if (sequential) return;
+        if (sequential || address + count > tmu_.size()) return;
     } else {
+        if (offset >= (1u << 21)) return; // Only TREX0 is installed.
         const int level = int((offset >> 17) & 0xfu);
         if (level > 8 || !level_present(level)) return;
 
@@ -1298,9 +1299,26 @@ Voodoo::Texel Voodoo::sample_level(int level, float s, float t, bool bilinear) c
     return out;
 }
 
-Voodoo::Texel Voodoo::sample_texture(float s, float t, float lod, bool bilinear) const {
+Voodoo::Texel Voodoo::sample_texture(float s, float t, float lod, float lodmin,
+                                      float lodmax, bool bilinear) const {
     if (!finite(s) || !finite(t)) return {};
     const float clamped_lod = std::clamp(lod, 0.0f, 8.0f);
+    if (reg(reg_tlod) & (1u << 19)) {
+        const bool valid_range = lodmin <= lodmax;
+        const int first = valid_range ? int(std::floor(lodmin + 0.5f)) : 0;
+        const int last = valid_range ? int(std::floor(lodmax + 0.5f)) : 8;
+        const int first_resident = first + int(!level_present(first));
+        const int last_resident = last - int(!level_present(last));
+        if (first_resident > last_resident) return {};
+
+        // Split packing stores every other level. Use the closest resident
+        // level, rounding ties toward the coarser mip. Section 3.1 requires
+        // two passes for trilinear filtering on a single TREX.
+        const float resident_index = (clamped_lod - float(first_resident)) * 0.5f;
+        const int nearest = first_resident + 2 * int(std::floor(resident_index + 0.5f));
+        const int level = std::clamp(nearest, first_resident, last_resident);
+        return sample_level(level, s, t, bilinear);
+    }
     const u32 mode = reg(reg_texture_mode);
     const bool trilinear = (mode & (1u << 30)) != 0;
     if (trilinear && bilinear) {
@@ -1667,7 +1685,7 @@ void Voodoo::shade_pixel(int x, int y, const Params& p, bool subpixel) {
         const bool minification = lod > lodmin;
         const bool bilinear = minification ? (tmode & (1u << 1)) != 0
                                            : (tmode & (1u << 2)) != 0;
-        const Texel texel = sample_texture(s, t, lod, bilinear);
+        const Texel texel = sample_texture(s, t, lod, lodmin, lodmax, bilinear);
         tex_rgb = pack_rgb(texel.r, texel.g, texel.b);
         tex_a = texel.a;
     }

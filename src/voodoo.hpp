@@ -111,7 +111,8 @@ private:
     [[nodiscard]] std::size_t texture_address(int level, int s, int t) const;
     [[nodiscard]] Texel fetch_texel(std::size_t address) const;
     [[nodiscard]] Texel sample_level(int level, float s, float t, bool bilinear) const;
-    [[nodiscard]] Texel sample_texture(float s, float t, float lod, bool bilinear) const;
+    [[nodiscard]] Texel sample_texture(float s, float t, float lod, float lodmin,
+                                       float lodmax, bool bilinear) const;
 
     // ---- linear frame buffer / texture windows ------------------------
     [[nodiscard]] u8 lfb_read8(u32 offset) const;
