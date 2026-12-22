@@ -292,6 +292,33 @@ u32 remap_triangle_reg(u32 address) {
     return alias[(address - 0x020u) / 4u];
 }
 
+constexpr u32 chip_fbi = 1u << 0;
+constexpr u32 chip_trex0 = 1u << 1;
+
+u32 register_write_targets(u32 index) {
+    if (index >= reg_texture_mode && index < reg_ncc1 + 48u) return chip_trex0;
+
+    // The combined pipeline shares vertex coordinates between FBI and TREX0.
+    if ((index >= reg_vertex_ax && index <= reg_vertex_cy) ||
+        (index >= reg_fvertex_ax && index <= reg_fvertex_cy))
+        return chip_fbi | chip_trex0;
+
+    switch (index) {
+    case reg_start_s: case reg_start_t: case reg_fstart_s: case reg_fstart_t:
+    case reg_dsdx: case reg_dtdx: case reg_fdsdx: case reg_fdtdx:
+    case reg_dsdy: case reg_dtdy: case reg_fdsdy: case reg_fdtdy:
+        return chip_trex0;
+
+    // The existing rasterizer uses one reciprocal W for both chips.
+    case reg_start_w: case reg_fstart_w:
+    case reg_dwdx: case reg_fdwdx: case reg_dwdy: case reg_fdwdy:
+        return chip_fbi | chip_trex0;
+
+    default:
+        return chip_fbi;
+    }
+}
+
 } // namespace
 
 Voodoo::Voodoo(Bus& bus, u32 memory_mb)
@@ -411,13 +438,18 @@ u16 Voodoo::read16(u32 offset) {
     return u16(texture_read8(o)) | (u16(texture_read8(o + 1)) << 8);
 }
 
+u32 Voodoo::mmio_reg_index(u32 offset) const {
+    // SST-1 section 5: wrap[21:14], chip[13:10], register[9:2], byte[1:0].
+    const u32 index = offset & 0x3fcu;
+    if ((offset & 0x200000u) && (reg(reg_fbi_init3) & 1u))
+        return remap_triangle_reg(index);
+    return index;
+}
+
 u32 Voodoo::read32(u32 offset) {
     if (offset < 0x400000u) {
         if (offset & 3u) return 0;
-        u32 index = offset & 0x3ffcu;
-        if ((offset & 0x200000u) && (reg(reg_fbi_init3) & 1u))
-            index = remap_triangle_reg(index);
-        return read_reg_internal(index);
+        return read_reg_internal(mmio_reg_index(offset));
     }
     if (offset < 0x800000u) return lfb_read32(offset - 0x400000u);
     const u32 o = offset - 0x800000u;
@@ -444,10 +476,10 @@ void Voodoo::write16(u32 offset, u16 value) {
 void Voodoo::write32(u32 offset, u32 value) {
     if (offset < 0x400000u) {
         if (offset & 3u) return;
-        u32 index = offset & 0x3ffcu;
-        if ((offset & 0x200000u) && (reg(reg_fbi_init3) & 1u))
-            index = remap_triangle_reg(index);
-        write_reg_internal(index, value, false);
+        const u32 index = mmio_reg_index(offset);
+        const u32 chips = (offset >> 10) & 0xfu;
+        if (chips == 0 || (chips & register_write_targets(index)))
+            write_reg_internal(index, value, false);
     } else if (offset < 0x800000u) {
         lfb_write32(offset - 0x400000u, value);
     } else {

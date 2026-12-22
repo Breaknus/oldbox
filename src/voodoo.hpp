@@ -73,6 +73,7 @@ private:
     // ---- register file -------------------------------------------------
     [[nodiscard]] u32 reg(u32 address) const { return regs_[(address & 0x3ffu) >> 2]; }
     void set_reg(u32 address, u32 value) { regs_[(address & 0x3ffu) >> 2] = value; }
+    [[nodiscard]] u32 mmio_reg_index(u32 offset) const;
     [[nodiscard]] u32 read_reg_internal(u32 index) const;
     void write_reg_internal(u32 index, u32 value, bool force);
     [[nodiscard]] u32 status_value() const;

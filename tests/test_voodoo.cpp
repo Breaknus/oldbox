@@ -222,6 +222,86 @@ TEST(voodoo_ics5342_pll_stream_and_latch) {
     CHECK_EQ(dac_read(5), 0x49u);
 }
 
+TEST(voodoo_chip_select_dac_aliases) {
+    Bus bus(16u * 1024u * 1024u);
+    Voodoo v(bus, 2);
+    constexpr u32 base = 0xe6000000u;
+    v.config_write32(0x10, base);
+    v.config_write32(0x40, 5);
+
+    bus.write32(base + 0x62c, 0x70bu); // FBI-only dacData
+    bus.write32(base + 0x62c, 0xd00u);
+    CHECK_EQ(bus.read32(base + 0x218), 0x79u);
+
+    bus.write32(base + 0x22c, 0xd00u); // Broadcast advances the same PLL cursor.
+    CHECK_EQ(bus.read32(base + 0x218), 0x2eu);
+    CHECK_EQ(bus.read32(base + 0x618), 0x2eu);
+    CHECK_EQ(bus.read32(base + 0x5218), 0x2eu); // Wrap and absent-chip read alias.
+
+    bus.write32(base + 0xa2c, 0xe00u); // TREX0-only: DAC latch untouched.
+    bus.write32(base + 0x122c, 0xe00u); // Absent TREX1.
+    CHECK_EQ(bus.read32(base + 0x218), 0x2eu);
+}
+
+TEST(voodoo_chip_select_register_targets) {
+    Gpu g;
+    constexpr u32 base = 0xe6000000u;
+    constexpr u32 color1 = 0x148u;
+    constexpr u32 texture_mode = 0x300u;
+    g.voodoo.config_write32(0x10, base);
+
+    for (u32 chips = 0; chips < 16; ++chips) {
+        const u32 alias = base + 0x4000u + (chips << 10);
+        const bool fbi_selected = chips == 0 || (chips & 1u);
+        const bool trex0_selected = chips == 0 || (chips & 2u);
+        g.bus.write32(base + color1, 0xaaaaaa00u);
+        g.bus.write32(base + texture_mode, 0x500u);
+        g.bus.write32(alias + color1, 0xbbbbbb00u);
+        g.bus.write32(alias + texture_mode, 0xa00u);
+        CHECK_EQ(g.bus.read32(alias + color1), fbi_selected ? 0xbbbbbb00u : 0xaaaaaa00u);
+        CHECK_EQ(g.voodoo.read_reg(texture_mode), trex0_selected ? 0xa00u : 0x500u);
+        CHECK_EQ(g.bus.read32(alias), g.voodoo.status());
+    }
+
+    g.set_color(0xff0000u);
+    g.bus.write32(base + 0x410, Gpu::fixed16(20)); // FBI B.x, shared vertices.
+    g.bus.write32(base + 0x41c, Gpu::fixed16(20)); // FBI C.y.
+    g.bus.write32(base + 0x880, 0); // A TREX-only command cannot start the FBI renderer.
+    CHECK_EQ(g.voodoo.triangles(), 0u);
+    g.bus.write32(base + 0x480, 0);
+    CHECK_EQ(g.voodoo.triangles(), 1u);
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), 0x00ff0000u);
+}
+
+TEST(voodoo_chip_select_trex_palette) {
+    Gpu g;
+    constexpr u32 base = 0xe6000000u;
+    g.voodoo.config_write32(0x10, base);
+    setup_texture(g, (5u << 8) | 1u); // 8-bit palette with perspective correction.
+    g.voodoo.texture_memory()[0] = 4;
+    g.voodoo.texture_memory()[1] = 6;
+    g.set_st(0.875f / 256.0f, 0.625f / 256.0f);
+
+    g.bus.write32(base + 0x334, 0x82ff0000u); // Broadcast sets palette index 4 to red.
+    textured_triangle(g);
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), 0x00ff0000u);
+
+    g.bus.write32(base + 0xb34, 0x8200ff00u); // TREX0 sets index 4 to green.
+    g.bus.write32(base + 0x734, 0x820000ffu); // FBI-only writes cannot change it.
+    g.bus.write32(base + 0x1334, 0x820000ffu); // Neither can writes to absent TREX1.
+    textured_triangle(g);
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), 0x0000ff00u);
+
+    g.bus.write32(base + 0x43c, Gpu::fixed30(0.5f)); // FBI W also feeds TREX0.
+    g.bus.write32(base + 0xb34, 0x830000ffu); // Palette index 6 at s = 1.
+    textured_triangle(g);
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), 0x000000ffu);
+}
+
 TEST(voodoo_solid_triangle_frame_and_swap) {
     Gpu g;
     CHECK(!g.voodoo.output_active());
