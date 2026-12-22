@@ -186,6 +186,12 @@ void Cpu::execute_x87(u8 opcode) {
     auto set_c = [&](bool c0, bool c2, bool c3) {
         fs = u16((fs & ~0x4700u) | (c0 ? 0x0100u : 0) | (c2 ? 0x0400u : 0) | (c3 ? 0x4000u : 0));
     };
+    auto compare_status = [&](long double a, long double b) {
+        // Intel PRM: C3/C2/C0 are 000 (greater), 001 (less),
+        // 100 (equal), or 111 (unordered).
+        if (std::isnan(a) || std::isnan(b)) set_c(true, true, true);
+        else set_c(a < b, false, a == b);
+    };
     auto set_fcomi_flags = [&](long double a, long double b) {
         const bool unordered = std::isnan(a) || std::isnan(b);
         set_flag(CF, unordered || a < b);
@@ -246,8 +252,8 @@ void Cpu::execute_x87(u8 opcode) {
             switch (m.reg_field) {
             case 0: fpu_set_st(0, st0() + v); break;
             case 1: fpu_set_st(0, st0() * v); break;
-            case 2: set_c(st0() < v, false, st0() == v); break;
-            case 3: set_c(st0() < v, false, st0() == v); pop(); break;
+            case 2: compare_status(st0(), v); break;
+            case 3: compare_status(st0(), v); pop(); break;
             case 4: fpu_set_st(0, st0() - v); break;
             case 5: fpu_set_st(0, v - st0()); break;
             case 6: division_flags(st0(), v); fpu_set_st(0, st0() / v); break;
@@ -258,8 +264,8 @@ void Cpu::execute_x87(u8 opcode) {
             switch (m.reg_field) {
             case 0: fpu_set_st(0, st0() + fpu_st(i)); break;
             case 1: fpu_set_st(0, st0() * fpu_st(i)); break;
-            case 2: set_c(st0() < fpu_st(i), false, st0() == fpu_st(i)); break;
-            case 3: set_c(st0() < fpu_st(i), false, st0() == fpu_st(i)); pop(); break;
+            case 2: compare_status(st0(), fpu_st(i)); break;
+            case 3: compare_status(st0(), fpu_st(i)); pop(); break;
             case 4: fpu_set_st(0, st0() - fpu_st(i)); break;
             case 5: fpu_set_st(0, fpu_st(i) - st0()); break;
             case 6: division_flags(st0(), fpu_st(i)); fpu_set_st(0, st0() / fpu_st(i)); break;
@@ -292,7 +298,7 @@ void Cpu::execute_x87(u8 opcode) {
             case 0xd0: break; // FNOP
             case 0xe0: fpu_set_st(0, -st0()); break;                 // FCHS
             case 0xe1: fpu_set_st(0, std::fabs(st0())); break;       // FABS
-            case 0xe4: set_c(std::isnan(st0()), false, st0() == 0.0L); break; // FTST
+            case 0xe4: compare_status(st0(), 0.0L); break; // FTST
             case 0xe5: set_c(std::signbit(st0()), !std::isfinite(st0()), std::isnan(st0())); break; // FXAM
             case 0xe8: fpu_push(1.0L); break;
             case 0xe9: fpu_push(3.32192809488736234787L); break;
@@ -409,8 +415,8 @@ void Cpu::execute_x87(u8 opcode) {
             switch (m.reg_field) {
             case 0: fpu_set_st(0, st0() + v); break;
             case 1: fpu_set_st(0, st0() * v); break;
-            case 2: set_c(st0() < v, false, st0() == v); break;
-            case 3: set_c(st0() < v, false, st0() == v); pop(); break;
+            case 2: compare_status(st0(), v); break;
+            case 3: compare_status(st0(), v); pop(); break;
             case 4: fpu_set_st(0, st0() - v); break;
             case 5: fpu_set_st(0, v - st0()); break;
             case 6: division_flags(st0(), v); fpu_set_st(0, st0() / v); break;
@@ -424,7 +430,7 @@ void Cpu::execute_x87(u8 opcode) {
             else if (m.raw < 0xd8) take = cf || zf;
             else take = pf;
             if (take) fpu_set_st(0, fpu_st(m.rm));
-        } else if (m.raw == 0xe9) { set_c(std::isnan(st0()) || std::isnan(fpu_st(1)), false, st0() == fpu_st(1)); pop(); pop(); }
+        } else if (m.raw == 0xe9) { compare_status(st0(), fpu_st(1)); pop(); pop(); }
         break;
     case 0xdb:
         if (!reg_form) {
@@ -461,8 +467,8 @@ void Cpu::execute_x87(u8 opcode) {
             switch (m.reg_field) {
             case 0: fpu_set_st(0, st0() + d); break;
             case 1: fpu_set_st(0, st0() * d); break;
-            case 2: set_c(st0() < d, false, st0() == d); break;
-            case 3: set_c(st0() < d, false, st0() == d); pop(); break;
+            case 2: compare_status(st0(), d); break;
+            case 3: compare_status(st0(), d); pop(); break;
             case 4: fpu_set_st(0, st0() - d); break;
             case 5: fpu_set_st(0, d - st0()); break;
             case 6: division_flags(st0(), d); fpu_set_st(0, st0() / d); break;
@@ -526,8 +532,8 @@ void Cpu::execute_x87(u8 opcode) {
             if (sub == 0xc0) state_.fpu[(state_.fpu_top + m.rm) & 7].empty = true;
             else if (sub == 0xd0) fpu_set_st(m.rm, st0());
             else if (sub == 0xd8) { fpu_set_st(m.rm, st0()); pop(); }
-            else if (sub == 0xe0) set_c(std::isnan(st0()) || std::isnan(fpu_st(m.rm)), false, st0() == fpu_st(m.rm));
-            else if (sub == 0xe8) { set_c(std::isnan(st0()) || std::isnan(fpu_st(m.rm)), false, st0() == fpu_st(m.rm)); pop(); }
+            else if (sub == 0xe0) compare_status(st0(), fpu_st(m.rm));
+            else if (sub == 0xe8) { compare_status(st0(), fpu_st(m.rm)); pop(); }
             fpu_update_tag();
         }
         break;
@@ -537,8 +543,8 @@ void Cpu::execute_x87(u8 opcode) {
             switch (m.reg_field) {
             case 0: fpu_set_st(0, st0() + v); break;
             case 1: fpu_set_st(0, st0() * v); break;
-            case 2: set_c(st0() < v, false, st0() == v); break;
-            case 3: set_c(st0() < v, false, st0() == v); pop(); break;
+            case 2: compare_status(st0(), v); break;
+            case 3: compare_status(st0(), v); pop(); break;
             case 4: fpu_set_st(0, st0() - v); break;
             case 5: fpu_set_st(0, v - st0()); break;
             case 6: division_flags(st0(), v); fpu_set_st(0, st0() / v); break;
@@ -549,7 +555,7 @@ void Cpu::execute_x87(u8 opcode) {
             switch (m.reg_field) {
             case 0: fpu_set_st(i, fpu_st(i) + st0()); pop(); break;
             case 1: fpu_set_st(i, fpu_st(i) * st0()); pop(); break;
-            case 3: { set_c(std::isnan(st0()) || std::isnan(fpu_st(1)), false, st0() == fpu_st(1)); pop(); pop(); break; }
+            case 3: { compare_status(st0(), fpu_st(1)); pop(); pop(); break; }
             case 4: fpu_set_st(i, st0() - fpu_st(i)); pop(); break;
             case 5: fpu_set_st(i, fpu_st(i) - st0()); pop(); break;
             case 6: division_flags(st0(), fpu_st(i)); fpu_set_st(i, st0() / fpu_st(i)); pop(); break;
