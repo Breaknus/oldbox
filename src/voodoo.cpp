@@ -343,8 +343,9 @@ u32 register_write_targets(u32 index) {
 
 } // namespace
 
-Voodoo::Voodoo(Bus& bus, u32 memory_mb)
-    : PciDevice(0x121a, 0x0001, 0x03, 0x80, 0x00, 0x02), bus_(bus) {
+Voodoo::Voodoo(Bus& bus, u32 memory_mb, TextureLodLayout lod_layout)
+    : PciDevice(0x121a, 0x0001, 0x03, 0x80, 0x00, 0x02), bus_(bus),
+      tlod_mask_(lod_layout == TextureLodLayout::Sst1 ? 0x00ffffffu : 0x0fffffffu) {
     if (memory_mb < 2) memory_mb = 2;
     if (memory_mb > 8) memory_mb = 8;
     // memory_mb describes the FBI frame buffer as well as the TREX texture
@@ -583,6 +584,8 @@ u32 Voodoo::read_reg_internal(u32 index) const {
     case reg_fbi_init3:
         // Drive the strap bits on every read, including from old save states.
         return (reg(index) & ~fbi_strap_mask) | fbi_straps;
+    case reg_tlod:
+        return texture_lod();
     case reg_pixels_in:
         return counter_pixels_in_ & 0xffffffu;
     case reg_chroma_fail:
@@ -781,8 +784,10 @@ void Voodoo::write_reg_internal(u32 index, u32 value, bool force) {
     }
 
     // ---- texture registers -------------------------------------------
-    case reg_texture_mode:
     case reg_tlod:
+        set_reg(index, value & tlod_mask_);
+        return;
+    case reg_texture_mode:
     case reg_tdetail:
     case reg_tex_base0:
     case reg_tex_base1:
@@ -845,6 +850,10 @@ u32 Voodoo::buffer_stride() const {
     return align_up(color_bytes(), 0x1000u);
 }
 
+int Voodoo::color_buffer(int relative) const {
+    return (display_buffer_ ^ relative) & 1;
+}
+
 u32 Voodoo::color_base(int buffer) const {
     const u32 stride = buffer_stride();
     if (buffer == 1) return stride;
@@ -899,7 +908,7 @@ u8 Voodoo::lfb_read8(u32 offset) const {
     const u32 index = offset / 2u;
     const int x = int(index % u32(std::max(width_, 1)));
     const int y = int(index / u32(std::max(width_, 1)));
-    u16 v = read_sel == 2 ? read_depth(x, y) : read_color(read_sel & 1, x, y);
+    u16 v = read_sel == 2 ? read_depth(x, y) : read_color(color_buffer(read_sel), x, y);
     if (mode & (1u << 16)) v = u16((v >> 8) | (v << 8));
     return (offset & 1u) ? u8(v >> 8) : u8(v);
 }
@@ -910,7 +919,7 @@ u16 Voodoo::lfb_read16(u32 offset) const {
     const u32 index = offset / 2u;
     const int x = int(index % u32(std::max(width_, 1)));
     const int y = int(index / u32(std::max(width_, 1)));
-    u16 v = read_sel == 2 ? read_depth(x, y) : read_color(read_sel & 1, x, y);
+    u16 v = read_sel == 2 ? read_depth(x, y) : read_color(color_buffer(read_sel), x, y);
     if (mode & (1u << 16)) v = u16((v >> 8) | (v << 8));
     return v;
 }
@@ -930,8 +939,9 @@ u32 Voodoo::lfb_read32(u32 offset) const {
         a = read_depth(x0, y0);
         b = read_depth(x1, y1);
     } else {
-        a = read_color(read_sel & 1, x0, y0);
-        b = read_color(read_sel & 1, x1, y1);
+        const int buffer = color_buffer(read_sel);
+        a = read_color(buffer, x0, y0);
+        b = read_color(buffer, x1, y1);
     }
     if (mode & (1u << 15)) std::swap(a, b);
     u32 result = u32(a) | (u32(b) << 16);
@@ -946,7 +956,7 @@ void Voodoo::lfb_write8(u32 offset, u8 value) {
     const u32 mode = reg(reg_lfb_mode);
     const int format = int(mode & 0xfu);
     if (format_32bit(format) && format != 15) return;
-    const int buffer = int((mode >> 4) & 3u) & 1;
+    const int buffer = color_buffer(int((mode >> 4) & 3u));
     const u32 index = offset / 2u;
     const int x = int(index % u32(std::max(width_, 1)));
     const int y = int(index / u32(std::max(width_, 1)));
@@ -968,7 +978,7 @@ void Voodoo::lfb_write16(u32 offset, u16 value) {
     if (mode & (1u << 12)) value = u16((value >> 8) | (value << 8));
     const int format = int(mode & 0xfu);
     const int lanes = int((mode >> 9) & 3u);
-    const int buffer = int((mode >> 4) & 3u) & 1;
+    const int buffer = color_buffer(int((mode >> 4) & 3u));
     const u32 index = offset / 2u;
     const int x = int(index % u32(std::max(width_, 1)));
     const int y = int(index / u32(std::max(width_, 1)));
@@ -989,7 +999,7 @@ void Voodoo::lfb_write32(u32 offset, u32 value) {
     const int format = int(mode & 0xfu);
     const int lanes = int((mode >> 9) & 3u);
     const bool swap16 = (mode & (1u << 11)) != 0;
-    const int buffer = int((mode >> 4) & 3u) & 1;
+    const int buffer = color_buffer(int((mode >> 4) & 3u));
     const int w = std::max(width_, 1);
 
     if (format >= 0 && format <= 2) {
@@ -1048,7 +1058,7 @@ void Voodoo::texture_write32(u32 offset, u32 value) {
     // SST-1 section 8: only aligned DWORD writes.
     if (tmu_.empty() || (offset & 3u)) return;
 
-    const u32 tlod = reg(reg_tlod);
+    const u32 tlod = texture_lod();
     const bool sequential = (reg(reg_texture_mode) & (1u << 31)) != 0;
     std::size_t address = offset;
     unsigned count = 4;
@@ -1086,6 +1096,13 @@ void Voodoo::texture_write32(u32 offset, u32 value) {
 // Texture sampling
 // ---------------------------------------------------------------------------
 
+u32 Voodoo::texture_lod() const {
+    // The SST-1 register table gives bits 23:0. The detailed tables also
+    // describe bits 27:24, available with the extended register layout.
+    // Apply the layout to register values restored from older snapshots.
+    return reg(reg_tlod) & tlod_mask_;
+}
+
 unsigned Voodoo::texel_bytes() const {
     const int format = int((reg(reg_texture_mode) >> 8) & 0xfu);
     return format <= 5 ? 1u : 2u;
@@ -1094,7 +1111,7 @@ unsigned Voodoo::texel_bytes() const {
 void Voodoo::level_size(int level, int& width, int& height) const {
     level = clamp_int(level, 0, 8);
     const int base = std::max(1, 256 >> level);
-    const u32 tlod = reg(reg_tlod);
+    const u32 tlod = texture_lod();
     const int aspect = int((tlod >> 21) & 3u);
     const bool s_wider = (tlod & (1u << 20)) != 0;
     if (aspect == 0) {
@@ -1110,7 +1127,7 @@ void Voodoo::level_size(int level, int& width, int& height) const {
 }
 
 bool Voodoo::level_present(int level) const {
-    const u32 tlod = reg(reg_tlod);
+    const u32 tlod = texture_lod();
     const bool split = (tlod & (1u << 19)) != 0;
     const int parity = int((tlod >> 18) & 1u);
     return !split || (level & 1) == parity;
@@ -1132,7 +1149,7 @@ u32 Voodoo::level_offset(int first, int level) const {
 std::size_t Voodoo::texture_address(int level, int s, int t) const {
     int w = 0, h = 0;
     level_size(level, w, h);
-    const bool multibase = (reg(reg_tlod) & (1u << 24)) != 0;
+    const bool multibase = (texture_lod() & (1u << 24)) != 0;
     const int first = multibase ? std::min(level, 3) : 0;
     const u32 base = (reg(reg_tex_base0 + 4u * u32(first)) & 0x7ffffu) << 3;
     const u32 offset = level_offset(first, level);
@@ -1303,7 +1320,7 @@ Voodoo::Texel Voodoo::sample_texture(float s, float t, float lod, float lodmin,
                                       float lodmax, bool bilinear) const {
     if (!finite(s) || !finite(t)) return {};
     const float clamped_lod = std::clamp(lod, 0.0f, 8.0f);
-    if (reg(reg_tlod) & (1u << 19)) {
+    if (texture_lod() & (1u << 19)) {
         const bool valid_range = lodmin <= lodmax;
         const int first = valid_range ? int(std::floor(lodmin + 0.5f)) : 0;
         const int last = valid_range ? int(std::floor(lodmax + 0.5f)) : 8;
@@ -1344,159 +1361,74 @@ Voodoo::Texel Voodoo::sample_texture(float s, float t, float lod, float lodmin,
 // Alpha / fog / combine units
 // ---------------------------------------------------------------------------
 
-u32 Voodoo::color_combine(u32 iterated_rgb, u8 iterated_alpha, u32 tex_rgb,
-                          u8 tex_alpha, u8 z) const {
-    const u32 cp = reg(reg_fbz_color_path);
-    const auto channel = [](u32 c, unsigned shift) { return u8((c >> shift) & 0xffu); };
+namespace {
 
-    const u8 ot = channel(iterated_rgb, 16), og = channel(iterated_rgb, 8), ob = channel(iterated_rgb, 0);
-    const auto other = [&](unsigned sel) -> Rgba8 {
-        Rgba8 c;
-        switch (sel & 3u) {
-        case 0:
-            c = {ot, og, ob, iterated_alpha};
-            break;
-        case 1:
-            c = {channel(tex_rgb, 16), channel(tex_rgb, 8), channel(tex_rgb, 0), tex_alpha};
-            break;
-        case 2: {
-            const u32 c1 = reg(reg_color1);
-            c = {channel(c1, 16), channel(c1, 8), channel(c1, 0), channel(c1, 24)};
-            break;
-        }
-        default:
-            c = {0, 0, 0, 0};
-            break;
-        }
-        return c;
-    };
-    const auto other_alpha = [&](unsigned sel) -> u8 {
-        switch (sel & 3u) {
-        case 0: return iterated_alpha;
-        case 1: return tex_alpha;
-        case 2: return channel(reg(reg_color1), 24);
-        default: return 0;
-        }
-    };
-
-    if ((cp & 0x1fff0u) == 0 && (cp & 0x0000fu) != 3) {
-        // The combine unit is left in its reset state; use the selected input
-        // as a straight pass-through.  Real software always programs the
-        // combine unit, but this makes the documented reset value useful.
-        const Rgba8 c = other(cp & 3u);
-        return pack_rgb(c.r, c.g, c.b);
+// Both FBI combiners use the same control layout relative to zero_other.
+// In SST-1 §5.16 the factor enters an XOR with inverted reverse_blend,
+// then a +1 stage. The signed product drops eight fractional bits.
+u8 combine_channel(u32 control, u8 other, u8 local, u8 local_alpha, int selected_factor) {
+    int input = (control & 1u) ? 0 : int(other);
+    if (control & (1u << 1)) input -= local;
+    const int factor = (control & (1u << 5)) ? selected_factor + 1 : 256 - selected_factor;
+    int result = (input * factor) >> 8;
+    switch ((control >> 6) & 3u) {
+    case 1: result += local; break;
+    case 2: result += local_alpha; break;
+    default: break;
     }
-
-    const u32 c0 = reg(reg_color0);
-    bool local_color0 = (cp & (1u << 4)) != 0;
-    if (cp & (1u << 7)) local_color0 = (tex_alpha & 0x80u) != 0;
-    u8 cr = ot, cg = og, cb = ob;
-    if (local_color0) {
-        cr = channel(c0, 16);
-        cg = channel(c0, 8);
-        cb = channel(c0, 0);
-    }
-    Rgba8 co = other(cp & 3u);
-    if (cp & (1u << 8)) co = {0, 0, 0, 0};
-    int cor = int(co.r), cog = int(co.g), cob = int(co.b);
-    if (cp & (1u << 9)) { // subtract c_local, keeping the 9-bit signed result
-        cor = int(cr) - cor;
-        cog = int(cg) - cog;
-        cob = int(cb) - cob;
-    }
-
-    // Alpha local / other for the colour unit.
-    const u8 a_local_sel = u8((cp >> 5) & 3u);
-    u8 al = iterated_alpha;
-    if (a_local_sel == 1) al = channel(c0, 24);
-    else if (a_local_sel == 2) al = z;
-    const u8 a_other = other_alpha((cp >> 2) & 3u);
-
-    const unsigned mselect = (cp >> 10) & 7u;
-    auto mux = [&](unsigned sel, u8 local, u8 local_a) -> int {
-        switch (sel) {
-        case 1: return int(local);
-        case 2: return int(a_other);
-        case 3: return int(local_a);
-        case 4: return int(tex_alpha);
-        default: return 0;
-        }
-    };
-    int mr = mux(mselect, cr, al);
-    int mg = mux(mselect, cg, al);
-    int mb = mux(mselect, cb, al);
-    if (cp & (1u << 13)) {
-        mr = 255 - mr;
-        mg = 255 - mg;
-        mb = 255 - mb;
-    }
-    int out_r = (cor * mr) / 256;
-    int out_g = (cog * mg) / 256;
-    int out_b = (cob * mb) / 256;
-    if (cp & (1u << 14)) {
-        out_r += cr;
-        out_g += cg;
-        out_b += cb;
-    }
-    if (cp & (1u << 15)) {
-        out_r += al;
-        out_g += al;
-        out_b += al;
-    }
-    if (cp & (1u << 16)) {
-        out_r = 255 - out_r;
-        out_g = 255 - out_g;
-        out_b = 255 - out_b;
-    }
-    return pack_rgb(clamp_u8(out_r), clamp_u8(out_g), clamp_u8(out_b));
+    const u8 clamped = clamp_u8(result);
+    return (control & (1u << 8)) ? u8(clamped ^ 0xffu) : clamped;
 }
 
-u8 Voodoo::alpha_combine(u32 iterated_rgb, u8 iterated_alpha, u32 tex_rgb,
-                         u8 tex_alpha, u8 z) const {
-    (void)iterated_rgb;
-    (void)tex_rgb;
+} // namespace
+
+u32 Voodoo::combine(u32 iterated_rgb, u8 iterated_alpha, u32 tex_rgb,
+                    u8 tex_alpha, u8 z) const {
     const u32 cp = reg(reg_fbz_color_path);
-    const auto channel = [](u32 c, unsigned shift) { return u8((c >> shift) & 0xffu); };
-
     const u32 c0 = reg(reg_color0);
-    const u8 a_local_sel = u8((cp >> 5) & 3u);
-    u8 al = iterated_alpha;
-    if (a_local_sel == 1) al = channel(c0, 24);
-    else if (a_local_sel == 2) al = z;
+    const u32 c1 = reg(reg_color1);
+    const auto channel = [](u32 color, unsigned shift) { return u8(color >> shift); };
 
-    const auto a_other = [&](unsigned sel) -> u8 {
-        switch (sel & 3u) {
-        case 0: return iterated_alpha;
-        case 1: return tex_alpha;
-        case 2: return channel(reg(reg_color1), 24);
+    u32 other_rgb = 0;
+    switch (cp & 3u) {
+    case 0: other_rgb = iterated_rgb; break;
+    case 1: other_rgb = tex_rgb; break;
+    case 2: other_rgb = c1; break;
+    }
+
+    u8 other_alpha = 0;
+    switch ((cp >> 2) & 3u) {
+    case 0: other_alpha = iterated_alpha; break;
+    case 1: other_alpha = tex_alpha; break;
+    case 2: other_alpha = channel(c1, 24); break;
+    }
+
+    const bool select_color0 = (cp & (1u << 7)) ? (tex_alpha & 0x80u) != 0
+                                                : (cp & (1u << 4)) != 0;
+    const u32 local_rgb = select_color0 ? c0 : iterated_rgb;
+    u8 local_alpha = iterated_alpha;
+    switch ((cp >> 5) & 3u) {
+    case 1: local_alpha = channel(c0, 24); break;
+    case 2: local_alpha = z; break;
+    }
+
+    const auto select_factor = [&](u32 selector, u8 local) -> int {
+        switch (selector) {
+        case 1: return local;
+        case 2: return other_alpha;
+        case 3: return local_alpha;
+        case 4: return tex_alpha;
         default: return 0;
         }
     };
-
-    if ((cp & 0x3fe0000u) == 0) {
-        // Reset-state alpha combine unit: pass the selected source through.
-        return a_other((cp >> 2) & 3u);
-    }
-
-    u8 ao = a_other((cp >> 2) & 3u);
-    if (cp & (1u << 17)) ao = 0;
-    if (cp & (1u << 18)) ao = clamp_u8(int(al) - int(ao));
-
-    const unsigned mselect = (cp >> 19) & 7u;
-    int m = 0;
-    switch (mselect) {
-    case 1: m = al; break;
-    case 2: m = ao; break;
-    case 3: m = al; break;
-    case 4: m = tex_alpha; break;
-    default: m = 0; break;
-    }
-    if (cp & (1u << 22)) m = 255 - m;
-    int out = (int(ao) * m) / 256;
-    if (cp & (1u << 23)) out += al;
-    if (cp & (1u << 24)) out += al;
-    if (cp & (1u << 25)) out = 255 - out;
-    return clamp_u8(out);
+    const auto rgb = [&](unsigned shift) {
+        const u8 local = channel(local_rgb, shift);
+        return combine_channel(cp >> 8, channel(other_rgb, shift), local, local_alpha,
+                               select_factor((cp >> 10) & 7u, local));
+    };
+    const u8 alpha = combine_channel(cp >> 17, other_alpha, local_alpha, local_alpha,
+                                     select_factor((cp >> 19) & 7u, local_alpha));
+    return (u32(alpha) << 24) | pack_rgb(rgb(16), rgb(8), rgb(0));
 }
 
 u8 Voodoo::fog_alpha(float w, u8 iterated_alpha, u8 z) const {
@@ -1584,7 +1516,7 @@ u32 Voodoo::blend(u32 src, u32 dst, u8 src_alpha, u8 dst_alpha,
 // Triangle rasterizer
 // ---------------------------------------------------------------------------
 
-void Voodoo::shade_pixel(int x, int y, const Params& p, bool subpixel) {
+void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpixel) {
     const u32 fbz = reg(reg_fbz_mode);
     const float px = float(x) + (subpixel ? 0.5f : 0.0f);
     const float py = float(y) + (subpixel ? 0.5f : 0.0f);
@@ -1611,7 +1543,7 @@ void Voodoo::shade_pixel(int x, int y, const Params& p, bool subpixel) {
         u32 stipple = reg(reg_stipple);
         if (fbz & (1u << 12)) {
             // 4x8 spatial pattern: Y[1:0] selects the byte, X[2:0] the bit.
-            const u32 row = u32(y & 3);
+            const u32 row = u32(screen_y & 3);
             const u8 bits = u8(stipple >> (row * 8));
             const unsigned sel = 7u - unsigned(x & 7);
             if ((bits & (1u << sel)) == 0) return;
@@ -1672,7 +1604,7 @@ void Voodoo::shade_pixel(int x, int y, const Params& p, bool subpixel) {
         const float texels = std::max(gx, gy);
         float lod = texels > 1e-9f ? std::log2(texels) : 0.0f;
 
-        const u32 tlod = reg(reg_tlod);
+        const u32 tlod = texture_lod();
         const float lodmin = float(tlod & 0x3fu) / 4.0f;
         const float lodmax = std::min(8.0f, float((tlod >> 6) & 0x3fu) / 4.0f);
         const float lodbias = float(sign_extend<i32>((tlod >> 12) & 0x3fu, 6)) / 4.0f;
@@ -1704,8 +1636,9 @@ void Voodoo::shade_pixel(int x, int y, const Params& p, bool subpixel) {
     }
 
     // ---- colour / alpha combine ---------------------------------------
-    const u32 src_rgb = color_combine(iter_rgb, iter_a, tex_rgb, tex_a, z8);
-    const u8 src_a = alpha_combine(iter_rgb, iter_a, tex_rgb, tex_a, z8);
+    const u32 argb = combine(iter_rgb, iter_a, tex_rgb, tex_a, z8);
+    const u32 src_rgb = argb & 0x00ffffffu;
+    const u8 src_a = u8(argb >> 24);
 
     // ---- alpha test and alpha mask ------------------------------------
     const u32 am = reg(reg_alpha_mode);
@@ -1748,7 +1681,7 @@ void Voodoo::shade_pixel(int x, int y, const Params& p, bool subpixel) {
     const int depth_cmp = (fbz & (1u << 20)) ? int(za & 0xffffu) : depth_src;
 
     if (fbz & (1u << 4)) {
-        const int dst = int(read_depth(x, y));
+        const int dst = int(read_depth(x, screen_y));
         bool pass = false;
         switch ((fbz >> 5) & 7u) {
         case 0: pass = false; break;
@@ -1764,12 +1697,12 @@ void Voodoo::shade_pixel(int x, int y, const Params& p, bool subpixel) {
             ++counter_zfunc_fail_;
             return;
         }
-        if (fbz & (1u << 10)) write_depth(x, y, u16(depth_src));
+        if (fbz & (1u << 10)) write_depth(x, screen_y, u16(depth_src));
     }
 
     // ---- alpha blending ------------------------------------------------
-    const int buffer = int((fbz >> 14) & 3u) & 1;
-    const u16 dst565 = read_color(buffer, x, y);
+    const int buffer = color_buffer(int((fbz >> 14) & 3u));
+    const u16 dst565 = read_color(buffer, x, screen_y);
     const Rgba8 dst8 = expand_565(dst565);
     const u32 dst_rgb = pack_rgb(dst8.r, dst8.g, dst8.b);
     if (am & (1u << 4)) {
@@ -1786,8 +1719,8 @@ void Voodoo::shade_pixel(int x, int y, const Params& p, bool subpixel) {
     }
     const bool dither = (fbz & (1u << 8)) != 0;
     const bool mode2x2 = (fbz & (1u << 11)) != 0;
-    const u16 out = dither_565(u8(shaded >> 16), u8(shaded >> 8), u8(shaded), x, y, dither, mode2x2);
-    write_color(buffer, x, y, out);
+    const u16 out = dither_565(u8(shaded >> 16), u8(shaded >> 8), u8(shaded), x, screen_y, dither, mode2x2);
+    write_color(buffer, x, screen_y, out);
     ++counter_pixels_out_;
 }
 
@@ -1798,15 +1731,13 @@ void Voodoo::execute_triangle() {
     PerfScope scope(PerfNode::Voodoo);
     ++triangles_;
     perf().add_event(PerfNode::Voodoo);
-    Params p = params_;
+    const Params& p = params_;
 
-    // fbzMode bit 17 selects a bottom-of-screen Y origin.
+    // Interpolate in the programmed vertex coordinates. The framebuffer
+    // address and the scissor window use screen coordinates.
     const u32 fbz = reg(reg_fbz_mode);
-    if (fbz & (1u << 17)) {
-        p.ay = float(height_ - 1) - p.ay;
-        p.by = float(height_ - 1) - p.by;
-        p.cy = float(height_ - 1) - p.cy;
-    }
+    const bool bottom_up = (fbz & (1u << 17)) != 0;
+    const int y_origin = int(reg(reg_fbi_init3) >> 22);
 
     if (!finite(p.ax) || !finite(p.ay) || !finite(p.bx) || !finite(p.by) ||
         !finite(p.cx) || !finite(p.cy)) {
@@ -1823,10 +1754,6 @@ void Voodoo::execute_triangle() {
 
     int y0 = int(std::ceil(std::clamp(min_y, -1.0e6f, 1.0e6f) - 0.5f));
     int y1 = int(std::floor(std::clamp(max_y, -1.0e6f, 1.0e6f) - 0.5f));
-    y0 = std::max(y0, 0);
-    y1 = std::min(y1, height_ - 1);
-    if (y0 > y1) return;
-
     int clip_left = 0, clip_right = width_ - 1, clip_low = 0, clip_high = height_ - 1;
     const bool clipping = (fbz & 1u) != 0;
     if (clipping) {
@@ -1836,9 +1763,9 @@ void Voodoo::execute_triangle() {
         clip_right = std::min(clip_right, int(lr & 0x3ffu) - 1);
         clip_low = std::max(clip_low, int((ly >> 16) & 0x3ffu));
         clip_high = std::min(clip_high, int(ly & 0x3ffu) - 1);
-        y0 = std::max(y0, clip_low);
-        y1 = std::min(y1, clip_high);
     }
+    y0 = std::max(y0, bottom_up ? y_origin - clip_high : clip_low);
+    y1 = std::min(y1, bottom_up ? y_origin - clip_low : clip_high);
     if (y0 > y1) return;
 
     const bool subpixel = (reg(reg_fbz_color_path) & (1u << 26)) != 0;
@@ -1846,6 +1773,7 @@ void Voodoo::execute_triangle() {
     const float vy[3] = {p.ay, p.by, p.cy};
 
     for (int y = y0; y <= y1; ++y) {
+        const int screen_y = bottom_up ? y_origin - y : y;
         const float yc = float(y) + 0.5f;
         float crossings[4];
         int count = 0;
@@ -1882,7 +1810,7 @@ void Voodoo::execute_triangle() {
         }
         x0 = std::max(x0, 0);
         x1 = std::min(x1, width_ - 1);
-        for (int x = x0; x <= x1; ++x) shade_pixel(x, y, p, subpixel);
+        for (int x = x0; x <= x1; ++x) shade_pixel(x, y, screen_y, p, subpixel);
     }
 }
 
@@ -1897,17 +1825,17 @@ void Voodoo::fast_fill() {
     if (right <= left || high <= low) return;
 
     const u32 fbz = reg(reg_fbz_mode);
-    const int buffer = int((fbz >> 14) & 3u) & 1;
+    const int buffer = color_buffer(int((fbz >> 14) & 3u));
     const u32 c1 = reg(reg_color1);
     const u8 r = u8(c1 >> 16), g = u8(c1 >> 8), b = u8(c1);
     const u16 depth = u16(reg(reg_za_color) & 0xffffu);
     const bool dither = (fbz & (1u << 8)) != 0;
     const bool mode2x2 = (fbz & (1u << 11)) != 0;
     const bool bottom_up = (fbz & (1u << 17)) != 0;
+    const int y_origin = int(reg(reg_fbi_init3) >> 22);
 
     for (int y = low; y < high; ++y) {
-        int sy = y;
-        if (bottom_up) sy = height_ - 1 - y;
+        const int sy = bottom_up ? y_origin - y : y;
         if (sy < 0 || sy >= height_) continue;
         for (int x = left; x < right; ++x) {
             if (x < 0 || x >= width_) continue;
@@ -1922,11 +1850,10 @@ void Voodoo::fast_fill() {
 }
 
 void Voodoo::swap_buffers() {
-    // Swapbuffer makes the buffer selected by fbzMode(15:14) the displayed
-    // one.  Triple buffering is not modelled; the two-buffer case is exact.
-    const int drawn = int((reg(reg_fbz_mode) >> 14) & 3u) & 1;
-    draw_buffer_ = drawn;
-    display_buffer_ = drawn;
+    // Double buffering exchanges the two physical buffers independently
+    // of the relative draw selection in fbzMode.
+    display_buffer_ = color_buffer(1);
+    draw_buffer_ = display_buffer_;
     if (!passthrough_) output_enabled_ = true;
     update_output();
     ++frames_;

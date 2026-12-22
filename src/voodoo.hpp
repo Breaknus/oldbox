@@ -13,7 +13,9 @@ namespace oldbox {
 class Voodoo : public PciDevice, public MemoryDevice, public VideoSource {
     friend class StateCodec;
 public:
-    Voodoo(Bus& bus, u32 memory_mb);
+    enum class TextureLodLayout { Sst1, Extended28 };
+
+    Voodoo(Bus& bus, u32 memory_mb, TextureLodLayout lod_layout = TextureLodLayout::Sst1);
     ~Voodoo() override;
 
     void reset();
@@ -81,6 +83,7 @@ private:
     // ---- frame buffer geometry ----------------------------------------
     [[nodiscard]] u32 color_bytes() const;
     [[nodiscard]] u32 buffer_stride() const;
+    [[nodiscard]] int color_buffer(int relative) const;
     [[nodiscard]] u32 color_base(int buffer) const;
     [[nodiscard]] u32 depth_base() const;
     [[nodiscard]] u16 read_color(int buffer, int x, int y) const;
@@ -90,20 +93,19 @@ private:
 
     // ---- rendering -----------------------------------------------------
     void execute_triangle();
-    void shade_pixel(int x, int y, const Params& p, bool subpixel);
+    void shade_pixel(int x, int y, int screen_y, const Params& p, bool subpixel);
     void fast_fill();
     void swap_buffers();
     void update_output();
     [[nodiscard]] u8 fog_alpha(float w, u8 iterated_alpha, u8 z) const;
     [[nodiscard]] u32 apply_fog(u32 rgb, u8 iterated_alpha, u8 z, float w) const;
-    [[nodiscard]] u32 color_combine(u32 iterated_rgb, u8 iterated_alpha, u32 tex_rgb,
-                                    u8 tex_alpha, u8 z) const;
-    [[nodiscard]] u8 alpha_combine(u32 iterated_rgb, u8 iterated_alpha, u32 tex_rgb,
-                                   u8 tex_alpha, u8 z) const;
+    [[nodiscard]] u32 combine(u32 iterated_rgb, u8 iterated_alpha, u32 tex_rgb,
+                              u8 tex_alpha, u8 z) const;
     [[nodiscard]] u32 blend(u32 src, u32 dst, u8 src_alpha, u8 dst_alpha,
                             u32 src_before_fog) const;
 
     // ---- texture -------------------------------------------------------
+    [[nodiscard]] u32 texture_lod() const;
     [[nodiscard]] unsigned texel_bytes() const;
     void level_size(int level, int& width, int& height) const;
     [[nodiscard]] bool level_present(int level) const;
@@ -125,6 +127,7 @@ private:
     void texture_write32(u32 offset, u32 value);
 
     Bus& bus_;
+    const u32 tlod_mask_;
     std::vector<u8> fbi_;
     std::vector<u8> tmu_;
     std::vector<u8> texture_rom_;
@@ -148,7 +151,7 @@ private:
     bool passthrough_ = true;
     int width_ = 640;
     int height_ = 480;
-    int draw_buffer_ = 0;
+    int draw_buffer_ = 0; // Physical index recorded in the existing save format.
     int display_buffer_ = 0;
     u32 bar_base_ = 0;
     Ics5342 dac_;

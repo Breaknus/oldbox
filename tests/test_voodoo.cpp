@@ -18,9 +18,10 @@ namespace {
 // register addresses; the framebuffer is inspected after a SWAPBUFFER.
 struct Gpu {
     Bus bus{16u * 1024u * 1024u};
-    Voodoo voodoo{bus, 4};
+    Voodoo voodoo;
 
-    Gpu() { reset_state(); }
+    explicit Gpu(Voodoo::TextureLodLayout lod_layout = Voodoo::TextureLodLayout::Sst1)
+        : voodoo(bus, 4, lod_layout) { reset_state(); }
 
     void reset_state() {
         voodoo.reset();
@@ -322,6 +323,32 @@ TEST(voodoo_solid_triangle_frame_and_swap) {
     CHECK_EQ((g.voodoo.status() >> 10) & 3u, 1u);
 }
 
+TEST(voodoo_relative_buffers_keep_back_draws_off_scanout_until_swap) {
+    Gpu g;
+    g.voodoo.write_reg(0x148, 0xff0000);
+    g.voodoo.write_reg(0x124, 0);
+    g.swap();
+    CHECK_EQ((g.voodoo.status() >> 10) & 3u, 1u);
+    CHECK_EQ(g.pixel(8, 8), 0x00ff0000u);
+
+    g.voodoo.write_reg(0x148, 0x00ff00);
+    g.voodoo.write_reg(0x124, 0); // Fill the new back buffer.
+    g.triangle(32, 0, 64, 0, 32, 32, 0xffffff);
+    g.fbz(1u << 9); // Write RGB in the displayed buffer.
+    g.triangle(64, 0, 96, 0, 64, 32, 0x0000ff);
+    g.voodoo.tick(4'000'000);
+    CHECK_EQ((g.voodoo.status() >> 10) & 3u, 1u);
+    CHECK_EQ(g.pixel(8, 8), 0x00ff0000u);
+    CHECK_EQ(g.pixel(40, 8), 0x00ff0000u);
+    CHECK_EQ(g.pixel(72, 8), 0x000000ffu);
+
+    g.swap(); // Draw selection is still front.
+    CHECK_EQ((g.voodoo.status() >> 10) & 3u, 0u);
+    CHECK_EQ(g.pixel(8, 8), 0x0000ff00u);
+    CHECK_EQ(g.pixel(40, 8), 0x00ffffffu);
+    CHECK_EQ(g.pixel(72, 8), 0x0000ff00u);
+}
+
 TEST(voodoo_triangle_orientation_and_degenerate) {
     Gpu g;
     g.triangle(10, 10, 100, 10, 10, 100, 0x00ff00);     // clockwise
@@ -364,6 +391,38 @@ TEST(voodoo_clip_rectangle) {
     CHECK_EQ(g.pixel(10, 20), 0x00000000u);
 }
 
+TEST(voodoo_bottom_origin_preserves_triangle_parameters_and_screen_clip) {
+    Gpu g;
+    constexpr u32 bottom_origin = 1u << 17;
+    // The programmed origin differs from the visible height minus one.
+    g.voodoo.write_reg(0x21c, 463u << 22);
+    g.set_clip(0, 64, 450, 454);
+    g.fbz(bottom_origin | 0x000046f1u); // Clip, RGB/Z writes, depth always passes.
+    g.set_color(0);
+    g.set_z(100);
+    g.set_vertices(0, 0, 128, 0, 0, 128);
+    g.voodoo.write_reg(0x104, 1u << 26); // Interpolate at the pixel center.
+    g.voodoo.write_reg(0x060, Gpu::fixed12(8)); // dR/dY
+    g.voodoo.write_reg(0x06c, Gpu::fixed12(8)); // dZ/dY
+    g.voodoo.write_reg(0x080, 0);
+
+    setup_texture(g, 10u << 8); // RGB565, point sampled.
+    g.voodoo.write32(Gpu::texture_load16(0, 3), 0x07e007e0);
+    g.set_st(0.5f, 0.5f);
+    g.voodoo.write_reg(0x078, Gpu::fixed18(0.25f)); // dT/dY
+    g.set_vertices(32, 0, 128, 0, 32, 128);
+    g.voodoo.write_reg(0x080, 0);
+
+    g.swap();
+    CHECK_EQ(g.pixel(8, 451), 0x00630000u); // Guest Y = 12.5.
+    CHECK_EQ(g.pixel(40, 451), 0x0000ff00u); // Guest Y = 12, texel row 3.
+    CHECK_EQ(g.pixel(40, 453), 0u); // Inside the clip, but texel row 2 is black.
+    CHECK_EQ(g.pixel(8, 449), 0u);
+    CHECK_EQ(g.pixel(8, 454), 0u);
+    g.voodoo.write_reg(0x114, 2u << 6);
+    CHECK_EQ(g.voodoo.read16(0x400000u + (451u * 640u + 8u) * 2u), 200u);
+}
+
 TEST(voodoo_fastfill_and_depth_buffer) {
     Gpu g;
     g.set_clip(4, 12, 4, 12);
@@ -380,6 +439,20 @@ TEST(voodoo_fastfill_and_depth_buffer) {
     g.swap();
     CHECK_EQ(g.pixel(5, 5), 0x0000ff00u);
     CHECK_EQ(g.pixel(3, 3), 0x00000000u);
+}
+
+TEST(voodoo_bottom_origin_fastfill_uses_programmed_subtraction) {
+    Gpu g;
+    g.voodoo.write_reg(0x21c, 463u << 22);
+    g.fbz((1u << 17) | 0x00004200u);
+    g.set_clip(4, 12, 6, 10);
+    g.voodoo.write_reg(0x148, 0x00ff00);
+    g.voodoo.write_reg(0x124, 0);
+    g.swap();
+    CHECK_EQ(g.pixel(5, 454), 0x0000ff00u);
+    CHECK_EQ(g.pixel(5, 457), 0x0000ff00u);
+    CHECK_EQ(g.pixel(5, 453), 0u);
+    CHECK_EQ(g.pixel(5, 458), 0u);
 }
 
 TEST(voodoo_depth_test_and_counters) {
@@ -405,6 +478,31 @@ TEST(voodoo_alpha_test) {
     g.swap();
     CHECK_EQ(g.pixel(20, 20), 0x0000ff00u);
     CHECK_EQ(g.pixel(210, 20), 0x00000000u);
+}
+
+TEST(voodoo_combine_alpha_uses_original_other_and_keeps_negative_product) {
+    Gpu g;
+    setup_texture(g, 12u << 8); // ARGB4444
+    g.voodoo.write32(Gpu::texture_load16(0, 0), 0x4f00cf00); // Red, A=204 and A=68.
+    g.set_color(0, 128);
+    // Select texture RGB/A. Multiply -a_local by the original a_other + 1,
+    // then add a_local. The two texels produce alpha 25 and 93.
+    g.voodoo.write_reg(0x104, (1u << 27) | 1u | (1u << 2) |
+        (1u << 17) | (1u << 18) | (2u << 19) | (1u << 22) | (1u << 23));
+    g.voodoo.write_reg(0x10c, 1u | (4u << 1) | (64u << 24)); // Alpha greater than 64.
+
+    g.set_st(0.5f, 0.5f);
+    textured_triangle(g);
+    const u32 rejected = g.voodoo.read_reg(0x158);
+    g.set_st(1.5f, 0.5f);
+    g.set_vertices(32, 0, 52, 0, 32, 20);
+    g.voodoo.write_reg(0x080, 0);
+
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), 0u);
+    CHECK_EQ(g.pixel(37, 5), 0x00ff0000u);
+    CHECK(rejected > 0u);
+    CHECK_EQ(g.voodoo.read_reg(0x158), rejected);
 }
 
 TEST(voodoo_alpha_blending) {
@@ -478,6 +576,37 @@ TEST(voodoo_texture_nearest_and_perspective) {
     CHECK_EQ(g.pixel(5, 5), 0x00ff0000u);
 }
 
+TEST(voodoo_combine_texture_rgb_at_ordinary_factors) {
+    Gpu g;
+    setup_texture(g, (12u << 8) | 1u); // ARGB4444 with perspective correction.
+    g.voodoo.write32(Gpu::texture_load16(10, 6), 0xfc84fc84); // RGB = (204, 136, 68).
+    g.set_st(5.25f, 3.25f, 0.5f);
+    constexpr u32 texture_rgb = (1u << 27) | 1u;
+    g.set_color(0xff7f3f);
+    g.voodoo.write_reg(0x104, texture_rgb | (1u << 10) | (1u << 13));
+    textured_triangle(g); // Modulated RGB = (204, 68, 17).
+
+    g.voodoo.write_reg(0x104, texture_rgb | (1u << 4)); // Zero factor mux, complemented.
+    g.set_vertices(32, 0, 52, 0, 32, 20);
+    g.voodoo.write_reg(0x080, 0);
+
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), 0x00ce4510u);
+    CHECK_EQ(g.pixel(37, 5), 0x00ce8a42u);
+}
+
+TEST(voodoo_combine_rgb_subtracts_local_and_truncates_signed_product) {
+    Gpu g;
+    g.voodoo.write_reg(0x144, 0x00a02020);
+    g.voodoo.write_reg(0x148, 0x0020a0a0);
+    // Compute ((color1 - color0) * 129/256) + color0, then invert.
+    g.voodoo.write_reg(0x104, 2u | (1u << 4) | (1u << 9) | (3u << 10) |
+        (1u << 13) | (1u << 14) | (1u << 16));
+    g.triangle(0, 0, 20, 0, 0, 20, 0, 128);
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), 0x00a59e9cu); // Inverted RGB = (160, 159, 159).
+}
+
 TEST(voodoo_texture_bilinear) {
     Gpu g;
     setup_texture(g, (10u << 8) | (1u << 2)); // RGB565, magnify bilinear
@@ -530,6 +659,28 @@ TEST(voodoo_lfb_writes_and_reads) {
     g.voodoo.write32(0x400000u + (10u * 640u + 10u) * 4u, 0xff00ff00u);
     g.swap();
     CHECK_EQ(g.pixel(10, 10), 0x0000ff00u);
+}
+
+TEST(voodoo_relative_buffers_route_lfb_reads_and_writes_after_swap) {
+    Gpu g;
+    constexpr u32 lfb = 0x400000u;
+    g.swap(); // Physical buffer 1 is now the front buffer.
+    g.voodoo.write_reg(0x114, 0u); // Read/write front.
+    g.voodoo.write32(lfb, 0x07e0f800u);
+    g.voodoo.write_reg(0x114, 0x50u); // Read/write back.
+    g.voodoo.write16(lfb, 0x001fu);
+    g.voodoo.write8(lfb + 2, 0xe0u);
+    g.voodoo.write8(lfb + 3, 0x07u);
+    CHECK_EQ(g.voodoo.read32(lfb), 0x07e0001fu);
+
+    g.voodoo.write_reg(0x114, 0u);
+    CHECK_EQ(g.voodoo.read8(lfb + 1), 0xf8u);
+    CHECK_EQ(g.voodoo.read16(lfb + 2), 0x07e0u);
+    g.voodoo.tick(4'000'000);
+    CHECK_EQ(g.pixel(0, 0), 0x00ff0000u);
+    CHECK_EQ(g.pixel(1, 0), 0x0000ff00u);
+    g.swap();
+    CHECK_EQ(g.pixel(0, 0), 0x000000ffu);
 }
 
 TEST(voodoo_video_dimensions) {
@@ -691,16 +842,18 @@ TEST(voodoo_float_vertex_quantization_and_invalid_vertices) {
     CHECK_EQ(g.pixel(5, 5), 0x00ff0000u);
     CHECK_EQ(g.pixel(4, 5), 0u);
 
+    g.fbz(1u << 9); // Target the displayed red triangle.
     g.set_color(0x00ff00u);
     for (float invalid : {std::numeric_limits<float>::infinity(),
                           std::numeric_limits<float>::quiet_NaN()}) {
         g.voodoo.write_reg(0x088, f(invalid));
         g.voodoo.write_reg(0x100, 0);
     }
-    g.swap();
+    g.voodoo.tick(4'000'000);
     CHECK_EQ(g.pixel(5, 5), 0x00ff0000u);
 
     // Largest finite magnitudes are multiples of 4096 and wrap to zero.
+    g.fbz(0x00004200u);
     constexpr float max = std::numeric_limits<float>::max();
     g.voodoo.write_reg(0x088, f(max));
     g.voodoo.write_reg(0x098, f(-max));
@@ -718,6 +871,37 @@ TEST(voodoo_texture_mip_level) {
     textured_triangle(g);
     g.swap();
     CHECK_EQ(g.pixel(5, 5), 0x00ff0000u);
+}
+
+TEST(voodoo_texture_sst1_ignores_upper_tlod_bits_on_upload_and_draw) {
+    Gpu g;
+    constexpr u32 base = 0xe6000000u;
+    g.voodoo.config_write32(0x10, base);
+    const auto write = [&](u32 address, u32 value) { g.bus.write32(base + address, value); };
+
+    constexpr u32 range = 32u << 6;
+    constexpr u32 upper_bits = 0xff000000u;
+    write(0xb00, (10u << 8) | 1u); // TREX0 RGB565, perspective correction.
+    write(0xb0c, 0x100);
+    write(0xb10, 0x200); // Distinct supplemental base to catch an accidental multibase lookup.
+    write(0xb04, upper_bits | range);
+    write(Gpu::texture_load16(0, 1), 0x07e0f800u); // LOD 0: red, green.
+    write(Gpu::texture_load16(0, 0, 1), 0xf800001fu); // LOD 1: blue, red.
+
+    write(0x104, (1u << 27) | 1u);
+    g.set_st(1.5f, 1.5f);
+    g.set_vertices(0, 0, 20, 0, 0, 20);
+    write(0xb04, range); // An ordinary draw checks the preceding upload.
+    write(0x080, 0);
+
+    g.set_vertices(32, 0, 52, 0, 32, 20);
+    write(0x054, Gpu::fixed18(2.0f)); // Select LOD 1 from the gradient.
+    write(0xb04, upper_bits | range);
+    write(0x080, 0);
+    write(0x128, 0);
+
+    CHECK_EQ(g.pixel(5, 5), 0x0000ff00u);
+    CHECK_EQ(g.pixel(32, 5), 0x000000ffu);
 }
 
 TEST(voodoo_texture_split_samples_resident_mip_levels) {
@@ -790,7 +974,7 @@ TEST(voodoo_texture_packed_split_download_and_address_guards) {
 }
 
 TEST(voodoo_texture_download_modes_and_multibase_mip_offsets) {
-    Gpu g;
+    Gpu g(Voodoo::TextureLodLayout::Extended28);
     constexpr u32 base = 0xe6000000u;
     g.voodoo.config_write32(0x10, base);
     const auto memory = g.voodoo.texture_memory();
@@ -829,7 +1013,7 @@ TEST(voodoo_texture_download_modes_and_multibase_mip_offsets) {
 }
 
 TEST(voodoo_texture_direct_write_respects_memory_capacity) {
-    Gpu g;
+    Gpu g(Voodoo::TextureLodLayout::Extended28);
     constexpr u32 base = 0xe6000000u;
     g.voodoo.config_write32(0x10, base);
     const auto memory = g.voodoo.texture_memory();
