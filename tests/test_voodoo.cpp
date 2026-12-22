@@ -1484,7 +1484,11 @@ TEST(voodoo_parallel_save_and_load_pending_commands) {
     // Save without a read, swap, or tick to make the preceding draws visible.
     source.save_state(snapshot);
     CHECK(v.raster_stats().worker_pixels > 0);
-    v.write_reg(0x080, 0); // Queue a red triangle before restoring.
+    // Worker copies now differ from the saved red TMU and green framebuffer.
+    // Queue another draw to exercise the load barrier as well.
+    v.write32(0x800000, 0x001f001fu);
+    v.write_reg(0x080, 0);
+    CHECK_EQ(v.read32(0x800000), 0x001f001fu);
     source.load_state(snapshot);
     CHECK_EQ(v.read32(0x800000), 0xf800f800u);
     CHECK_EQ(v.read32(0x400000u + 2 * (10 * 640 + 10)), 0x07e007e0u);
