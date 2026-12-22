@@ -15,13 +15,14 @@ struct GuestBatch {
     bool paused = false;
     bool stop_on_first_step = false;
     std::size_t present_after_step = 0;
+    SdlGuestBatch result;
     std::vector<Event> pending;
     std::vector<Event> arriving_during_first_step;
     std::vector<Event> dispatched;
     std::vector<std::vector<Event>> input_at_step;
 
     int run() {
-        return run_sdl_guest_frames(next_frame,
+        result = run_sdl_guest_frames(next_frame,
             [&] {
                 ++polls;
                 for (const Event event : pending) {
@@ -41,7 +42,10 @@ struct GuestBatch {
                 return input_at_step.size() == present_after_step;
             },
             [&] { return ticks; });
+        return result.frames_run;
     }
+
+    u64 finish_render(u64 now) { return pace_sdl_frame(next_frame, now, result.deferred_frames); }
 };
 
 } // namespace
@@ -52,6 +56,7 @@ TEST(sdl_frame_loop_polls_once_when_on_time) {
     CHECK_EQ(batch.run(), 1);
     CHECK_EQ(batch.polls, 1);
     CHECK_EQ(batch.next_frame, sdl_frame_ns);
+    CHECK_EQ(batch.finish_render(batch.ticks), sdl_frame_ns);
     CHECK(batch.input_at_step.front() == std::vector{Event::KeyDown});
 }
 
@@ -92,6 +97,65 @@ TEST(sdl_frame_loop_yields_after_swap_in_a_catch_up_step) {
     CHECK_EQ(batch.polls, 2);
     CHECK_EQ(batch.next_frame, 2 * sdl_frame_ns);
     CHECK(batch.input_at_step.at(1) == std::vector{Event::MouseMotion});
+}
+
+TEST(sdl_frame_loop_preserves_recoverable_backlog_after_swap) {
+    GuestBatch batch;
+    batch.ticks = 130'000'000ull;
+    batch.present_after_step = 1;
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.polls, 1);
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+    CHECK_EQ(batch.next_frame, sdl_frame_ns);
+
+    CHECK_EQ(batch.run(), 3);
+    CHECK_EQ(batch.polls, 4);
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+    CHECK_EQ(batch.next_frame, 4 * sdl_frame_ns);
+}
+
+TEST(sdl_frame_loop_resyncs_ordinary_lag_after_three_steps) {
+    GuestBatch batch;
+    batch.ticks = 3 * sdl_frame_ns + 100'000'001ull;
+    CHECK_EQ(batch.run(), 3);
+    CHECK_EQ(batch.polls, 3);
+    CHECK_EQ(batch.next_frame, 3 * sdl_frame_ns);
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+    CHECK_EQ(batch.next_frame, batch.ticks);
+}
+
+TEST(sdl_frame_loop_resyncs_excessive_lag_after_swap) {
+    GuestBatch batch;
+    batch.ticks = 3 * sdl_frame_ns + 100'000'001ull;
+    batch.present_after_step = 1;
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.polls, 1);
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+    CHECK_EQ(batch.next_frame, batch.ticks);
+}
+
+TEST(sdl_frame_loop_resyncs_render_lag_after_on_time_swap) {
+    GuestBatch batch;
+    batch.present_after_step = 1;
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.polls, 1);
+
+    const u64 after_render = sdl_frame_ns + 100'000'001ull;
+    CHECK_EQ(batch.finish_render(after_render), 0u);
+    CHECK_EQ(batch.next_frame, after_render);
+}
+
+TEST(sdl_frame_loop_resyncs_long_stall_before_rendering_at_swap) {
+    GuestBatch batch;
+    batch.ticks = sdl_frame_ns + 500'000'001ull;
+    batch.present_after_step = 1;
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.polls, 1);
+    CHECK_EQ(batch.next_frame, batch.ticks);
+
+    const u64 after_render = batch.ticks + 100'000'001ull;
+    CHECK_EQ(batch.finish_render(after_render), 0u);
+    CHECK_EQ(batch.next_frame, after_render);
 }
 
 TEST(sdl_frame_loop_quit_prevents_further_guest_steps) {
