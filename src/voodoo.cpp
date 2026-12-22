@@ -19,6 +19,10 @@
 #include <thread>
 #include <variant>
 
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 namespace oldbox {
 namespace {
 
@@ -1572,6 +1576,49 @@ u8 ncc_y(const std::array<u32, 12>& table, unsigned index) {
     if (index >= 16) index = 15;
     return u8(table[index / 4] >> ((index % 4) * 8));
 }
+
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_NEON)
+// On little-endian arm64, interleave two byte pairs per tap into B, G, R, A.
+uint8x16_t interleave_texture_channels(uint8x8_t br, uint8x8_t ga) {
+    return vzip1q_u8(vcombine_u8(br, vdup_n_u8(0)), vcombine_u8(ga, vdup_n_u8(0)));
+}
+
+uint8x16_t expand_rgb565_taps(uint16x4_t taps) {
+    // Align the high bits of each component with the top of its output byte,
+    // then copy them into the low bits as expand5 and expand6 do.
+    const auto blue = vand_u16(vshl_n_u16(taps, 3), vdup_n_u16(0x00f8));
+    const auto red = vand_u16(taps, vdup_n_u16(0xf800));
+    const auto br = vreinterpret_u8_u16(vorr_u16(blue, red));
+    const auto ga = vreinterpret_u8_u16(vand_u16(vshr_n_u16(taps, 3), vdup_n_u16(0x00fc)));
+    return interleave_texture_channels(vsri_n_u8(br, br, 5), vsri_n_u8(ga, ga, 6));
+}
+
+uint8x16_t expand_argb4444_taps(uint16x4_t taps) {
+    const auto bytes = vreinterpret_u8_u16(taps);
+    const auto br = vand_u8(bytes, vdup_n_u8(0x0f));
+    const auto ga = vshr_n_u8(bytes, 4);
+    const auto bgra = interleave_texture_channels(br, ga);
+    return vsliq_n_u8(bgra, bgra, 4);
+}
+
+u32 bilinear_bgra(uint8x16_t taps, float fu, float fv) {
+    const auto row0 = vmovl_u8(vget_low_u8(taps));
+    const auto row1 = vmovl_high_u8(taps);
+    const auto c00 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(row0)));
+    const auto c10 = vcvtq_f32_u32(vmovl_high_u16(row0));
+    const auto c01 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(row1)));
+    const auto c11 = vcvtq_f32_u32(vmovl_high_u16(row1));
+
+    // Apple arm64 contracts the scalar multiply-adds. Keep the same two
+    // interpolation stages and lround's ties-away rule in all four lanes.
+    const auto top = vfmaq_n_f32(c00, vsubq_f32(c10, c00), fu);
+    const auto bottom = vfmaq_n_f32(c01, vsubq_f32(c11, c01), fu);
+    const auto result = vfmaq_n_f32(top, vsubq_f32(bottom, top), fv);
+    const auto rounded = vcvtaq_s32_f32(result);
+    const auto clamped = vqmovn_u16(vcombine_u16(vqmovun_s32(rounded), vdup_n_u16(0)));
+    return vget_lane_u32(vreinterpret_u32_u8(clamped), 0);
+}
+#endif
 } // namespace
 
 Voodoo::Texel Voodoo::decode_texture_rgb565(u16 value) {
@@ -1707,6 +1754,34 @@ Voodoo::Texel Voodoo::RasterContext::sample_level(const TextureSampler& sampler,
         return std::array{fetch(row0 + col0), fetch(row0 + col1),
                           fetch(row1 + col0), fetch(row1 + col1)};
     };
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_NEON)
+    if (const std::size_t mask = sampler.mask) {
+        const u8* memory = texture.data();
+        if (sampler.format == 5) {
+            // Palette entries already have the required B, G, R byte order.
+            const auto taps = gather([&](std::size_t address) {
+                return device.clut_[memory[address & mask]];
+            });
+            const u32 bgra = bilinear_bgra(vreinterpretq_u8_u32(vld1q_u32(taps.data())), fu, fv);
+            return {u8(bgra >> 16), u8(bgra >> 8), u8(bgra), 255};
+        }
+        if (sampler.format == 10 || sampler.format == 12) {
+            const auto taps = gather([&](std::size_t address) {
+                // The mask preserves the even 16-bit texel address, including
+                // the last texel in RAM. Apple arm64 is little-endian.
+                u16 value;
+                std::memcpy(&value, memory + (address & mask), sizeof(value));
+                return value;
+            });
+            const auto packed = vld1_u16(taps.data());
+            const bool opaque = sampler.format == 10;
+            const auto channels = opaque ? expand_rgb565_taps(packed) : expand_argb4444_taps(packed);
+            const u32 bgra = bilinear_bgra(channels, fu, fv);
+            return {u8(bgra >> 16), u8(bgra >> 8), u8(bgra), opaque ? u8(255) : u8(bgra >> 24)};
+        }
+    }
+    const auto [c00, c10, c01, c11] = gather([&](std::size_t address) { return fetch_texel(sampler, address); });
+#else
     const auto [c00, c10, c01, c11] = [&] {
         const std::size_t mask = sampler.mask;
         if (mask) {
@@ -1734,6 +1809,7 @@ Voodoo::Texel Voodoo::RasterContext::sample_level(const TextureSampler& sampler,
         }
         return gather([&](std::size_t address) { return fetch_texel(sampler, address); });
     }();
+#endif
     const auto lerp = [&](u8 a, u8 b, u8 c, u8 d) {
         const float top = float(a) + (float(b) - float(a)) * fu;
         const float bottom = float(c) + (float(d) - float(c)) * fu;

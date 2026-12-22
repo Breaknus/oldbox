@@ -1148,6 +1148,79 @@ TEST(voodoo_texture_bilinear_wraps_coordinates_and_texture_memory) {
     }
 }
 
+TEST(voodoo_texture_bilinear_matches_reference_at_subtexel_rounding_boundaries) {
+    const auto sample_red = [](u32 memory_mb, unsigned format) {
+        Gpu g(Voodoo::TextureLodLayout::Sst1, memory_mb, 1);
+        setup_texture(g, (format << 8) | (1u << 2));
+        if (format == 5) {
+            g.voodoo.write32(0x800000, 0x0504);
+            g.voodoo.write32(0x800200, 0x0706);
+            g.voodoo.write_reg(0x334, 0x82260000u);
+            g.voodoo.write_reg(0x338, 0x82070000u);
+            g.voodoo.write_reg(0x334, 0x83a80000u);
+            g.voodoo.write_reg(0x338, 0x83110000u);
+            g.set_st(0.5f + 130164.0f / 262144.0f, 0.5f + 62888.0f / 262144.0f);
+        } else {
+            g.voodoo.write32(Gpu::texture_load16(0, 0), (3u << 27) | (7u << 11));
+            g.voodoo.write32(Gpu::texture_load16(0, 1), (5u << 27) | (30u << 11));
+            g.set_st(0.5f + 110723.0f / 262144.0f, 0.5f + 135497.0f / 262144.0f);
+        }
+        textured_triangle(g);
+        g.swap();
+        return g.pixel(5, 5);
+    };
+
+    // These fixed18 phases distinguish fused from split interpolation even
+    // after RGB565 writeback. The 3 MiB sampler uses the generic scalar path.
+    const u32 p8_reference = sample_red(3, 5);
+    CHECK(p8_reference == 0x00210000u || p8_reference == 0x00290000u);
+    CHECK_EQ(sample_red(4, 5), p8_reference);
+    const u32 rgb565_reference = sample_red(3, 10);
+    CHECK(rgb565_reference == 0x00630000u || rgb565_reference == 0x006b0000u);
+    CHECK_EQ(sample_red(4, 10), rgb565_reference);
+}
+
+TEST(voodoo_texture_bilinear_matches_exact_argb_channels_at_wrapped_borders) {
+    constexpr u32 bilinear_argb4444 = (12u << 8) | (1u << 2);
+    for (const u32 memory_mb : {3u, 4u}) {
+        Gpu g(Voodoo::TextureLodLayout::Sst1, memory_mb, 1);
+        setup_texture(g, bilinear_argb4444);
+        const auto memory = g.voodoo.texture_memory();
+        const std::size_t base = memory.size() - 8;
+        g.voodoo.write_reg(0x30c, u32(base / 8));
+        const auto put = [&](int s, int t, u16 argb) {
+            const std::size_t addr = (base + 2 * std::size_t(t * 256 + s)) % memory.size();
+            memory[addr] = u8(argb);
+            memory[addr + 1] = u8(argb >> 8);
+        };
+        put(255, 255, 0x172cu);
+        put(0, 255, 0x45b7u);
+        put(255, 0, 0x986du);
+        put(0, 0, 0xe126u);
+        g.set_st(0.0f, 0.0f); // Four equal weights, including exact half ties.
+
+        const auto check_argb = [&](u32 mode, u32 argb) {
+            g.voodoo.write_reg(0x300, mode);
+            g.voodoo.write_reg(0x104, (1u << 27) | 5u); // Texture RGB and alpha.
+            g.voodoo.write_reg(0x10c, (argb & 0xff000000u) | 5u); // Alpha equals reference.
+            const u32 pixels_out = g.voodoo.read_reg(0x15c);
+            textured_triangle(g);
+            CHECK(g.voodoo.read_reg(0x15c) > pixels_out);
+
+            g.fbz(0x00004202u); // Match RGB before RGB565 writeback.
+            g.voodoo.write_reg(0x134, argb & 0x00ffffffu);
+            const u32 rejected = g.voodoo.read_reg(0x150);
+            textured_triangle(g);
+            CHECK(g.voodoo.read_reg(0x150) > rejected);
+            g.fbz(0x00004200u);
+        };
+        check_argb(bilinear_argb4444, 0x775959a2u); // Wrap both axes.
+        check_argb(bilinear_argb4444 | (1u << 6), 0x99336f6fu); // Clamp S.
+        check_argb(bilinear_argb4444 | (1u << 7), 0xc44d44a2u); // Clamp T.
+        check_argb(bilinear_argb4444 | (3u << 6), 0xee112266u); // Clamp both.
+    }
+}
+
 TEST(voodoo_texture_fixed_fractional_lod_preserves_filtering_and_quantization) {
     Gpu g;
     // Only magnification enables bilinear. Trilinear uses both mip levels
