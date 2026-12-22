@@ -54,6 +54,7 @@ struct BusAccess {
 
 class Bus {
     friend class StateCodec;
+    friend class Cpu;
 public:
     explicit Bus(u32 ram_size);
     ~Bus();
@@ -84,7 +85,7 @@ public:
     // table lookup) and leave the region walk to the slow path.
     [[nodiscard]] u8 read8(u32 addr) {
         const u32 a = addr & a20_mask_;
-        if (!debug_watch_ && a < ram_size_ && ram_pages_[a >> 16]) [[likely]] return ram_base_[a];
+        if (plain_ram_byte(a)) [[likely]] return ram_base_[a];
         return read8_slow(a);
     }
     [[nodiscard]] u16 read16(u32 addr) {
@@ -222,6 +223,26 @@ public:
     [[nodiscard]] const std::vector<u8>& port80_history() const { return port80_history_; }
 
 private:
+    [[nodiscard]] bool plain_ram_byte(u32 addr) const {
+        return !debug_watch_ && addr < ram_size_ && ram_pages_[addr >> 16];
+    }
+
+    // Only device-backed reads can observe the code-fetch attribute. Plain
+    // RAM uses the live A20 mask and mapping on each lookup.
+    [[nodiscard]] u8 read_code8(u32 addr) {
+        const u32 a = addr & a20_mask_;
+        if (plain_ram_byte(a)) [[likely]] return ram_base_[a];
+        return read_code8_slow(a);
+    }
+
+    template<u32 Size>
+    [[nodiscard]] const u8* code_ram(u32 addr) const {
+        const u32 a = addr & a20_mask_;
+        if (!plain_ram_byte(a) || Size > ram_size_ - a ||
+            Size > 0x10000u - (a & 0xffffu)) return nullptr;
+        return ram_base_ + a;
+    }
+
     [[nodiscard]] bool write_slow_required() const {
         return write_watch_ || debug_watch_;
     }
@@ -232,6 +253,7 @@ private:
     void rebuild_fast_map();
 
     [[nodiscard]] u8 read8_slow(u32 addr);
+    [[nodiscard]] u8 read_code8_slow(u32 addr);
     [[nodiscard]] u16 read16_slow(u32 addr);
     [[nodiscard]] u32 read32_slow(u32 addr);
     void write8_slow(u32 addr, u8 value);

@@ -397,6 +397,21 @@ void Cpu::raise_exception(int vector, u32 error, bool has_error) {
     throw CpuException{vector, error, has_error};
 }
 
+bool Cpu::lookup_fetch_address(u32 linear, u32& phys) const {
+    if (!(state_.cr0 & 0x80000000u)) {
+        phys = linear;
+        return true;
+    }
+    const u32 tag = linear >> 12;
+    const u32 slot = tag & 0x3ffu;
+    // Invalid entries have a tag outside the 20-bit linear page number.
+    // A matching entry was already accessed, and instruction reads cannot
+    // set dirty. Defer misses and protection faults to normal translation.
+    if (tlb_tag_[slot] != tag || (!(tlb_flags_[slot] & 4u) && cpl() == 3)) return false;
+    phys = tlb_phys_[slot] | (linear & 0xfffu);
+    return true;
+}
+
 u8 Cpu::fetch8() {
     if (instruction_bytes_ == 15) exception_gp(0);
     ++instruction_bytes_;
@@ -409,19 +424,46 @@ u8 Cpu::fetch8() {
     const u32 off = state_.eip & mask;
     if (state_.mode == CpuMode::protected_mode && off > cs.limit) { exception_gp(0); }
     const u32 lin = cs.base + off;
-    // Opcode bytes are code references for the chipset's SMRAM decoder
-    // (SMRAM.D_CLS forwards data references to PCI while code still executes
-    // from DRAM).  translate() may walk page tables with data references, so
-    // only the final memory read is marked as a code fetch.
-    const u32 phys = translate(lin, false);
-    bus_.set_code_fetch(true);
-    const u8 v = bus_.read8(phys);
-    bus_.set_code_fetch(false);
+    u32 phys;
+    if (!lookup_fetch_address(lin, phys)) [[unlikely]] phys = translate(lin, false);
+    const u8 value = bus_.read_code8(phys);
     state_.eip = (state_.eip & ~mask) | ((off + 1) & mask);
-    return v;
+    return value;
 }
-u16 Cpu::fetch16() { const u16 a = fetch8(); return a | (u16(fetch8()) << 8); }
-u32 Cpu::fetch32() { const u32 a = fetch16(); return a | (u32(fetch16()) << 16); }
+
+template<u32 Size>
+const u8* Cpu::try_fetch_ram() {
+    const bool protected_mode = state_.mode == CpuMode::protected_mode;
+    const auto& cs = state_.seg[unsigned(SegReg::cs)];
+    const u32 mask = protected_mode ? 0xffffffffu : 0xffffu;
+    const u32 off = state_.eip & mask;
+    const u32 limit = protected_mode ? cs.limit : mask;
+    // A wide read may only cover bytes that fetch8() could read in sequence.
+    // Leave faults and any IP wrap within the operand to the byte path.
+    if (instruction_bytes_ > 15 - Size || off > limit || limit - off < Size - 1) return nullptr;
+    const u32 linear = cs.base + off;
+    if ((linear & 0xfffu) > 0x1000u - Size) return nullptr;
+    u32 phys;
+    if (!lookup_fetch_address(linear, phys)) return nullptr;
+    const auto* ram = bus_.code_ram<Size>(phys);
+    if (!ram) return nullptr;
+    instruction_bytes_ += Size;
+    state_.eip = (state_.eip & ~mask) | ((off + Size) & mask);
+    return ram;
+}
+
+u16 Cpu::fetch16() {
+    if (const auto* ram = try_fetch_ram<2>()) [[likely]] return le16(ram);
+    const u16 low = fetch8();
+    return low | (u16(fetch8()) << 8);
+}
+u32 Cpu::fetch32() {
+    if (const auto* ram = try_fetch_ram<4>()) [[likely]] return le32(ram);
+    const u32 b0 = fetch8();
+    const u32 b1 = fetch8();
+    const u32 b2 = fetch8();
+    return b0 | (b1 << 8) | (b2 << 16) | (u32(fetch8()) << 24);
+}
 u16 Cpu::fetch_imm16() { return fetch16(); }
 u32 Cpu::fetch_imm() { return opsize32_ ? fetch32() : fetch16(); }
 i32 Cpu::fetch_simm() {

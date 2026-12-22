@@ -167,6 +167,13 @@ void Bus::rebuild_fast_map() {
     cached_region_ = nullptr;
 }
 
+u8 Bus::read_code8_slow(u32 addr) {
+    code_fetch_ = true;
+    const u8 value = read8_slow(addr);
+    code_fetch_ = false;
+    return value;
+}
+
 u8 Bus::read8_slow(u32 addr) {
     u8 v;
     if (auto* r = region_for(addr)) {

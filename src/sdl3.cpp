@@ -21,6 +21,7 @@
 
 #include "console.hpp"
 #include "perf.hpp"
+#include "sdl_frame_loop.hpp"
 #include "icon_rgba.inc"
 
 namespace oldbox {
@@ -794,73 +795,57 @@ int run_sdl_frontend(Machine& machine) {
         }).detach();
     }
 
+    const auto running = [&] { return st.running && machine.running(); };
+    const auto service_events = [&] {
+        SDL_Event e;
+        while (running() && SDL_PollEvent(&e)) handle_event(st, machine, e);
+        if (use_stdin_console && running()) drain_stdin(st, *feed);
+    };
     u64 next_frame = SDL_GetTicksNS();
-    const u64 frame_ns = 1'000'000'000ull / 60ull;
     u64 title_timer = 0;
-    while (st.running && machine.running()) {
+    while (running()) {
         // One profiler frame = one iteration of the frontend loop, so the
         // panel sees emulation, audio, texture upload, present and sleep
         // exactly as they are interleaved in the host.
         const u64 cycles_before = machine.cpu().state().cycles;
         const u64 instr_before = machine.cpu().instruction_count();
         perf().begin_frame();
-        SDL_Event e;
-        while (SDL_PollEvent(&e)) handle_event(st, machine, e);
-        drain_stdin(st, *feed);
-        const bool emulated = !console.paused();
-        if (emulated) {
-            // Run one guest frame per iteration; if the host fell behind,
-            // run up to three more so emulated time (and the audio stream)
-            // catches up with the wall clock instead of drifting into an
-            // underrun.  Audio is pushed for every frame that is run.
-            constexpr int max_catch_up = 3;
-            int frames_run = 0;
-            u64 now = SDL_GetTicksNS();
-            while (frames_run < max_catch_up && (frames_run == 0 || now >= next_frame)) {
+        const int frames_run = run_sdl_guest_frames(next_frame, service_events, running,
+            [&] { return console.paused(); },
+            [&] {
                 machine.run_frame();
                 push_audio(st, machine);
-                ++frames_run;
-                next_frame += frame_ns;
-                if (!machine.running()) break;
-                now = SDL_GetTicksNS();
+            }, SDL_GetTicksNS);
+        if (running()) {
+            render_frame(st, machine);
+            title_timer += sdl_frame_ns;
+            if (title_timer >= 500'000'000ull) {
+                title_timer = 0;
+                const auto t = machine.status_text();
+                // The first line of the status text is the machine name; the
+                // second one (up to its newline, not the rest of the report) goes
+                // into the window title.
+                const auto first_nl = t.find('\n');
+                std::string line;
+                if (first_nl == std::string::npos) {
+                    line = t;
+                } else {
+                    const auto second_nl = t.find('\n', first_nl + 1);
+                    line = t.substr(first_nl + 1,
+                                    second_nl == std::string::npos ? std::string::npos
+                                                                  : second_nl - first_nl - 1);
+                }
+                if (line == "OldBox" || line.rfind("OldBox", 0) == 0) line = line.substr(6);
+                std::string title = "OldBox  " + line;
+                if (console.paused()) title += "   [paused]";
+                SDL_SetWindowTitle(st.window, title.c_str());
             }
-            // A long stall (debugger, window drag) must not become a burst
-            // of hundreds of fast-forwarded frames.
-            if (now > next_frame + 500'000'000ull) next_frame = now;
-        } else {
-            // Paused: do not accumulate a guest-time backlog.
-            next_frame = SDL_GetTicksNS();
-        }
-        render_frame(st, machine);
-        title_timer += frame_ns;
-        if (title_timer >= 500'000'000ull) {
-            title_timer = 0;
-            const auto t = machine.status_text();
-            // The first line of the status text is the machine name; the
-            // second one (up to its newline, not the rest of the report) goes
-            // into the window title.
-            const auto first_nl = t.find('\n');
-            std::string line;
-            if (first_nl == std::string::npos) {
-                line = t;
-            } else {
-                const auto second_nl = t.find('\n', first_nl + 1);
-                line = t.substr(first_nl + 1,
-                                second_nl == std::string::npos ? std::string::npos
-                                                              : second_nl - first_nl - 1);
-            }
-            if (line == "OldBox" || line.rfind("OldBox", 0) == 0) line = line.substr(6);
-            std::string title = "OldBox  " + line;
-            if (console.paused()) title += "   [paused]";
-            SDL_SetWindowTitle(st.window, title.c_str());
-        }
-        const u64 now = SDL_GetTicksNS();
-        {
+            const u64 now = SDL_GetTicksNS();
             PerfScope scope(PerfNode::Idle);
             if (next_frame > now) SDL_DelayNS(next_frame - now);
             else if (now - next_frame > 100'000'000ull) next_frame = now;
         }
-        if (emulated) {
+        if (frames_run > 0) {
             const u64 cycles_after = machine.cpu().state().cycles;
             const u64 instr_after = machine.cpu().instruction_count();
             // A guest-requested reset restarts the cycle/instruction counters;

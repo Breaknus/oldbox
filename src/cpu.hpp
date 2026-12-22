@@ -412,6 +412,9 @@ private:
     u16 opcode_cs_ = 0;
     unsigned instruction_bytes_ = 0;
     int cycles_ = 0;
+    [[nodiscard]] bool lookup_fetch_address(u32 linear, u32& phys) const;
+    template<u32 Size>
+    [[nodiscard]] const u8* try_fetch_ram();
     u8 fetch8();
     u16 fetch16();
     u32 fetch32();
