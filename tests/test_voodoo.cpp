@@ -593,6 +593,39 @@ TEST(voodoo_fog_uses_iterated_alpha) {
     CHECK_EQ(g.pixel(37, 5), 0x000000ffu);
 }
 
+TEST(voodoo_fog_constant_controls) {
+    Gpu g;
+    g.voodoo.write_reg(0x104, 2u << 2); // ACU uses color1 alpha.
+    g.voodoo.write_reg(0x148, 0u);
+    for (u32 n = 0; n < 32; ++n) g.voodoo.write_reg(0x160u + n * 4u, 0xff00ff00u);
+
+    const auto draw = [&](int x, u32 mode, u32 z = 0) {
+        g.voodoo.write_reg(0x108, mode);
+        g.triangle(x, 0, x + 20, 0, x, 20, 0xff0000, 255, z);
+    };
+    g.voodoo.write_reg(0x12c, 0x000000ffu);
+    draw(0, 0x29u);         // Constant overrides iterated alpha.
+    draw(32, 0x21u);        // Constant overrides table alpha.
+    draw(64, 0x39u, 3840);  // Constant overrides Z with both selectors set.
+    draw(96, 0x3du);        // fogmult suppresses the source RGB.
+    draw(128, 0x3fu);       // fogadd still leaves the constant contribution.
+    draw(160, 0x3eu);       // Disabled fog passes the source RGB.
+    draw(192, 0x19u);       // In nonconstant mode Z=0 wins over alpha=255.
+
+    g.voodoo.write_reg(0x12c, 0x004000ffu);
+    draw(224, 0x3bu);       // With fogadd set, add the constant and saturate red.
+
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), 0x00ff00ffu);
+    CHECK_EQ(g.pixel(37, 5), 0x00ff00ffu);
+    CHECK_EQ(g.pixel(69, 5), 0x00ff00ffu);
+    CHECK_EQ(g.pixel(101, 5), 0x000000ffu);
+    CHECK_EQ(g.pixel(133, 5), 0x000000ffu);
+    CHECK_EQ(g.pixel(165, 5), 0x00ff0000u);
+    CHECK_EQ(g.pixel(197, 5), 0x00ff0000u);
+    CHECK_EQ(g.pixel(229, 5), 0x00ff00ffu);
+}
+
 TEST(voodoo_texture_nearest_and_perspective) {
     Gpu g;
     setup_texture(g, 10u << 8); // RGB565, point sampled, no perspective

@@ -1441,19 +1441,26 @@ u8 Voodoo::fog_alpha(float w, u8 iterated_alpha, u8 z) const {
 u32 Voodoo::apply_fog(u32 rgb, u8 iterated_alpha, u8 z, float w) const {
     const u32 fm = reg(reg_fog_mode);
     if (!(fm & 1u)) return rgb;
-    const u8 af = fog_alpha(w, iterated_alpha, z);
     const u32 fog_color = reg(reg_fog_color);
     const u8 fr = u8(fog_color >> 16);
     const u8 fg = u8(fog_color >> 8);
     const u8 fb = u8(fog_color);
     const bool mult = (fm & (1u << 2)) == 0;
+    if (fm & (1u << 5)) {
+        // The constant mux bypasses the fog multiplier and its fogadd input.
+        const u32 source = mult ? rgb : 0;
+        return pack_rgb(clamp_u8(int(u8(source >> 16)) + fr),
+                        clamp_u8(int(u8(source >> 8)) + fg),
+                        clamp_u8(int(u8(source)) + fb));
+    }
+
+    const u8 af = fog_alpha(w, iterated_alpha, z);
     const bool add = (fm & (1u << 1)) == 0;
-    const bool constant = (fm & (1u << 5)) != 0;
 
     const auto mix = [&](u8 src, u8 fog_c) -> int {
         int v = 0;
         if (mult) v += (int(src) * (255 - int(af)) + 127) / 255;
-        if (add) v += constant ? int(fog_c) : (int(fog_c) * int(af) + 127) / 255;
+        if (add) v += (int(fog_c) * int(af) + 127) / 255;
         return clamp_int(v, 0, 255);
     };
     const u8 r = u8(mix(u8(rgb >> 16), fr));
