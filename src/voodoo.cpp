@@ -1383,7 +1383,7 @@ u8 combine_channel(u32 control, u8 other, u8 local, u8 local_alpha, int selected
 } // namespace
 
 u32 Voodoo::combine(u32 iterated_rgb, u8 iterated_alpha, u32 tex_rgb,
-                    u8 tex_alpha, u8 z) const {
+                    u8 tex_alpha, u8 other_alpha, u8 z) const {
     const u32 cp = reg(reg_fbz_color_path);
     const u32 c0 = reg(reg_color0);
     const u32 c1 = reg(reg_color1);
@@ -1394,13 +1394,6 @@ u32 Voodoo::combine(u32 iterated_rgb, u8 iterated_alpha, u32 tex_rgb,
     case 0: other_rgb = iterated_rgb; break;
     case 1: other_rgb = tex_rgb; break;
     case 2: other_rgb = c1; break;
-    }
-
-    u8 other_alpha = 0;
-    switch ((cp >> 2) & 3u) {
-    case 0: other_alpha = iterated_alpha; break;
-    case 1: other_alpha = tex_alpha; break;
-    case 2: other_alpha = channel(c1, 24); break;
     }
 
     const bool select_color0 = (cp & (1u << 7)) ? (tex_alpha & 0x80u) != 0
@@ -1635,12 +1628,23 @@ void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpi
         return;
     }
 
-    // ---- colour / alpha combine ---------------------------------------
-    const u32 argb = combine(iter_rgb, iter_a, tex_rgb, tex_a, z8);
+    // ---- alpha mask and colour / alpha combine ------------------------
+    u8 other_alpha = 0;
+    switch ((cp >> 2) & 3u) {
+    case 0: other_alpha = iter_a; break;
+    case 1: other_alpha = tex_a; break;
+    case 2: other_alpha = u8(reg(reg_color1) >> 24); break;
+    }
+    // The mask checks the a_other selector output before the ACU arithmetic.
+    if ((fbz & (1u << 13)) && (other_alpha & 1u) == 0) {
+        ++counter_afunc_fail_;
+        return;
+    }
+    const u32 argb = combine(iter_rgb, iter_a, tex_rgb, tex_a, other_alpha, z8);
     const u32 src_rgb = argb & 0x00ffffffu;
     const u8 src_a = u8(argb >> 24);
 
-    // ---- alpha test and alpha mask ------------------------------------
+    // ---- alpha test ----------------------------------------------------
     const u32 am = reg(reg_alpha_mode);
     if (am & 1u) {
         const int ref = int((am >> 24) & 0xffu);
@@ -1661,14 +1665,10 @@ void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpi
             return;
         }
     }
-    if ((fbz & (1u << 13)) && (src_a & 1u) == 0) {
-        ++counter_afunc_fail_;
-        return;
-    }
 
     // ---- fog -----------------------------------------------------------
     const u32 before_fog = src_rgb;
-    u32 shaded = apply_fog(src_rgb, src_a, z8, winv);
+    u32 shaded = apply_fog(src_rgb, iter_a, z8, winv);
 
     // ---- depth test ----------------------------------------------------
     const u32 za = reg(reg_za_color);

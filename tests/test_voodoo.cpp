@@ -480,6 +480,31 @@ TEST(voodoo_alpha_test) {
     CHECK_EQ(g.pixel(210, 20), 0x00000000u);
 }
 
+TEST(voodoo_alpha_mask_uses_selected_other_before_combine) {
+    Gpu g;
+    g.fbz(0x00006200u); // Alpha mask, RGB writes, draw to back buffer.
+    g.voodoo.write_reg(0x104, 1u << 25); // Select iterated alpha and invert ACU output.
+    g.triangle(0, 0, 20, 0, 0, 20, 0xff0000, 1);
+    const u32 failures_after_pass = g.voodoo.read_reg(0x158);
+    CHECK_EQ(failures_after_pass, 0u);
+
+    const u32 pixels_in = g.voodoo.read_reg(0x14c);
+    g.triangle(32, 0, 52, 0, 32, 20, 0xff0000, 0);
+    const u32 rejected = g.voodoo.read_reg(0x14c) - pixels_in;
+    CHECK(rejected > 0u);
+    CHECK_EQ(g.voodoo.read_reg(0x158) - failures_after_pass, rejected);
+
+    g.voodoo.write_reg(0x148, 0x01000000u);
+    g.voodoo.write_reg(0x104, 2u << 2); // Select color1 alpha with no inversion.
+    g.triangle(64, 0, 84, 0, 64, 20, 0xff0000, 0);
+    CHECK_EQ(g.voodoo.read_reg(0x158), rejected);
+
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), 0x00ff0000u);
+    CHECK_EQ(g.pixel(37, 5), 0u);
+    CHECK_EQ(g.pixel(69, 5), 0x00ff0000u);
+}
+
 TEST(voodoo_combine_alpha_uses_original_other_and_keeps_negative_product) {
     Gpu g;
     setup_texture(g, 12u << 8); // ARGB4444
@@ -551,6 +576,21 @@ TEST(voodoo_fog_table) {
     g.triangle(10, 10, 100, 10, 10, 100, 0xff0000);
     g.swap();
     CHECK_EQ(g.pixel(20, 20), 0x000000ffu);
+}
+
+TEST(voodoo_fog_uses_iterated_alpha) {
+    Gpu g;
+    g.voodoo.write_reg(0x12c, 0x000000ffu); // Blue fog.
+    g.voodoo.write_reg(0x108, 9u); // Enable fog and select iterated alpha.
+    g.voodoo.write_reg(0x148, 0xff000000u);
+    // ACU scales color1 alpha by 256 minus the iterated alpha, then drops 8 bits.
+    g.voodoo.write_reg(0x104, (2u << 2) | (1u << 19));
+    g.triangle(0, 0, 20, 0, 0, 20, 0xff0000, 0);
+    g.triangle(32, 0, 52, 0, 32, 20, 0xff0000, 255);
+
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), 0x00ff0000u);
+    CHECK_EQ(g.pixel(37, 5), 0x000000ffu);
 }
 
 TEST(voodoo_texture_nearest_and_perspective) {

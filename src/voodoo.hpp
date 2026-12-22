@@ -100,7 +100,7 @@ private:
     [[nodiscard]] u8 fog_alpha(float w, u8 iterated_alpha, u8 z) const;
     [[nodiscard]] u32 apply_fog(u32 rgb, u8 iterated_alpha, u8 z, float w) const;
     [[nodiscard]] u32 combine(u32 iterated_rgb, u8 iterated_alpha, u32 tex_rgb,
-                              u8 tex_alpha, u8 z) const;
+                              u8 tex_alpha, u8 other_alpha, u8 z) const;
     [[nodiscard]] u32 blend(u32 src, u32 dst, u8 src_alpha, u8 dst_alpha,
                             u32 src_before_fog) const;
 
