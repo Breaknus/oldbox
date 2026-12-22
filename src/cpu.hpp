@@ -196,6 +196,7 @@ public:
     [[nodiscard]] u64 mc_status(u32 bank) const { return bank < mc_status_.size() ? mc_status_[bank] : 0; }
     [[nodiscard]] u64 mcg_status() const { return mcg_status_; }
     [[nodiscard]] u64 perf_counter(int i) const { return (i >= 0 && i < 2) ? perf_[i] : 0; }
+    [[nodiscard]] u64 decode_cache_hits() const { return decode_cache_hits_; }
     void enter_smm();
     void resume_smm();
     [[nodiscard]] bool in_smm() const { return state_.smm; }
@@ -412,7 +413,34 @@ private:
     u16 opcode_cs_ = 0;
     unsigned instruction_bytes_ = 0;
     int cycles_ = 0;
+    // Only static 32-bit instruction fields, validated against live RAM
+    // before use. No address translations or host pointers survive a step.
+    enum class DecodedOp : u8 { ordinary, alu, test, store, load, lea, jcc, mov_imm, incdec };
+    struct DecodedInstruction {
+        u64 encoding = 1; // empty entry cannot match under a zero mask
+        u64 byte_mask = 0;
+        u32 literal = 0;
+        u8 length = 0;
+        u8 opcode = 0;
+        DecodedOp op = DecodedOp::ordinary;
+        u8 size = 0;
+        u8 mod = 0;
+        u8 reg = 0;
+        u8 rm = 0;
+        u8 base = 8;  // no base
+        u8 index = 4; // no index
+        u8 scale = 0;
+        u8 segment = u8(SegReg::ds);
+    };
+    std::array<DecodedInstruction, 4096> decode_cache_{};
+    u64 decode_cache_hits_ = 0;
+    static DecodedInstruction decode_ram_instruction(const u8* code);
+    void execute_instruction();
+    void execute_decoded(const DecodedInstruction& entry);
+    void execute_opcode(u8 op);
     [[nodiscard]] bool lookup_fetch_address(u32 linear, u32& phys) const;
+    template<u32 Size>
+    [[nodiscard]] const u8* lookup_code_ram(u32 off, u32 limit) const;
     template<u32 Size>
     [[nodiscard]] const u8* try_fetch_ram();
     u8 fetch8();
@@ -428,6 +456,8 @@ private:
 
     ModRm decode_modrm(int operand_size, bool check_limit = true);
     ModRm decode_modrm_raw(int operand_size, bool check_limit = true);
+    void resolve_modrm_segment(ModRm& m, SegReg segment, bool check_limit);
+    void execute_alu_modrm(u8 opcode, int size, const ModRm& m);
     u32 modrm_offset_16(u8 rm);
     [[nodiscard]] u32 seg_base(SegReg s) const { return state_.seg[unsigned(s)].base; }
     [[nodiscard]] u32 seg_limit(SegReg s) const { return state_.seg[unsigned(s)].limit; }
