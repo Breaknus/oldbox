@@ -3402,7 +3402,12 @@ int run_launcher(int argc, char** argv) {
         app.library_path = (fs::path(app.assets_dir) / "launcher" / "library.json").string();
         app.settings_path = (fs::path(app.assets_dir) / "launcher" / "settings.json").string();
 
-        if (!SDL_CreateWindowAndRenderer("OldBox — Библиотека игр", 1280, 720, SDL_WINDOW_RESIZABLE, &app.window,
+        // Keep the window hidden until the first loading frame has been drawn
+        // and presented.  Presenting an uninitialised back buffer while the
+        // fonts, library and settings are being loaded shows up as a brief
+        // flash of garbage on some renderers.
+        if (!SDL_CreateWindowAndRenderer("OldBox — Библиотека игр", 1280, 720,
+                                         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN, &app.window,
                                          &app.renderer)) {
             std::fprintf(stderr, "oldbox launcher: cannot create window: %s\n", SDL_GetError());
             SDL_Quit();
@@ -3466,6 +3471,7 @@ int run_launcher(int argc, char** argv) {
         }
 
         present_busy(app, "Поиск образов в папках…");
+        SDL_ShowWindow(app.window);
         scan_dumps(app, false);
         if (!startup_error.empty()) set_toast(app, startup_error, true);
 
