@@ -53,8 +53,6 @@ struct ThemeColors {
     SDL_Color success{}, warning{}, error{}, info{};
     SDL_Color background_top{}, background_bottom{};
     SDL_Color header_bar{};
-    SDL_Color glow_a{}, glow_b{};
-    SDL_Color grid_line{}, sheen{};
     SDL_Color image_well_top{}, image_well_bottom{};
     SDL_Color field_top{}, field_bottom{}, field_hover_border{};
     SDL_Color command_fill{};
@@ -71,7 +69,6 @@ struct ThemeColors {
     SDL_Color logo_button_top{}, logo_button_bottom{};
     SDL_Color logo_base_top{}, logo_base_bottom{};
     SDL_Color toast_fill{}, toast_fill_bottom{};
-    float glow_strength = 1.0f;
     bool neon = false;
 };
 
@@ -290,7 +287,6 @@ struct ThemeSpec {
     SDL_Color panel, panel_light, border;
     SDL_Color text, muted, faint;
     SDL_Color accent, accent_dark, dark_text;
-    float glow_strength;
     bool neon;
 };
 
@@ -319,10 +315,6 @@ ThemeColors make_theme_colors(const ThemeSpec& s) {
     t.background_top = s.background_top;
     t.background_bottom = s.background_bottom;
     t.header_bar = with_alpha(mix_color(s.panel, s.background_bottom, 0.45f), 235);
-    t.glow_a = mix_color(s.accent, s.background_top, 0.50f);
-    t.glow_b = mix_color(s.accent_dark, s.background_bottom, 0.35f);
-    t.grid_line = with_alpha(mix_color(s.border, s.background_top, 0.30f), s.neon ? 30 : 18);
-    t.sheen = s.accent;
     t.image_well_top = mix_color(s.background_top, SDL_Color{0, 0, 0, 255}, 0.35f);
     t.image_well_bottom = mix_color(s.background_bottom, s.panel, 0.25f);
     t.field_top = mix_color(s.panel, s.background_top, 0.35f);
@@ -356,7 +348,6 @@ ThemeColors make_theme_colors(const ThemeSpec& s) {
     t.logo_base_bottom = mix_color(t.logo_bottom, s.background_top, 0.15f);
     t.toast_fill = with_alpha(mix_color(s.panel_light, s.background_bottom, 0.30f), 250);
     t.toast_fill_bottom = with_alpha(mix_color(s.panel, s.background_bottom, 0.40f), 250);
-    t.glow_strength = s.glow_strength;
     t.neon = s.neon;
     return t;
 }
@@ -366,24 +357,24 @@ std::vector<ThemeDefinition> build_theme_definitions() {
         {"blue-steel", "Синяя сталь", "Холодная сине-стальная палитра",
          {9, 17, 31, 255}, {3, 6, 12, 255}, {14, 23, 38, 245}, {22, 34, 54, 245},
          {38, 57, 84, 255}, {231, 238, 247, 255}, {140, 158, 182, 255}, {96, 112, 134, 255},
-         {122, 200, 255, 255}, {58, 112, 168, 255}, {8, 16, 28, 255}, 1.0f, false},
+         {122, 200, 255, 255}, {58, 112, 168, 255}, {8, 16, 28, 255}, false},
         {"emerald-terminal", "Изумрудный терминал", "Зелёный люминофор на тёмном фоне",
          {5, 18, 14, 255}, {1, 7, 5, 255}, {10, 27, 21, 245}, {16, 40, 31, 245},
          {28, 65, 50, 255}, {223, 246, 235, 255}, {128, 172, 151, 255}, {85, 118, 103, 255},
-         {112, 242, 173, 255}, {38, 126, 86, 255}, {3, 18, 11, 255}, 1.1f, false},
+         {112, 242, 173, 255}, {38, 126, 86, 255}, {3, 18, 11, 255}, false},
         {"ultraviolet", "Ультрафиолет", "Фиолетовые панели и лавандовый акцент",
          {12, 7, 26, 255}, {4, 2, 10, 255}, {19, 12, 38, 245}, {29, 19, 57, 245},
          {53, 36, 96, 255}, {236, 229, 250, 255}, {158, 143, 193, 255}, {107, 93, 142, 255},
-         {205, 158, 255, 255}, {103, 73, 177, 255}, {14, 7, 30, 255}, 1.1f, false},
+         {205, 158, 255, 255}, {103, 73, 177, 255}, {14, 7, 30, 255}, false},
         {"ice-horizon", "Ледяной горизонт", "Полярный циан и глубокий синий",
          {4, 16, 26, 255}, {1, 5, 10, 255}, {9, 25, 37, 245}, {15, 39, 55, 245},
          {30, 70, 93, 255}, {229, 247, 253, 255}, {132, 168, 184, 255}, {86, 116, 132, 255},
-         {143, 233, 255, 255}, {42, 119, 145, 255}, {3, 14, 21, 255}, 1.1f, false},
+         {143, 233, 255, 255}, {42, 119, 145, 255}, {3, 14, 21, 255}, false},
         {"neon-punk-blade-runner", "Стиль неон панк Бегущий по Лезвию",
          "Неоновая ночь: маджента, циан и фиолетовый туман",
          {18, 6, 32, 255}, {3, 0, 8, 255}, {20, 9, 33, 245}, {32, 14, 53, 245},
          {74, 29, 95, 255}, {247, 239, 255, 255}, {181, 146, 207, 255}, {119, 85, 150, 255},
-         {255, 61, 172, 255}, {0, 191, 216, 255}, {18, 2, 22, 255}, 2.0f, true},
+         {255, 61, 172, 255}, {0, 191, 216, 255}, {18, 2, 22, 255}, true},
     };
     std::vector<ThemeDefinition> out;
     for (const ThemeSpec& spec : specs) {
@@ -639,7 +630,28 @@ void fill_rounded(SDL_Renderer* renderer, Rect r, float radius, SDL_Color top, S
 }
 
 void fill_circle(SDL_Renderer* renderer, float cx, float cy, float radius, SDL_Color color) {
-    fill_rounded(renderer, Rect{cx - radius, cy - radius, radius * 2, radius * 2}, radius, color, color);
+    if (radius <= 0.0f) return;
+    // Rounded rectangles only need a few corner segments; large circles need
+    // a proper fan to avoid angular silhouettes.
+    const int segments = std::clamp(int(std::ceil(radius * 0.75f)), 24, 192);
+    std::array<SDL_Vertex, 193> verts{};
+    std::array<int, 192 * 3> indices{};
+    verts[0].position.x = cx;
+    verts[0].position.y = cy;
+    verts[0].color = to_fcolor(color);
+    for (int i = 0; i < segments; ++i) {
+        const float angle = float(i) * 2.0f * 3.14159265358979f / float(segments);
+        SDL_Vertex& v = verts[std::size_t(i) + 1];
+        v.position.x = cx + std::cos(angle) * radius;
+        v.position.y = cy + std::sin(angle) * radius;
+        v.color = to_fcolor(color);
+    }
+    for (int i = 0; i < segments; ++i) {
+        indices[std::size_t(i) * 3 + 0] = 0;
+        indices[std::size_t(i) * 3 + 1] = 1 + i;
+        indices[std::size_t(i) * 3 + 2] = 1 + ((i + 1) % segments);
+    }
+    SDL_RenderGeometry(renderer, nullptr, verts.data(), segments + 1, indices.data(), segments * 3);
 }
 
 void fill_panel(SDL_Renderer* renderer, Rect r, float radius, SDL_Color fill, SDL_Color border, bool shadow = true) {
@@ -1622,49 +1634,70 @@ SDL_Color field_focused_label_color(bool focused) { return focused ? kAccent : k
 // ---------------------------------------------------------------------------
 // Backgrounds and decorative art
 // ---------------------------------------------------------------------------
+// Soft light cone, like a headlight spill on a wall.  The mesh is built from
+// triangles with per-vertex alpha, so the cone has no hard boundary.
+void draw_light_cone(SDL_Renderer* renderer, float apex_x, float apex_y, float base_x, float base_y,
+                     float apex_half_width, float base_half_width, SDL_Color color, float peak_alpha) {
+    const float dx = base_x - apex_x;
+    const float dy = base_y - apex_y;
+    const float length = std::sqrt(dx * dx + dy * dy);
+    if (length < 1.0f) return;
+    const float ux = dx / length;
+    const float uy = dy / length;
+    const float px = -uy;
+    const float py = ux;
+    const int along = 28;
+    const int across = 16;
+    std::vector<SDL_Vertex> vertices;
+    vertices.reserve(std::size_t(along + 1) * std::size_t(across + 1));
+    for (int i = 0; i <= along; ++i) {
+        const float t = float(i) / float(along);
+        const float cx = apex_x + dx * t;
+        const float cy = apex_y + dy * t;
+        const float half = apex_half_width + (base_half_width - apex_half_width) * t;
+        const float along_falloff = std::pow(std::max(0.0f, 1.0f - t), 1.35f);
+        for (int j = 0; j <= across; ++j) {
+            const float s = float(j) / float(across) * 2.0f - 1.0f;
+            const float edge = std::max(0.0f, 1.0f - std::fabs(s));
+            const float lateral = edge * edge * (3.0f - 2.0f * edge);
+            const int alpha = std::clamp(int(std::lround(peak_alpha * along_falloff * lateral * 255.0f)), 0, 255);
+            SDL_Vertex vertex{};
+            vertex.position.x = cx + px * half * s;
+            vertex.position.y = cy + py * half * s;
+            vertex.color = to_fcolor(with_alpha(color, Uint8(alpha)));
+            vertices.push_back(vertex);
+        }
+    }
+    std::vector<int> indices;
+    indices.reserve(std::size_t(along * across * 6));
+    for (int i = 0; i < along; ++i) {
+        for (int j = 0; j < across; ++j) {
+            const int a = i * (across + 1) + j;
+            const int b = a + 1;
+            const int c = a + (across + 1);
+            const int d = c + 1;
+            indices.push_back(a);
+            indices.push_back(c);
+            indices.push_back(b);
+            indices.push_back(b);
+            indices.push_back(c);
+            indices.push_back(d);
+        }
+    }
+    SDL_RenderGeometry(renderer, nullptr, vertices.data(), int(vertices.size()), indices.data(),
+                       int(indices.size()));
+}
+
 void draw_background(App& app) {
     fill_gradient(app.renderer, gTheme.background_top, gTheme.background_bottom);
-    // Large soft accent glows.
-    const std::array<std::pair<std::pair<float, float>, SDL_Color>, 2> glows = {{
-        {{1050.0f, 120.0f}, gTheme.glow_a},
-        {{120.0f, 650.0f}, gTheme.glow_b},
-    }};
-    for (const auto& glow : glows) {
-        const float cx = glow.first.first, cy = glow.first.second;
-        for (int i = 0; i < 18; ++i) {
-            const float r = 40.0f + i * 34.0f;
-            const Uint8 alpha =
-                Uint8(std::max(0.0f, (14.0f - i * 0.8f) * gTheme.glow_strength));
-            fill_circle(app.renderer, cx, cy, r, with_alpha(glow.second, alpha));
-        }
-    }
-    // Subtle procedural grid.  It gives the flat background a technical,
-    // old-CRT feel without loading any texture.
-    SDL_SetRenderDrawColor(app.renderer, gTheme.grid_line.r, gTheme.grid_line.g, gTheme.grid_line.b,
-                           gTheme.grid_line.a);
-    for (float x = 0; x <= kWidth; x += 64.0f) SDL_RenderLine(app.renderer, x, 0, x, kHeight);
-    for (float y = 0; y <= kHeight; y += 64.0f) SDL_RenderLine(app.renderer, 0, y, kWidth, y);
-    SDL_SetRenderDrawColor(app.renderer, gTheme.sheen.r, gTheme.sheen.g, gTheme.sheen.b, 21);
-    for (int i = 0; i < 5; ++i) {
-        const float x = 820.0f + i * 110.0f;
-        SDL_RenderLine(app.renderer, x, 0, x - 280.0f, kHeight);
-    }
-    if (gTheme.neon) {
-        // A few low-contrast scanlines and an extra magenta/cyan cross-glow
-        // give the Blade Runner theme its neon-night atmosphere without
-        // affecting legibility of the panels.
-        SDL_SetRenderDrawColor(app.renderer, gTheme.accent_dark.r, gTheme.accent_dark.g,
-                               gTheme.accent_dark.b, 25);
-        for (int i = 0; i < 4; ++i) {
-            const float x = 980.0f + i * 90.0f;
-            SDL_RenderLine(app.renderer, x, 0, x - 200.0f, kHeight);
-        }
-        SDL_SetRenderDrawColor(app.renderer, gTheme.accent.r, gTheme.accent.g, gTheme.accent.b, 34);
-        for (int i = 0; i < 3; ++i) {
-            const float x = 150.0f + i * 120.0f;
-            SDL_RenderLine(app.renderer, x, 0, x + 320.0f, kHeight);
-        }
-    }
+    // Two crossing light cones, with the apices slightly below the frame and
+    // the bases slightly above it.  Their alpha falls off along the beam and
+    // towards its edges, so no hard silhouette is visible.
+    const float boost = gTheme.neon ? 1.25f : 1.0f;
+    draw_light_cone(app.renderer, 760.0f, 860.0f, 360.0f, -180.0f, 48.0f, 620.0f, kAccent,
+                    0.45f * boost);
+    draw_light_cone(app.renderer, 1120.0f, 860.0f, 1280.0f, -180.0f, 30.0f, 380.0f, kAccentDark,
+                    0.24f * boost);
 }
 
 void draw_logo(App& app, float x, float y, float scale) {
@@ -2689,6 +2722,7 @@ void render_toast(App& app) {
 
 void present_busy(App& app, const std::string& message) {
     if (!app.renderer) return;
+    SDL_SetRenderDrawBlendMode(app.renderer, SDL_BLENDMODE_BLEND);
     fill_gradient(app.renderer, gTheme.background_top, gTheme.background_bottom);
     draw_background(app);
     const Rect panel{400.0f, 300.0f, 480.0f, 120.0f};
@@ -3413,6 +3447,11 @@ int run_launcher(int argc, char** argv) {
             SDL_Quit();
             return 1;
         }
+        // The loading screen is drawn before the main render loop starts, so
+        // the renderer must already be in blend mode.  Without this, every
+        // translucent light/panel geometry is rendered as a solid shape until
+        // the first regular frame.
+        SDL_SetRenderDrawBlendMode(app.renderer, SDL_BLENDMODE_BLEND);
         SDL_SetRenderLogicalPresentation(app.renderer, int(kWidth), int(kHeight),
                                          SDL_LOGICAL_PRESENTATION_LETTERBOX);
         SDL_SetRenderVSync(app.renderer, 1);
