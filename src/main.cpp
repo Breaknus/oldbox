@@ -13,9 +13,60 @@
 #include <cmath>
 #include <optional>
 
+#if defined(__APPLE__) && defined(OLDBOX_WITH_SDL)
+#include <CoreFoundation/CoreFoundation.h>
+#include <SDL3/SDL.h>
+#include <cstdlib>
+#include <filesystem>
+#include <unistd.h>
+#endif
+
 using namespace oldbox;
 
 namespace {
+#if defined(__APPLE__) && defined(OLDBOX_WITH_SDL)
+bool is_macos_app_bundle() {
+    const auto bundle = CFBundleGetMainBundle();
+    const auto identifier = bundle ? CFBundleGetIdentifier(bundle) : nullptr;
+    return identifier && CFEqual(identifier, CFSTR("org.ogamespec.oldbox.local"));
+}
+
+void configure_macos_app(SystemConfig& defaults, bool gui_launch) {
+    namespace fs = std::filesystem;
+    const char* home = std::getenv("HOME");
+    if (!home || !fs::path(home).is_absolute())
+        throw Error("Cannot locate your home folder to save OldBox settings.");
+    const fs::path data = fs::path(home) / "Library" / "Application Support" / "OldBox";
+    fs::create_directories(data);
+    defaults.cmos_image_path = (data / "cmos.bin").string();
+    if (gui_launch) {
+        fs::current_path(data);
+        const auto log = data / "oldbox.log";
+        auto* file = std::fopen(log.c_str(), "a");
+        if (!file) throw Error("Cannot open the OldBox log at " + log.string());
+        const bool redirected = dup2(fileno(file), STDERR_FILENO) >= 0;
+        std::fclose(file);
+        if (!redirected) throw Error("Cannot redirect output to " + log.string());
+        defaults.no_console = true;
+    }
+
+    const char* base_path = SDL_GetBasePath();
+    if (!base_path) throw Error("Cannot locate the OldBox app resources.");
+    const fs::path resources(base_path);
+    defaults.firmware.bios_path = (resources / "EP-ZXA.bin").string();
+    const auto vga = resources / "S3Trio64_1_14-04.bin";
+    if (!fs::is_regular_file(vga)) throw Error("The OldBox app is missing its S3 option ROM.");
+    defaults.firmware.vga_bios_path = vga.string();
+
+    if (gui_launch) {
+        const auto floppy = resources / "boot.img";
+        if (fs::is_regular_file(floppy)) defaults.storage.floppy_path = floppy.string();
+    }
+    const auto wavetable = resources / "1mgm.sf2";
+    if (fs::is_regular_file(wavetable)) defaults.audio.wavetable = wavetable.string();
+}
+#endif
+
 // Saves the battery-backed PIIX4 NVRAM when the emulator exits.  The image
 // is loaded only after the initial reset, so Machine::reset() cannot wipe
 // settings that came from the previous session.
@@ -30,15 +81,25 @@ struct CmosImageSession {
 } // namespace
 
 int main(int argc, char** argv) {
+#if defined(__APPLE__) && defined(OLDBOX_WITH_SDL)
+    const bool macos_app = is_macos_app_bundle();
+    const bool gui_launch = macos_app && argc == 1;
+#endif
     try {
 #ifdef OLDBOX_WITH_SDL
-        // A bare `oldbox` (no options) opens the local game library.  The
-        // launcher builds the emulator command line and spawns a child
-        // process with it; selecting a game with explicit options bypasses it.
-        if (argc == 1) return run_launcher(argc, argv);
+        // Bare CLI starts the library. Finder starts the bundled boot media.
+        bool open_library = argc == 1;
+#if defined(__APPLE__)
+        open_library = open_library && !gui_launch;
+#endif
+        if (open_library) return run_launcher(argc, argv);
         if (argc == 2 && std::strcmp(argv[1], "--launcher") == 0) return run_launcher(argc, argv);
 #endif
-        CommandLine cli = parse_command_line(argc, argv);
+        SystemConfig defaults;
+#if defined(__APPLE__) && defined(OLDBOX_WITH_SDL)
+        if (macos_app) configure_macos_app(defaults, gui_launch);
+#endif
+        CommandLine cli = parse_command_line(argc, argv, std::move(defaults));
         log_set_level(cli.config.trace ? LogLevel::debug : LogLevel::info);
         if (cli.config.no_perf) perf().set_enabled(false);
         Machine machine(cli.config);
@@ -120,7 +181,15 @@ int main(int argc, char** argv) {
             return 0;
         }
 #ifdef OLDBOX_WITH_SDL
-        if (!cli.config.headless) return run_sdl_frontend(machine);
+        if (!cli.config.headless) {
+            const int result = run_sdl_frontend(machine);
+#if defined(__APPLE__) && defined(OLDBOX_WITH_SDL)
+            if (gui_launch && result != 0)
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "OldBox could not open a window",
+                    "See oldbox.log in Library/Application Support/OldBox in your home folder.", nullptr);
+#endif
+            return result;
+        }
 #endif
         if (cli.config.run_seconds <= 0) cli.config.run_seconds = 5.0;
         // One profiler frame per headless emulation slice: --perf then reports
@@ -336,6 +405,10 @@ int main(int argc, char** argv) {
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "oldbox: %s\n", e.what());
+#if defined(__APPLE__) && defined(OLDBOX_WITH_SDL)
+        if (gui_launch)
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "OldBox could not start", e.what(), nullptr);
+#endif
         return 1;
     }
 }

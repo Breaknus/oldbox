@@ -78,8 +78,9 @@ std::string cpu_name(CpuModel model) {
 }
 u32 cpu_mhz(CpuModel model) { return model == CpuModel::pentium2_333 ? 333 : 233; }
 
-CommandLine parse_command_line(int argc, char** argv) {
+CommandLine parse_command_line(int argc, char** argv, SystemConfig defaults) {
     CommandLine out;
+    out.config = std::move(defaults);
     auto& c = out.config;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];

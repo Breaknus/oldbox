@@ -24,6 +24,10 @@ SDL3-фронтендом. Проект написан с нуля по перв
 ## Быстрый старт
 
 Требования: CMake ≥ 3.25, компилятор с C++20, Python 3.
+
+Сборка на Apple Silicon и запуск `OldBox.app` из Finder описаны в
+[docs/macos.md](docs/macos.md). Пресет сборки — `macos-release`.
+
 Windows-сборка (Visual Studio 2026, MSVC, без `as`/`ld`) описана в
 [docs/windows.md](docs/windows.md):
 `build-windows.bat` или `cmake --preset windows-vs2026` + `cmake --build --preset windows-vs2026-release`.
@@ -309,6 +313,11 @@ ATAPI-устройством и отвечает `NOT READY / 3Ah`, пока л�
 
 ## Что уже работает
 
+- **Quake II в Windows 95 OSR2** — оригинальная игра запускается в
+  программном видеорежиме. На Apple Silicon проверены запуск из рабочего
+  стола, переход из меню на первый уровень и управление с клавиатуры.
+  Причиной прежнего сбоя `ED_Alloc: no free edicts` и остановки кадров был
+  неверный результат сравнения `FCOMPP`. [Спецификация флагов x87](specs/x87-comparison-status.md)
 - **Windows 95: запуск DOS-программ из «Сеанса MS-DOS»** — fault'ы ядра CPU
   точные, как у Pentium II: команда, вызвавшая исключение, не оставляет следов
   в регистрах (ESP в том числе) и после обработки выполняется ровно один раз;

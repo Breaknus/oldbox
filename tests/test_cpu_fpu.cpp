@@ -83,6 +83,94 @@ TEST(fpu_compare_status_and_control) {
     CHECK_EQ(c.bus.read16(0x3004), 0x037fu);
 }
 
+TEST(fpu_compare_status_relations_and_stack) {
+    // Intel PRM Vol. 2: C3/C2/C0 = 000 greater, 001 less, 100 equal,
+    // 111 unordered. Exercise the decoder, including the two double-pop forms.
+    enum class Source { stack, real32, real64, int32, int16 };
+    struct Op { const char* name; u8 opcode; u8 modrm; Source source; int pops; };
+    const Op ops[] = {
+        {"fcom st1", 0xd8, 0xd1, Source::stack, 0},
+        {"fcomp st1", 0xd8, 0xd9, Source::stack, 1},
+        {"fcompp", 0xde, 0xd9, Source::stack, 2},
+        {"fucom st1", 0xdd, 0xe1, Source::stack, 0},
+        {"fucomp st1", 0xdd, 0xe9, Source::stack, 1},
+        {"fucompp", 0xda, 0xe9, Source::stack, 2},
+        {"fcom m32real", 0xd8, 0x15, Source::real32, 0},
+        {"fcomp m32real", 0xd8, 0x1d, Source::real32, 1},
+        {"fcom m64real", 0xdc, 0x15, Source::real64, 0},
+        {"fcomp m64real", 0xdc, 0x1d, Source::real64, 1},
+        {"ficom m32int", 0xda, 0x15, Source::int32, 0},
+        {"ficomp m32int", 0xda, 0x1d, Source::int32, 1},
+        {"ficom m16int", 0xde, 0x15, Source::int16, 0},
+        {"ficomp m16int", 0xde, 0x1d, Source::int16, 1},
+    };
+    struct Relation { const char* name; u32 lhs; u32 rhs; u16 cc; };
+    const Relation relations[] = {
+        {"less", 0x3f800000u, 0x40000000u, 0x0100},
+        {"equal", 0x40000000u, 0x40000000u, 0x4000},
+        {"greater", 0x40400000u, 0x40000000u, 0x0000},
+        {"NaN left", 0x7fc00000u, 0x40000000u, 0x4500},
+        {"NaN right", 0x40000000u, 0x7fc00000u, 0x4500},
+    };
+    for (const auto& op : ops) for (const auto& rel : relations) {
+        if ((op.source == Source::int32 || op.source == Source::int16) && rel.rhs == 0x7fc00000u)
+            continue;
+        CpuHarness h;
+        h.state().fpu_status = rel.cc ^ 0x4500; // every condition bit starts inverted
+        h.bus.write32(0x3000, rel.lhs);
+        h.bus.write32(0x3004, rel.rhs);
+        h.bus.write64(0x3010, std::bit_cast<u64>(double(std::bit_cast<float>(rel.rhs))));
+        h.bus.write32(0x3018, 2);
+        h.bus.write16(0x301c, 2);
+        h.emit(0xd9); h.emit(0xe8); // sentinel: fld1
+        if (op.source == Source::stack) {
+            h.emit(0xd9); h.emit(0x05); h.emit32(0x3004); // fld rhs
+        }
+        h.emit(0xd9); h.emit(0x05); h.emit32(0x3000); // fld lhs
+        h.emit(op.opcode); h.emit(op.modrm);
+        switch (op.source) {
+        case Source::stack: break;
+        case Source::real32: h.emit32(0x3004); break;
+        case Source::real64: h.emit32(0x3010); break;
+        case Source::int32: h.emit32(0x3018); break;
+        case Source::int16: h.emit32(0x301c); break;
+        }
+        h.emit(0xdf); h.emit(0xe0); // fnstsw ax
+        h.halt(); h.run(10);
+        const u16 sw = h.r16(0);
+        const int initial_top = op.source == Source::stack ? 5 : 6;
+        const int top = (initial_top + op.pops) & 7;
+        bool popped_empty = true;
+        for (int i = 0; i < op.pops; ++i) popped_empty &= h.state().fpu[(initial_top + i) & 7].empty;
+        const float expected_top = op.pops == 0 ? std::bit_cast<float>(rel.lhs) :
+            (op.source == Source::stack && op.pops == 1 ? std::bit_cast<float>(rel.rhs) : 1.0f);
+        const long double actual_top = h.cpu.fpu_st(0);
+        if ((sw & 0x4500u) != rel.cc || ((sw >> 11) & 7) != top ||
+            !popped_empty || h.state().fpu[top].empty ||
+            !(std::isnan(expected_top) ? std::isnan(actual_top) : actual_top == expected_top)) {
+            oldbox::test::fail(__FILE__, __LINE__, std::format("{} {}: status {:#06x}, expected condition {:#06x}, TOP {}",
+                op.name, rel.name, sw, rel.cc, top));
+        }
+    }
+}
+
+TEST(fpu_ftst_status_relations) {
+    struct Case { u32 value; u16 cc; };
+    const Case cases[] = {{0xbf800000u, 0x0100}, {0x00000000u, 0x4000},
+                          {0x3f800000u, 0x0000}, {0x7fc00000u, 0x4500}};
+    for (const auto& c : cases) {
+        CpuHarness h;
+        h.state().fpu_status = c.cc ^ 0x4500;
+        h.bus.write32(0x3000, c.value);
+        h.emit(0xd9); h.emit(0x05); h.emit32(0x3000); // fld m32real
+        h.emit(0xd9); h.emit(0xe4); // ftst
+        h.emit(0xdf); h.emit(0xe0); // fnstsw ax
+        h.halt(); h.run(5);
+        CHECK_EQ(h.r16(0) & 0x4500u, c.cc);
+        CHECK_EQ((h.r16(0) >> 11) & 7u, 7u);
+    }
+}
+
 TEST(fpu_change_sign_abs_and_exchange) {
     CpuHarness h;
     h.emit(0xd9); h.emit(0xe8); // 1

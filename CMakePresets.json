@@ -48,6 +48,24 @@
         "OLDBOX_WITH_SDL": "ON",
         "OLDBOX_BUILD_TESTS": "ON"
       }
+    },
+    {
+      "name": "macos-release",
+      "displayName": "macOS Release",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/macos",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "OLDBOX_WITH_SDL": "ON",
+        "OLDBOX_FETCH_SDL": "OFF",
+        "OLDBOX_BUILD_TESTS": "ON",
+        "OLDBOX_WITH_Z86": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -74,6 +92,10 @@
     {
       "name": "linux-release",
       "configurePreset": "linux-release"
+    },
+    {
+      "name": "macos-release",
+      "configurePreset": "macos-release"
     }
   ],
   "testPresets": [
@@ -104,6 +126,13 @@
     {
       "name": "linux-release",
       "configurePreset": "linux-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "macos-release",
+      "configurePreset": "macos-release",
       "output": {
         "outputOnFailure": true
       }
