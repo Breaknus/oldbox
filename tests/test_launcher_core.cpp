@@ -430,6 +430,64 @@ TEST(seeded_library_is_complete) {
     CHECK(saw_encarta_booklet);
 }
 
+TEST(library_json_round_trip_keeps_key_order) {
+    // The seeded database is written in canonical key order (id, title, year,
+    // ...).  Re-saving an unchanged library must reproduce the same bytes, so
+    // a version-control diff of library.json shows only real edits instead of
+    // the serializer shuffling every object.
+    Library library;
+    std::string error;
+    CHECK(load_library("assets/launcher/library.json", library, error));
+    TempDir temp("liborder");
+    const fs::path saved = temp.path / "library.json";
+    CHECK(save_library(saved.string(), library, error));
+    std::ifstream original("assets/launcher/library.json", std::ios::binary);
+    std::ifstream resaved(saved, std::ios::binary);
+    std::string a((std::istreambuf_iterator<char>(original)), std::istreambuf_iterator<char>());
+    std::string b((std::istreambuf_iterator<char>(resaved)), std::istreambuf_iterator<char>());
+    // A git checkout with core.autocrlf=true hands out CRLF while the launcher
+    // writes LF; the invariant under test is the key order, so compare with
+    // line endings normalised.
+    auto normalize = [](std::string text) {
+        text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+        return text;
+    };
+    CHECK_EQ(normalize(std::move(a)), normalize(std::move(b)));
+}
+
+TEST(settings_json_output_keeps_canonical_key_order) {
+    // settings.json is user-local (gitignored), so pin the alphabetical key
+    // order literally: it matches the file the launcher has been writing all
+    // along and must not churn when the library switches to an order
+    // preserving serializer.
+    LauncherSettings settings;
+    settings.dump_dirs = {"C:/Isos"};
+    settings.last_game = "starcraft-brood-war";
+    settings.theme = "neon-punk-blade-runner";
+    settings.cd_only = true;
+    settings.tile_zoom = 0.65f;
+    settings.scan_on_start = true;
+    TempDir temp("setorder");
+    const fs::path path = temp.path / "settings.json";
+    CHECK(save_settings(path.string(), settings));
+    std::ifstream in(path, std::ios::binary);
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::string expected =
+        "{\n"
+        "  \"cd_only\": true,\n"
+        "  \"dump_dirs\": [\n"
+        "    \"C:/Isos\"\n"
+        "  ],\n"
+        "  \"last_floppy\": \"\",\n"
+        "  \"last_game\": \"starcraft-brood-war\",\n"
+        "  \"last_hdd\": \"\",\n"
+        "  \"scan_on_start\": true,\n"
+        "  \"theme\": \"neon-punk-blade-runner\",\n"
+        "  \"tile_zoom\": 0.6499999761581421\n"
+        "}\n";
+    CHECK_EQ(text, expected);
+}
+
 TEST(settings_theme_roundtrip) {
     TempDir temp("settings");
     const fs::path path = temp.path / "settings.json";

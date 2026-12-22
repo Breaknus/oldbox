@@ -29,7 +29,10 @@ namespace oldbox {
 namespace {
 
 namespace fs = std::filesystem;
-using json = nlohmann::json;
+// ordered_json: object keys keep their insertion order on disk.  The default
+// std::map-backed json sorts every object alphabetically, so one launcher
+// save reshuffled the whole library.json and buried real edits in noise.
+using json = nlohmann::ordered_json;
 
 constexpr std::uint64_t kWholeFileLimit = 8ull * 1024 * 1024;
 constexpr std::uint64_t kSampleWindow = 1024ull * 1024;
@@ -120,8 +123,10 @@ json game_to_json(const GameRecord& g) {
     json discs = json::array();
     for (const DiscArtwork& disc : g.discs)
         discs.push_back(json{{"label", disc.label}, {"path", disc.path}});
+    // Key order below matches the seeded library.json; keep it in sync so
+    // saves stay byte-stable for untouched records.
     json art = json{{"cover", g.cover}, {"back", g.back}, {"disc", legacy_disc},
-                    {"discs", discs}, {"gallery", g.gallery}};
+                    {"gallery", g.gallery}, {"discs", discs}};
     return json{{"id", g.id},
                 {"title", g.title},
                 {"year", g.year},
@@ -417,15 +422,17 @@ bool load_settings(const std::string& path, LauncherSettings& out) {
 }
 
 bool save_settings(const std::string& path, const LauncherSettings& settings) {
+    // Alphabetical insertion order: settings.json has always been written
+    // with sorted keys and user files must not churn.
     json root;
+    root["cd_only"] = settings.cd_only;
     root["dump_dirs"] = settings.dump_dirs;
+    root["last_floppy"] = settings.last_floppy;
     root["last_game"] = settings.last_game;
     root["last_hdd"] = settings.last_hdd;
-    root["last_floppy"] = settings.last_floppy;
-    root["theme"] = settings.theme;
-    root["cd_only"] = settings.cd_only;
-    root["tile_zoom"] = settings.tile_zoom;
     root["scan_on_start"] = settings.scan_on_start;
+    root["theme"] = settings.theme;
+    root["tile_zoom"] = settings.tile_zoom;
     std::string error;
     return write_text_atomic(path, root.dump(2) + "\n", error);
 }

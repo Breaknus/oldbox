@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "fingerprint_version": "v1",
-  "updated": "2026-12-22T11:25:23Z",
+  "updated": "2026-12-22T20:28:03Z",
   "games": [
     {
       "id": "starcraft-brood-war",
@@ -470,7 +470,30 @@
       "community_media_bootable": false,
       "sound_blaster_irq": 0,
       "extra_args": [],
-      "dumps": [],
+      "dumps": [
+        {
+          "id": "new-world-disk-9-d1",
+          "label": "WORLD9",
+          "media": "cd",
+          "format": "cue",
+          "fingerprint": "v1:be2c62a4f658512b4d8f32fbb3934bdc5c28abe436420292576a0517fcfa689b",
+          "bootable": false,
+          "files": [
+            {
+              "role": "cue",
+              "name": "WORLD9.cue",
+              "size": 338,
+              "sample_sha256": "8dca3d31d23f80857e2df912bfca0467a3bce9ba347cafd6296eb3623c7c216e"
+            },
+            {
+              "role": "bin",
+              "name": "WORLD9.bin",
+              "size": 680220672,
+              "sample_sha256": "a42057e6cc482b6b6a09aba58a72512568cebe241796af971ebe1356300e5daf"
+            }
+          ]
+        }
+      ],
       "artwork": {
         "cover": "launcher/scans/new-world-disk-9/cover.jpg",
         "back": "launcher/scans/new-world-disk-9/back.jpg",
@@ -484,7 +507,7 @@
         ]
       },
       "created": "2026-12-22T09:54:17Z",
-      "modified": "2026-12-22T09:54:17Z"
+      "modified": "2026-12-22T20:28:03Z"
     },
     {
       "id": "sbornik-programm-windows-1",
