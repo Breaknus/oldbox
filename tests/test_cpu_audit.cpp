@@ -886,6 +886,195 @@ TEST(audit_pii_instruction_length_includes_immediates) {
     }
 }
 
+TEST(audit_pii_fetch_reuses_the_tlb_and_reads_live_code) {
+    CpuHarness h;
+    h.state().cr0 |= 0x80000000u;
+    h.state().cr3 = 0x10000;
+    constexpr u32 code_pte = 0x11004;
+    h.bus.write32(0x10000, 0x11003);
+    h.bus.write32(0x10004, 0x12003);
+    h.bus.write32(code_pte, 0x20003);
+    h.bus.write32(0x12004, 0x30003); // 401000h collides in the direct-mapped TLB
+    h.bus.write8(0x20000, 0xb8); // MOV EAX, imm32
+    h.bus.write32(0x20001, 0x12345678);
+    h.bus.write8(0x21000, 0xb8);
+    h.bus.write32(0x21001, 0x89abcdef);
+    auto run_mov = [&](u32 expected) {
+        h.state().eip = 0x1000;
+        h.cpu.step();
+        CHECK_EQ(h.cpu.last_exception_vector(), -1);
+        CHECK_EQ(h.r(0), expected);
+        CHECK_EQ(h.eip(), 0x1005u);
+    };
+
+    run_mov(0x12345678);
+    CHECK_EQ(h.bus.read32(0x10000) & 0x20u, 0x20u);
+    CHECK_EQ(h.bus.read32(code_pte) & 0x60u, 0x20u);
+    h.cpu.write_linear32(0x1001, 0x76543210);
+    CHECK_EQ(h.bus.read32(code_pte) & 0x60u, 0x60u);
+    h.bus.write32(code_pte, 0x21003);
+    run_mov(0x76543210);
+    CHECK_EQ(h.bus.read32(code_pte) & 0x60u, 0u); // no new page-table walk
+
+    CHECK_EQ(h.cpu.read_linear8(0x401000), 0u);
+    run_mov(0x89abcdef);
+    CHECK_EQ(h.bus.read32(code_pte) & 0x60u, 0x20u);
+    h.bus.write32(code_pte, 0x20003);
+    h.cpu.invalidate_tlb_page(0x1000);
+    run_mov(0x76543210);
+    h.bus.write32(code_pte, 0x21003);
+    h.cpu.assert_flush();
+    run_mov(0x89abcdef);
+}
+
+TEST(audit_pii_fetch_checks_privilege_on_a_warm_tlb_entry) {
+    CpuHarness h;
+    h.state().cr0 |= 0x80000000u;
+    h.state().cr3 = 0x10000;
+    h.bus.write32(0x10000, 0x11007);
+    h.bus.write32(0x11000, 0x00007); // IDT and GDT
+    h.bus.write32(0x11004, 0x20003); // supervisor-only code
+    h.bus.write32(0x1101c, 0x07007); // ring-3 exception stack
+    h.bus.write8(0x20000, 0x90);
+    h.cpu.step();
+    CHECK_EQ(h.eip(), 0x1001u);
+
+    h.enter_flat_protected(true);
+    h.state().cr0 |= 0x80000000u;
+    install_idt(h, {14});
+    gate(h, 14, 0x1b, 0x3000);
+    h.cpu.step();
+    CHECK_EQ(h.cpu.last_exception_vector(), 14);
+    CHECK_EQ(h.cpu.last_exception_error(), 5u);
+    CHECK_EQ(h.state().cr2, 0x1000u);
+    CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1000u);
+}
+
+TEST(audit_pii_fetch_page_split_fault_priority_and_restart) {
+    for (bool limit_fault : {false, true}) {
+        CpuHarness h;
+        install_idt(h, {13, 14});
+        h.state().cr0 |= 0x80000000u;
+        h.state().cr3 = 0x10000;
+        h.state().cr2 = 0xdeadbeef;
+        h.bus.write32(0x10000, 0x11003);
+        h.bus.write32(0x11000, 0x00003); // IDT and GDT
+        h.bus.write32(0x11004, 0x20003);
+        h.bus.write32(0x1100c, 0x03003); // handler
+        h.bus.write32(0x1101c, 0x07003); // exception stack
+        h.bus.write8(0x3000, 0xcf); // IRETD
+        h.set_eip(0x1ffd);
+        h.set_r(0, 0xaabbccdd);
+        h.bus.write8(0x20ffd, 0xb8);
+        h.bus.write16(0x20ffe, 0x5678);
+        if (limit_fault) h.state().seg[1].limit = 0x1fff;
+        h.cpu.step();
+
+        CHECK_EQ(h.cpu.last_exception_vector(), limit_fault ? 13 : 14);
+        CHECK_EQ(h.cpu.last_exception_error(), 0u);
+        CHECK_EQ(h.state().cr2, limit_fault ? 0xdeadbeefu : 0x2000u);
+        CHECK_EQ(h.r(0), 0xaabbccddu);
+        CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1ffdu);
+        CHECK_EQ(h.bus.read32(0x11004) & 0x60u, 0x20u);
+        CHECK_EQ(h.bus.read32(0x11008), 0u);
+
+        h.bus.write32(0x11008, 0x31003);
+        h.bus.write16(0x31000, 0x1234);
+        h.set_r(4, h.r(4) + 4); // discard the error code
+        h.cpu.step();
+        CHECK_EQ(h.eip(), 0x1ffdu);
+        h.cpu.step();
+        CHECK_EQ(h.r(0), 0x12345678u);
+        CHECK_EQ(h.eip(), 0x2002u);
+        CHECK_EQ(h.bus.read32(0x11008) & 0x60u, 0x20u);
+    }
+}
+
+TEST(audit_pii_fetch_checks_the_cs_limit_within_one_page) {
+    for (u32 limit : {0x1003u, 0x1004u}) {
+        CpuHarness h;
+        install_idt(h, {13});
+        h.state().seg[1].limit = limit;
+        h.set_r(0, 0xaabbccdd);
+        h.emit(0xb8);
+        h.emit32(0x12345678);
+        h.cpu.step();
+        if (limit == 0x1004) {
+            CHECK_EQ(h.cpu.last_exception_vector(), -1);
+            CHECK_EQ(h.r(0), 0x12345678u);
+            CHECK_EQ(h.eip(), 0x1005u);
+        } else {
+            CHECK_EQ(h.cpu.last_exception_vector(), 13);
+            CHECK_EQ(h.cpu.last_exception_error(), 0u);
+            CHECK_EQ(h.r(0), 0xaabbccddu);
+            CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1000u);
+        }
+    }
+}
+
+TEST(audit_pii_fetch_immediate_wraps_in_real_and_virtual86_modes) {
+    for (bool virtual86 : {false, true}) {
+        CpuHarness h;
+        if (virtual86) enter_v86(h, 0xfffe, 0x101);
+        else {
+            h.reset_real();
+            h.state().seg[1].base = 0x1010;
+            h.state().eip = 0xfffe;
+        }
+        h.bus.write8(0x1100e, 0xb8); // MOV AX, imm16 spans IP ffff -> 0000
+        h.bus.write8(0x1100f, 0x34);
+        h.bus.write8(0x11010, 0xff);
+        h.bus.write8(0x1010, 0x12);
+        h.cpu.step();
+        CHECK_EQ(h.cpu.last_exception_vector(), -1);
+        CHECK_EQ(h.r(0), 0x1234u);
+        CHECK_EQ(h.eip(), 1u);
+    }
+}
+
+TEST(audit_pii_fetch_applies_a20_and_remapped_mmio_byte_cycles) {
+    CpuHarness h;
+    constexpr u32 code = 0x101000;
+    h.set_eip(code);
+    h.bus.write8(code, 0xb8);
+    h.bus.write32(code + 1, 0x12345678);
+    h.bus.write8(0x1000, 0xb8);
+    h.bus.write32(0x1001, 0x87654321);
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 0x12345678u);
+    h.cpu.drive_a20m(true);
+    h.state().eip = code;
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 0x87654321u);
+
+    struct CodeDevice : MemoryDevice {
+        Bus& bus;
+        Cpu& cpu;
+        std::vector<u32> offsets;
+        CodeDevice(Bus& b, Cpu& c) : bus(b), cpu(c) {}
+        u8 read8(u32 offset) override {
+            constexpr u8 bytes[]{0xb8, 0x0d, 0xf0, 0xfe, 0xca};
+            CHECK(bus.code_fetch());
+            CHECK_EQ(cpu.state().eip, 0x101000u + offset);
+            offsets.push_back(offset);
+            return bytes[offset];
+        }
+        u16 read16(u32) override { CHECK(false); return 0; }
+        u32 read32(u32) override { CHECK(false); return 0; }
+        void write8(u32, u8) override {}
+    } device(h.bus, h.cpu);
+    h.bus.map_mmio(0x1000, 5, &device, "instruction test");
+    h.state().eip = code;
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 0xcafef00du);
+    CHECK((device.offsets == std::vector<u32>{0, 1, 2, 3, 4}));
+    CHECK(!h.bus.code_fetch());
+    h.bus.unmap_device(0x1000, 5, &device);
+    h.state().eip = code;
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 0x87654321u);
+}
+
 TEST(audit_pii_lock_rejects_invalid_forms_before_side_effects) {
     for (auto bytes : {std::initializer_list<u8>{0xf0, 0x90}, {0xf0, 0x01, 0xc8},
                       {0xf0, 0x03, 0x08}, {0xf0, 0x83, 0x38, 0},
