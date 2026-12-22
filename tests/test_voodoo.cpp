@@ -1,12 +1,15 @@
 #include "tests/test.hpp"
 
+#include "machine.hpp"
 #include "voodoo.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <vector>
 
@@ -21,8 +24,8 @@ struct Gpu {
     Voodoo voodoo;
 
     explicit Gpu(Voodoo::TextureLodLayout lod_layout = Voodoo::TextureLodLayout::Sst1,
-                 u32 memory_mb = 4)
-        : voodoo(bus, memory_mb, lod_layout) { reset_state(); }
+                 u32 memory_mb = 4, unsigned threads = Voodoo::max_raster_threads)
+        : voodoo(bus, memory_mb, lod_layout, threads) { reset_state(); }
 
     void reset_state() {
         voodoo.reset();
@@ -1307,4 +1310,192 @@ TEST(voodoo_register_writes_through_bus) {
     g.bus.write32(base + 0x080u, 0);
     g.swap();
     CHECK_EQ(g.pixel(5, 5), 0x00ff0000u);
+}
+
+namespace {
+
+void check_same_frame(const Voodoo& reference, const Voodoo& parallel) {
+    const auto a = reference.frame(), b = parallel.frame();
+    CHECK_EQ(a.width, b.width);
+    CHECK_EQ(a.height, b.height);
+    CHECK_EQ(a.stride, b.stride);
+    CHECK_EQ(a.serial, b.serial);
+    if (a.width == b.width && a.height == b.height && a.stride == b.stride)
+        CHECK(std::equal(a.pixels, a.pixels + a.stride * a.height, b.pixels));
+}
+
+void check_same_counters(const Voodoo& reference, const Voodoo& parallel) {
+    CHECK_EQ(reference.triangles(), parallel.triangles());
+    for (u32 reg = 0x14c; reg <= 0x15c; reg += 4)
+        CHECK_EQ(reference.read_reg(reg), parallel.read_reg(reg));
+}
+
+} // namespace
+
+TEST(voodoo_parallel_preserves_draw_upload_and_lfb_order) {
+    Gpu reference(Voodoo::TextureLodLayout::Sst1, 2, 1);
+    Gpu parallel(Voodoo::TextureLodLayout::Sst1, 2);
+    constexpr u32 texture = 0x800000u;
+    constexpr u32 lfb = 0x400000u;
+    for (Gpu* g : {&reference, &parallel}) {
+        g->clear_depth();
+        g->fbz(0x4630u); // RGB/Z writes, back buffer, depth less.
+        g->voodoo.write_reg(0x114, 1u << 6); // Read the back buffer.
+        setup_texture(*g, 10u << 8);
+        g->set_st(0.5f, 0.5f);
+        g->voodoo.write32(texture, 0xf800f800u);
+        g->triangle(0, 0, 100, 0, 0, 100, 0xffffff, 255, 200);
+        g->voodoo.write32(texture, 0x001f001fu); // Reuse the exact same texels.
+        g->triangle(0, 0, 40, 0, 0, 40, 0xffffff, 255, 100);
+        CHECK_EQ(g->voodoo.read32(texture), 0x001f001fu);
+        CHECK_EQ(g->voodoo.read32(lfb + 2 * (5 * 640 + 5)), 0x001f001fu);
+        CHECK_EQ(g->voodoo.read16(lfb + 2 * (5 * 640 + 60)), 0xf800u);
+        g->voodoo.write_reg(0x114, (1u << 6) | (1u << 4)); // LFB writes to back.
+        g->voodoo.write16(lfb + 2 * (5 * 640 + 5), 0x07e0u);
+
+        setup_texture(*g, 5u << 8);
+        g->voodoo.write32(texture, 0);
+        g->voodoo.write_reg(0x334, 0x80ffffffu); // Palette entry 0.
+        g->triangle(128, 0, 200, 0, 128, 64, 0xffffff, 255, 160);
+        g->voodoo.write_reg(0x334, 0x80ff00ffu);
+        g->triangle(128, 0, 160, 0, 128, 64, 0xffffff, 255, 150);
+        g->swap();
+        CHECK_EQ(g->pixel(5, 5), 0x00ff00u);
+        CHECK_EQ(g->pixel(130, 8), 0xff00ffu);
+        CHECK_EQ(g->pixel(180, 8), 0xffffffu);
+    }
+
+    check_same_frame(reference.voodoo, parallel.voodoo);
+    check_same_counters(reference.voodoo, parallel.voodoo);
+    CHECK_EQ(reference.voodoo.raster_stats().batches, 0u);
+    CHECK_EQ(parallel.voodoo.raster_stats().threads, Voodoo::max_raster_threads);
+    CHECK(parallel.voodoo.raster_stats().worker_pixels > 0);
+}
+
+TEST(voodoo_parallel_bounded_batches_and_order_sensitive_fallbacks) {
+    Gpu reference(Voodoo::TextureLodLayout::Sst1, 2, 1);
+    Gpu parallel(Voodoo::TextureLodLayout::Sst1, 2);
+    for (Gpu* g : {&reference, &parallel}) {
+        // Overlapping triangles and uploads exceed a single command batch.
+        setup_texture(*g, 10u << 8);
+        g->set_st(0.5f, 0.5f);
+        for (unsigned n = 0; n < 1100; ++n) {
+            g->voodoo.write32(0x800000u, n * 0x10001u);
+            const int x = int(n % 67);
+            g->triangle(float(x), 0, float(x + 7), 0, float(x), 12, 0);
+        }
+        g->swap();
+    }
+    check_same_frame(reference.voodoo, parallel.voodoo);
+    check_same_counters(reference.voodoo, parallel.voodoo);
+    const auto stats = parallel.voodoo.raster_stats();
+    CHECK(stats.batches > 1);
+    CHECK(stats.batches < 20); // No per-triangle or per-upload wakes.
+    CHECK(stats.worker_pixels > 0);
+
+    for (Gpu* g : {&reference, &parallel}) {
+        g->voodoo.write_reg(0x120, 1u);
+        g->voodoo.write_reg(0x104, 0);
+        g->triangle(0, 0, 70, 0, 0, 70, 0x884400);
+        g->voodoo.write_reg(0x218, 1u << 11); // Physical planes intersect.
+        g->fbz(0x47f4u); // Also enable rotating stipple and depth writes.
+        g->voodoo.write_reg(0x140, 0x2afed6dbu);
+        g->triangle(0, 0, 29, 0, 0, 31, 0x66ff99, 255, 128);
+        CHECK(g->voodoo.read_reg(0x140) != 0x2afed6dbu);
+        g->fbz(0x47f0u); // Aliasing alone still needs serial raster order.
+        g->triangle(0, 0, 60, 0, 0, 64, 0x991122, 255, 32);
+        g->voodoo.write_reg(0x218, 0);
+        g->fbz(0x4200u);
+        g->triangle(18, 14, 65, 20, 14, 53, 0x442266);
+        g->voodoo.tick(4'000'000);
+        g->swap();
+    }
+    check_same_frame(reference.voodoo, parallel.voodoo);
+    check_same_counters(reference.voodoo, parallel.voodoo);
+    CHECK_EQ(reference.voodoo.read_reg(0x140), parallel.voodoo.read_reg(0x140));
+    CHECK_EQ(parallel.voodoo.raster_stats().serial_fallbacks, 2u);
+    CHECK(parallel.voodoo.raster_stats().worker_pixels > stats.worker_pixels);
+
+    for (Gpu* g : {&reference, &parallel}) {
+        g->triangle(0, 0, 60, 0, 0, 64, 0xff00ff);
+        g->reset_state();
+        g->swap();
+        CHECK_EQ(g->pixel(6, 8), 0u);
+        CHECK_EQ(g->voodoo.raster_stats().worker_pixels, 0u);
+    }
+    check_same_frame(reference.voodoo, parallel.voodoo);
+    check_same_counters(reference.voodoo, parallel.voodoo);
+}
+
+TEST(voodoo_parallel_rotating_stipple_on_disjoint_buffers) {
+    Gpu reference(Voodoo::TextureLodLayout::Sst1, 4, 1);
+    Gpu parallel(Voodoo::TextureLodLayout::Sst1, 4, 4);
+    for (Gpu* g : {&reference, &parallel}) {
+        // Keep the default, non-overlapping color and depth planes. Only the
+        // middle triangle depends on the previous pixel's stipple position.
+        g->triangle(0, 0, 70, 0, 0, 70, 0x884400);
+        g->fbz(0x4204u);
+        g->voodoo.write_reg(0x140, 0x2afed6dbu);
+        g->triangle(0, 0, 29, 0, 0, 31, 0x66ff99);
+        CHECK(g->voodoo.read_reg(0x140) != 0x2afed6dbu);
+        g->fbz(0x4200u);
+        g->triangle(18, 14, 65, 20, 14, 53, 0x442266);
+        g->swap();
+    }
+    check_same_frame(reference.voodoo, parallel.voodoo);
+    check_same_counters(reference.voodoo, parallel.voodoo);
+    CHECK_EQ(reference.voodoo.read_reg(0x140), parallel.voodoo.read_reg(0x140));
+    CHECK_EQ(parallel.voodoo.raster_stats().serial_fallbacks, 1u);
+    CHECK(parallel.voodoo.raster_stats().worker_pixels > 0);
+}
+
+TEST(voodoo_parallel_save_and_load_pending_commands) {
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    struct Files {
+        fs::path directory;
+        ~Files() { std::error_code ec; fs::remove_all(directory, ec); }
+    } files{fs::path("temp") / std::format("voodoo-parallel-state-{}", stamp)};
+    fs::create_directories(files.directory);
+    const auto bios = (files.directory / "bios.bin").string();
+    const auto snapshot = (files.directory / "state.obx").string();
+    write_file(bios, std::vector<u8>(0x10000, 0xff));
+    SystemConfig cfg;
+    cfg.firmware.bios_path = bios;
+    cfg.memory.size_mb = 16;
+    cfg.video.voodoo_memory_mb = 2;
+    cfg.audio.enabled = false;
+    cfg.cmos_image_enabled = false;
+    Machine source(cfg);
+
+    auto& v = *source.voodoo();
+    v.write_reg(0x210, 0);
+    v.write_reg(0x110, 1u << 9);
+    v.write_reg(0x300, 10u << 8);
+    v.write_reg(0x104, (1u << 27) | 1u);
+    v.write_reg(0x010, Gpu::fixed16(64));
+    v.write_reg(0x01c, Gpu::fixed16(64));
+    v.write_reg(0x034, Gpu::fixed18(0.5f));
+    v.write_reg(0x038, Gpu::fixed18(0.5f));
+    v.write32(0x800000, 0x07e007e0u);
+    v.write_reg(0x080, 0);
+    v.write32(0x800000, 0xf800f800u);
+
+    // Save without a read, swap, or tick to make the preceding draws visible.
+    source.save_state(snapshot);
+    CHECK(v.raster_stats().worker_pixels > 0);
+    // Worker copies now differ from the saved red TMU and green framebuffer.
+    // Queue another draw to exercise the load barrier as well.
+    v.write32(0x800000, 0x001f001fu);
+    v.write_reg(0x080, 0);
+    CHECK_EQ(v.read32(0x800000), 0x001f001fu);
+    source.load_state(snapshot);
+    CHECK_EQ(v.read32(0x800000), 0xf800f800u);
+    CHECK_EQ(v.read32(0x400000u + 2 * (10 * 640 + 10)), 0x07e007e0u);
+    CHECK_EQ(v.triangles(), 1u);
+    CHECK(v.read_reg(0x15c) > 0);
+    CHECK_EQ(v.raster_stats().worker_pixels, 0u);
+    v.write_reg(0x080, 0); // The restored texture must reach the workers.
+    CHECK_EQ(v.read32(0x400000u + 2 * (10 * 640 + 10)), 0xf800f800u);
+    CHECK(v.raster_stats().worker_pixels > 0);
 }

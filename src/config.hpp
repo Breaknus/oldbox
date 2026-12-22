@@ -14,6 +14,7 @@ struct VideoConfig {
     u32 s3_memory_mb = 4;
     u32 voodoo_memory_mb = 4;
     bool voodoo_enabled = true;
+    unsigned voodoo_threads = 4;
 };
 
 struct AudioConfig {
@@ -59,6 +60,7 @@ struct SystemConfig {
     // default (48 MHz for the 233, 64 MHz for the 333).  Slower hosts can use
     // --sched 32/48 to restore the old conservative clocks.
     u32 sched_mhz = 0;
+    bool no_jit = false;
     MemoryConfig memory;
     VideoConfig video;
     AudioConfig audio;

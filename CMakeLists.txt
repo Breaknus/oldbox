@@ -35,6 +35,8 @@ function(oldbox_warnings target)
     endif()
 endfunction()
 
+find_package(Threads REQUIRED)
+
 add_library(oldbox_core STATIC
     src/common.cpp
     src/config.cpp
@@ -43,6 +45,7 @@ add_library(oldbox_core STATIC
     src/flash.cpp
     src/pci.cpp
     src/cpu.cpp
+    src/cpu_jit.cpp
     src/cpu_0f.cpp
     src/cpu_x87.cpp
     src/cpu_system.cpp
@@ -83,6 +86,7 @@ target_include_directories(oldbox_core SYSTEM PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann)
+target_link_libraries(oldbox_core PRIVATE Threads::Threads)
 target_compile_definitions(oldbox_core PUBLIC OLDBOX_VERSION="${PROJECT_VERSION}")
 oldbox_warnings(oldbox_core)
 
@@ -222,7 +226,7 @@ oldbox_warnings(oldbox_scans)
 
 if(OLDBOX_BUILD_TESTS)
     enable_testing()
-    add_executable(oldbox_tests tests/test_main.cpp tests/test_cpu_z86_fuzz.cpp tests/test_cpu.cpp tests/test_cpu_audit.cpp tests/test_cpu_instructions.cpp tests/test_cpu_modes.cpp tests/test_cpu_system.cpp tests/test_cpu_pins.cpp tests/test_cpu_fpu.cpp tests/test_io.cpp tests/test_trace.cpp tests/test_voodoo.cpp
+    add_executable(oldbox_tests tests/test_main.cpp tests/test_cpu_z86_fuzz.cpp tests/test_cpu.cpp tests/test_cpu_audit.cpp tests/test_cpu_instructions.cpp tests/test_cpu_modes.cpp tests/test_cpu_system.cpp tests/test_cpu_pins.cpp tests/test_cpu_fpu.cpp tests/test_cpu_jit.cpp tests/test_io.cpp tests/test_trace.cpp tests/test_voodoo.cpp
         tests/test_s3.cpp tests/test_audio.cpp tests/test_audio_config.cpp tests/test_opl_timing.cpp tests/test_opl_envelope.cpp tests/test_storage.cpp tests/test_devices.cpp
         tests/test_chipset.cpp
         tests/test_keyboard.cpp tests/test_machine.cpp tests/test_console.cpp tests/test_perf.cpp tests/test_sdl_frame_loop.cpp
