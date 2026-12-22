@@ -611,6 +611,7 @@ bool Cpu::try_jit_block(u64 deadline, u64 instruction_limit) {
             !(state_.seg[unsigned(SegReg::cs)].flags & 0x40)) return false;
         jit_.reset(new (std::nothrow) CpuJit());
         if (!jit_ || !jit_->available()) {
+            jit_.reset();
             jit_enabled_ = false;
             return false;
         }
