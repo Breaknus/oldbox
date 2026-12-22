@@ -432,6 +432,16 @@ u8 Cpu::fetch8() {
 }
 
 template<u32 Size>
+const u8* Cpu::lookup_code_ram(u32 off, u32 limit) const {
+    if (off > limit || limit - off < Size - 1) return nullptr;
+    const u32 linear = state_.seg[unsigned(SegReg::cs)].base + off;
+    if ((linear & 0xfffu) > 0x1000u - Size) return nullptr;
+    u32 phys;
+    if (!lookup_fetch_address(linear, phys)) return nullptr;
+    return bus_.code_ram<Size>(phys);
+}
+
+template<u32 Size>
 const u8* Cpu::try_fetch_ram() {
     const bool protected_mode = state_.mode == CpuMode::protected_mode;
     const auto& cs = state_.seg[unsigned(SegReg::cs)];
@@ -440,12 +450,8 @@ const u8* Cpu::try_fetch_ram() {
     const u32 limit = protected_mode ? cs.limit : mask;
     // A wide read may only cover bytes that fetch8() could read in sequence.
     // Leave faults and any IP wrap within the operand to the byte path.
-    if (instruction_bytes_ > 15 - Size || off > limit || limit - off < Size - 1) return nullptr;
-    const u32 linear = cs.base + off;
-    if ((linear & 0xfffu) > 0x1000u - Size) return nullptr;
-    u32 phys;
-    if (!lookup_fetch_address(linear, phys)) return nullptr;
-    const auto* ram = bus_.code_ram<Size>(phys);
+    if (instruction_bytes_ > 15 - Size) return nullptr;
+    const auto* ram = lookup_code_ram<Size>(off, limit);
     if (!ram) return nullptr;
     instruction_bytes_ += Size;
     state_.eip = (state_.eip & ~mask) | ((off + Size) & mask);
@@ -600,15 +606,19 @@ ModRm Cpu::decode_modrm_raw(int operand_size, bool check_limit) {
             else if (m.mod == 2) off += fetch32();
         }
     }
-    m.segment = seg_override_.value_or(default_seg);
     m.offset = off;
-    const auto& seg = state_.seg[unsigned(m.segment)];
-    m.linear = seg.base + off;
+    resolve_modrm_segment(m, seg_override_.value_or(default_seg), check_limit);
+    return m;
+}
+
+void Cpu::resolve_modrm_segment(ModRm& m, SegReg segment, bool check_limit) {
+    m.segment = segment;
+    const auto& seg = state_.seg[unsigned(segment)];
+    m.linear = seg.base + m.offset;
     if (check_limit && state_.mode == CpuMode::protected_mode &&
-        segment_limit_fault(seg, off, u32(operand_size))) {
+        segment_limit_fault(seg, m.offset, u32(m.size))) {
         exception_gp(seg.selector & ~3u);
     }
-    return m;
 }
 
 ModRm Cpu::decode_modrm(int operand_size, bool check_limit) {
@@ -1727,9 +1737,8 @@ void Cpu::step() {
         }
     } else {
         bool completed = false;
-        save_restart_image();
         try {
-            execute_one();
+            execute_instruction();
             completed = true;
         } catch (const CpuException& e) {
             // A fault is precise: the instruction has changed no register, so
@@ -1801,8 +1810,176 @@ void Cpu::run_cycles(u64 cycles) {
     while (state_.cycles < end && !state_.shutdown) step();
 }
 
+Cpu::DecodedInstruction Cpu::decode_ram_instruction(const u8* code) {
+    DecodedInstruction decoded;
+    const u8 op = code[0];
+    decoded.opcode = op;
+    decoded.size = (op & 1) ? 4 : 1;
+    decoded.mod = 3;
+    if (op < 0x40 && (op & 7) < 4) decoded.op = DecodedOp::alu;
+    else if (op == 0x84 || op == 0x85) decoded.op = DecodedOp::test;
+    else if (op == 0x88 || op == 0x89) decoded.op = DecodedOp::store;
+    else if (op == 0x8a || op == 0x8b) decoded.op = DecodedOp::load;
+    else if (op == 0x8d) decoded.op = DecodedOp::lea;
+    else if (op >= 0x70 && op <= 0x7f) {
+        decoded.op = DecodedOp::jcc;
+        decoded.literal = u32(i32(i8(code[1])));
+        decoded.length = 2;
+        return decoded;
+    } else if (op >= 0xb0 && op <= 0xbf) {
+        decoded.op = DecodedOp::mov_imm;
+        decoded.size = (op & 8) ? 4 : 1;
+        decoded.reg = op & 7;
+        decoded.literal = decoded.size == 4 ? le32(code + 1) : code[1];
+        decoded.length = 1 + decoded.size;
+        return decoded;
+    } else if (op >= 0x40 && op <= 0x4f) {
+        decoded.op = DecodedOp::incdec;
+        decoded.reg = op & 7;
+        decoded.length = 1;
+        return decoded;
+    } else {
+        decoded.length = 1;
+        return decoded;
+    }
+
+    const u8 raw = code[1];
+    decoded.mod = raw >> 6;
+    decoded.reg = (raw >> 3) & 7;
+    decoded.rm = raw & 7;
+    u32 next = 2;
+    if (decoded.mod != 3) {
+        decoded.base = decoded.rm;
+        if (decoded.rm == 4) {
+            const u8 sib = code[next++];
+            decoded.base = sib & 7;
+            decoded.index = (sib >> 3) & 7;
+            decoded.scale = sib >> 6;
+        }
+        const bool no_base = decoded.mod == 0 && decoded.base == 5;
+        if (no_base || decoded.mod == 2) {
+            decoded.literal = le32(code + next);
+            next += 4;
+        } else if (decoded.mod == 1) {
+            decoded.literal = u32(i32(i8(code[next++])));
+        }
+        if (no_base) decoded.base = 8;
+        if (decoded.base == 4 || decoded.base == 5) decoded.segment = u8(SegReg::ss);
+    }
+    decoded.length = u8(next);
+    return decoded;
+}
+
+void Cpu::execute_instruction() {
+    // First byte of a CS32 instruction. No prefixes or observable bus cycles
+    // have been consumed. The probe never walks a page table or touches a device.
+    const u32 ip = state_.eip;
+    const u8* code = opsize32_ ? lookup_code_ram<8>(ip, state_.seg[1].limit) : nullptr;
+    if (!code) [[unlikely]] {
+        save_restart_image();
+        execute_one();
+        return;
+    }
+
+    auto& entry = decode_cache_[(ip ^ (ip >> 12)) & (decode_cache_.size() - 1)];
+    const u64 live = u64(le32(code)) | (u64(le32(code + 4)) << 32);
+    const bool hit = (live & entry.byte_mask) == entry.encoding;
+    if (!hit) [[unlikely]] {
+        entry = decode_ram_instruction(code);
+        entry.byte_mask = ~u64(0) >> (8 * (8 - entry.length));
+        entry.encoding = live & entry.byte_mask;
+    }
+
+    if (entry.op == DecodedOp::ordinary) {
+        save_restart_image();
+        ++state_.eip;
+        ++instruction_bytes_;
+        execute_opcode(entry.opcode);
+        return;
+    }
+    decode_cache_hits_ += hit;
+    // Guarded register/branch forms cannot access devices or raise a fault;
+    // every possible fault on a decoded form still takes a restart image.
+    if (entry.mod != 3 || entry.op == DecodedOp::lea) save_restart_image();
+    state_.eip = ip + entry.length;
+    instruction_bytes_ = entry.length;
+    last_opcode_ = entry.opcode;
+    cycles_ += 2;
+    execute_decoded(entry);
+}
+
+void Cpu::execute_decoded(const DecodedInstruction& entry) {
+    const auto op = entry.op;
+    const int size = entry.size;
+    if (op == DecodedOp::jcc) {
+        if (cond(entry.opcode & 15)) state_.eip += entry.literal;
+        return;
+    }
+    if (op == DecodedOp::mov_imm) {
+        write_reg_index(entry.reg, entry.literal, size);
+        return;
+    }
+    if (op == DecodedOp::incdec) {
+        const bool increment = (entry.opcode & 8) == 0;
+        const u32 a = state_.gpr[entry.reg];
+        const u32 r = increment ? a + 1 : a - 1;
+        set_incdec(a, r, 4, increment);
+        state_.gpr[entry.reg] = r;
+        return;
+    }
+
+    ModRm m;
+    m.reg_field = entry.reg;
+    m.rm = entry.rm;
+    m.size = size;
+    m.is_register = entry.mod == 3;
+    if (!m.is_register) {
+        m.offset = entry.literal;
+        if (entry.base < 8) m.offset += state_.gpr[entry.base];
+        if (entry.index != 4) m.offset += state_.gpr[entry.index] << entry.scale;
+        resolve_modrm_segment(m, SegReg(entry.segment), op != DecodedOp::lea);
+    }
+    switch (op) {
+    case DecodedOp::alu: execute_alu_modrm(entry.opcode, size, m); break;
+    case DecodedOp::test: set_logic(read_rm(m, size) & read_reg_field(m, size), size); break;
+    case DecodedOp::store: write_rm(m, read_reg_field(m, size), size); break;
+    case DecodedOp::load: write_reg_field(m, read_rm(m, size), size); break;
+    case DecodedOp::lea:
+        if (m.is_register) raise_exception(6);
+        write_reg_field(m, m.offset, size);
+        break;
+    default: break;
+    }
+}
+
 void Cpu::execute_one() {
-    const u8 op = fetch8();
+    execute_opcode(fetch8());
+}
+
+void Cpu::execute_alu_modrm(u8 op, int size, const ModRm& m) {
+    const int kind = op >> 3;
+    const bool rm_dest = (op & 2) == 0;
+    u32 a, b;
+    if (rm_dest) { a = read_rm(m, size); b = read_reg_field(m, size); }
+    else { a = read_reg_field(m, size); b = read_rm(m, size); }
+    u32 r = 0;
+    switch (kind) {
+    case 0: r = a + b; set_add(a, b, r, size); break;
+    case 1: r = a | b; set_logic(r, size); break;
+    case 2: { const u32 c = get_flag(CF) ? 1u : 0u; r = a + b + c; set_add(a, b, r, size, c); } break;
+    case 3: { const u32 c = get_flag(CF) ? 1u : 0u; r = a - b - c; set_sub(a, b, r, size, c); } break;
+    case 4: r = a & b; set_logic(r, size); break;
+    case 5: r = a - b; set_sub(a, b, r, size); break;
+    case 6: r = a ^ b; set_logic(r, size); break;
+    case 7: r = a - b; set_sub(a, b, r, size); break;
+    }
+    if (kind != 7) {
+        if (rm_dest) write_rm(m, r, size);
+        else write_reg_field(m, r, size);
+    }
+}
+
+void Cpu::execute_opcode(u8 op) {
     last_opcode_ = op;
     cycles_ += 2;
     if (lock_) {
@@ -1844,28 +2021,8 @@ void Cpu::execute_one() {
     case 0x30: case 0x31: case 0x32: case 0x33:
     case 0x38: case 0x39: case 0x3a: case 0x3b:
     {
-        const int kind = op >> 3;
         const int size = (op & 1) ? opsize() : 1;
-        const bool rm_dest = (op & 2) == 0;
-        const ModRm m = decode_modrm(size);
-        u32 a, b;
-        if (rm_dest) { a = read_rm(m, size); b = read_reg_field(m, size); }
-        else { a = read_reg_field(m, size); b = read_rm(m, size); }
-        u32 r = 0;
-        switch (kind) {
-        case 0: r = a + b; set_add(a, b, r, size); break;
-        case 1: r = a | b; set_logic(r, size); break;
-        case 2: { const u32 c = get_flag(CF) ? 1u : 0u; r = a + b + c; set_add(a, b, r, size, c); } break;
-        case 3: { const u32 c = get_flag(CF) ? 1u : 0u; r = a - b - c; set_sub(a, b, r, size, c); } break;
-        case 4: r = a & b; set_logic(r, size); break;
-        case 5: r = a - b; set_sub(a, b, r, size); break;
-        case 6: r = a ^ b; set_logic(r, size); break;
-        case 7: r = a - b; set_sub(a, b, r, size); break;
-        }
-        if (kind != 7) {
-            if (rm_dest) write_rm(m, r, size);
-            else write_reg_field(m, r, size);
-        }
+        execute_alu_modrm(op, size, decode_modrm(size));
         break;
     }
     case 0x04: case 0x05: case 0x0c: case 0x0d:

@@ -950,6 +950,201 @@ TEST(audit_pii_fetch_checks_privilege_on_a_warm_tlb_entry) {
     CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1000u);
 }
 
+TEST(audit_pii_decode_cache_reuses_static_fields_and_checks_live_bytes) {
+    CpuHarness h;
+    h.bytes({0x8b, 0x44, 0x8c, 0xfc}); // MOV EAX,[ESP+ECX*4-4]
+    h.state().seg[2].base = 0x8000;
+    h.set_r(4, 0x1000);
+    h.set_r(1, 2);
+    h.bus.write32(0x9004, 0x12345678);
+    h.bus.write32(0x9008, 0x22345678);
+    h.bus.write32(0x900c, 0x32345678);
+    auto run = [&](u32 value, u64 hits) {
+        const auto cycles = h.state().cycles;
+        h.state().eip = 0x1000;
+        h.cpu.step();
+        CHECK_EQ(h.r(0), value);
+        CHECK_EQ(h.eip(), 0x1004u);
+        CHECK_EQ(h.state().cycles - cycles, 2u);
+        CHECK_EQ(h.cpu.decode_cache_hits(), hits);
+    };
+    run(0x12345678, 0);
+    h.set_r(1, 3);
+    run(0x22345678, 1);
+    h.bus.write8_raw(0x1003, 0); // bus-master mutation of the displacement
+    run(0x32345678, 1);
+    h.bus.write8(0x1004, 0x90); // adjacent instruction does not affect the entry
+    run(0x32345678, 2);
+
+    h.bus.ram_data()[0x1002] = 0x4c; // new SIB scale through direct RAM access
+    h.set_r(1, 4);
+    run(0x22345678, 2);
+    run(0x22345678, 3);
+    h.state().seg[2].base = 0x9000;
+    h.bus.write32(0xa008, 0x42345678);
+    run(0x42345678, 4);
+
+    h.bus.write8(0x1000, 0x8d); // LEA, same addressing bytes
+    run(0x1008, 4);
+    run(0x1008, 5);
+}
+
+TEST(audit_pii_decode_cache_preserves_fetch_faults_and_remaps) {
+    CpuHarness h;
+    install_idt(h, {13, 14});
+    h.state().cr0 |= 0x80000000u;
+    h.state().cr3 = 0x10000;
+    constexpr u32 code_pte = 0x11004;
+    h.bus.write32(0x10000, 0x11003);
+    h.bus.write32(0x11000, 0x00003); // IDT and GDT
+    h.bus.write32(code_pte, 0x20003);
+    h.bus.write32(0x1100c, 0x03003); // handler
+    h.bus.write32(0x1101c, 0x07003); // exception stack
+    h.bus.write8(0x3000, 0xcf); // IRETD
+    h.bus.write16(0x20000, 0xc38b); // MOV EAX,EBX
+    h.bus.write16(0x21000, 0xc18b); // MOV EAX,ECX
+    h.set_r(3, 42);
+    h.set_r(1, 17);
+    h.cpu.step(); // fill the fetch TLB
+    h.state().eip = 0x1000;
+    h.cpu.step(); // store the static decode
+    h.state().eip = 0x1000;
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 42u);
+    CHECK_EQ(h.cpu.decode_cache_hits(), 1u);
+
+    h.bus.write32(code_pte, 0x21003);
+    h.cpu.invalidate_tlb_page(0x1000);
+    h.state().eip = 0x1000;
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 17u);
+    CHECK_EQ(h.cpu.decode_cache_hits(), 1u);
+    CHECK_EQ(h.bus.read32(code_pte), 0x21023u);
+    h.state().eip = 0x1000;
+    h.cpu.step(); // warm the entry for the new mapping
+    h.state().eip = 0x1000;
+    h.cpu.step();
+    CHECK_EQ(h.cpu.decode_cache_hits(), 2u);
+    const auto hits = h.cpu.decode_cache_hits();
+
+    h.state().seg[1].limit = 0x1000;
+    h.state().eip = 0x1000;
+    h.cpu.step();
+    CHECK_EQ(h.cpu.last_exception_vector(), 13);
+    CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1000u);
+    CHECK_EQ(h.cpu.decode_cache_hits(), hits);
+    h.set_r(4, h.r(4) + 4);
+    h.cpu.step();
+    CHECK_EQ(h.eip(), 0x1000u);
+
+    h.bus.write32(code_pte, 0);
+    h.cpu.invalidate_tlb_page(0x1000);
+    h.cpu.step();
+    CHECK_EQ(h.cpu.last_exception_vector(), 14);
+    CHECK_EQ(h.state().cr2, 0x1000u);
+    CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1000u);
+    CHECK_EQ(h.cpu.decode_cache_hits(), hits);
+}
+
+TEST(audit_pii_decode_cache_observes_a20_and_replaced_code_mappings) {
+    CpuHarness h;
+    constexpr u32 code = 0x101000;
+    h.bus.write16(code, 0xc38b); // MOV EAX,EBX
+    h.bus.write16(0x1000, 0xc18b); // MOV EAX,ECX
+    h.set_r(3, 42);
+    h.set_r(1, 17);
+    h.set_r(2, 23);
+    auto run = [&](u32 expected, u64 hits) {
+        h.state().eip = code;
+        h.cpu.step();
+        CHECK_EQ(h.r(0), expected);
+        CHECK_EQ(h.eip(), code + 2);
+        CHECK_EQ(h.cpu.decode_cache_hits(), hits);
+    };
+    run(42, 0);
+    run(42, 1);
+    h.cpu.drive_a20m(true);
+    run(17, 1);
+    run(17, 2);
+
+    struct CodeDevice : MemoryDevice {
+        Bus& bus;
+        Cpu& cpu;
+        std::vector<u32> offsets;
+        CodeDevice(Bus& b, Cpu& c) : bus(b), cpu(c) {}
+        u8 read8(u32 offset) override {
+            CHECK(bus.code_fetch());
+            CHECK_EQ(cpu.state().eip, code + offset);
+            offsets.push_back(offset);
+            return offset == 0 ? 0x8b : 0xc2; // MOV EAX,EDX
+        }
+        u16 read16(u32) override { CHECK(false); return 0; }
+        u32 read32(u32) override { CHECK(false); return 0; }
+        void write8(u32, u8) override {}
+    } device(h.bus, h.cpu);
+    h.bus.map_mmio(0x1000, 2, &device, "instruction test");
+    run(23, 2);
+    CHECK((device.offsets == std::vector<u32>{0, 1}));
+    CHECK(!h.bus.code_fetch());
+    h.bus.unmap_device(0x1000, 2, &device);
+    run(17, 3);
+
+    h.state().seg[1].flags &= ~0x40u; // same bytes in a 16-bit code segment
+    h.set_r(0, 0x76540000);
+    run(0x76540011, 3);
+}
+
+TEST(audit_pii_decode_cache_immediates_and_branches_use_current_state) {
+    CpuHarness h;
+    // MOV EAX,7fffffffh; INC EAX; JO +2
+    h.bytes({0xb8, 0xff, 0xff, 0xff, 0x7f, 0x40, 0x70, 0x02});
+    std::vector<std::pair<u32, u16>> trace;
+    h.cpu.set_trace([&](const CpuState& state, u16 op) { trace.emplace_back(state.eip, op); });
+    h.cpu.set_flag(CF, true);
+    auto run = [&](u32 eax, u32 end, u64 hits) {
+        trace.clear();
+        const auto cycles = h.state().cycles;
+        h.state().eip = 0x1000;
+        h.run(3);
+        CHECK_EQ(h.r(0), eax);
+        CHECK_EQ(h.eip(), end);
+        CHECK_EQ(h.state().cycles - cycles, 6u);
+        CHECK_EQ(h.cpu.decode_cache_hits(), hits);
+        CHECK(h.cpu.get_flag(CF)); // INC does not change CF
+        CHECK((trace == std::vector<std::pair<u32, u16>>{
+            {0x1000, 0xb8}, {0x1005, 0x40}, {0x1006, 0x70}
+        }));
+    };
+    run(0x80000000, 0x100a, 0);
+    run(0x80000000, 0x100a, 3);
+    h.bus.write32_raw(0x1001, 0);
+    run(1, 0x1008, 5);
+}
+
+TEST(audit_pii_decode_cache_restores_flags_on_cached_write_fault) {
+    CpuHarness h;
+    install_idt(h, {13});
+    h.bytes({0x01, 0x08}); // ADD [EAX],ECX
+    h.set_r(0, 0x4000);
+    h.set_r(1, 1);
+    h.bus.write32(0x4000, 0xffffffffu);
+    h.cpu.step();
+    CHECK_EQ(h.bus.read32(0x4000), 0u);
+    CHECK_EQ(h.cpu.decode_cache_hits(), 0u);
+
+    h.state().eflags = 2;
+    h.state().eip = 0x1000;
+    h.state().seg[3].access &= ~0x02u; // DS stays readable
+    h.bus.write32(0x4000, 0xffffffffu);
+    h.cpu.step();
+    CHECK_EQ(h.cpu.decode_cache_hits(), 1u);
+    CHECK_EQ(h.cpu.last_exception_vector(), 13);
+    CHECK_EQ(h.cpu.last_opcode(), 0x01u);
+    CHECK_EQ(h.bus.read32(0x4000), 0xffffffffu);
+    CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1000u);
+    CHECK_EQ(h.bus.read32(h.r(4) + 12), 2u);
+}
+
 TEST(audit_pii_fetch_page_split_fault_priority_and_restart) {
     for (bool limit_fault : {false, true}) {
         CpuHarness h;
