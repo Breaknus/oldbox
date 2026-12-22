@@ -85,7 +85,8 @@ public:
     }
 
     static void save(const Machine& m, StateWriter& w) {
-        w.pod<u32>(2); // section version
+        // Version 3 carries the new Voodoo section. Keep v2 when it is absent.
+        w.pod<u32>(m.voodoo_ ? 3 : 2);
         save_machine(m, w);
         save_cpu(m.cpu_, w);
         save_bus(m.bus_, w);
@@ -119,7 +120,7 @@ public:
 
     static void load(Machine& m, StateReader& r) {
         const u32 ver = [&] { u32 v = 0; r.pod(v); return v; }();
-        if (ver != 2) throw Error("unsupported save-state section version");
+        if (ver != 2 && ver != 3) throw Error("unsupported save-state section version");
         load_machine(m, r);
 #ifdef OLDBOX_WITH_Z86
         load_cpu(m, r);
@@ -140,7 +141,7 @@ public:
         load_s3(m.s3_, r);
         if (const u8 has = [&] { u8 v = 0; r.pod(v); return v; }()) {
             if (!m.voodoo_) throw Error("save state has Voodoo data but Voodoo is disabled");
-            load_voodoo(*m.voodoo_, r);
+            load_voodoo(*m.voodoo_, r, ver == 3);
         }
         load_superio(m.superio_, r);
         load_lm78(m.lm78_, r);
@@ -692,9 +693,11 @@ private:
         w.pod(v.triangles_); w.pod(v.frames_); w.pod(v.tick_acc_);
         w.pod(v.output_enabled_); w.pod(v.passthrough_);
         w.pod(v.width_); w.pod(v.height_); w.pod(v.draw_buffer_); w.pod(v.display_buffer_);
-        w.pod(v.bar_base_);
+        w.array(v.dac_.pll);
+        w.pod(v.dac_.pll_index); w.pod(v.dac_.pll_byte); w.pod(v.dac_.command);
+        w.pod(v.dac_read_latch_);
     }
-    static void load_voodoo(Voodoo& v, StateReader& r) {
+    static void load_voodoo(Voodoo& v, StateReader& r, bool has_dac_state) {
         load_pci_base(v, r);
         r.vec(v.fbi_); r.vec(v.tmu_); r.vec(v.texture_rom_); r.vec(v.output_);
         r.array(v.regs_); r.array(v.fog_table_alpha_); r.array(v.fog_table_delta_);
@@ -705,7 +708,24 @@ private:
         r.pod(v.triangles_); r.pod(v.frames_); r.pod(v.tick_acc_);
         r.pod(v.output_enabled_); r.pod(v.passthrough_);
         r.pod(v.width_); r.pod(v.height_); r.pod(v.draw_buffer_); r.pod(v.display_buffer_);
-        r.pod(v.bar_base_);
+        Voodoo::Ics5342 dac;
+        u8 dac_read_latch = 0;
+        if (has_dac_state) {
+            r.array(dac.pll);
+            r.pod(dac.pll_index); r.pod(dac.pll_byte); r.pod(dac.command);
+            r.pod(dac_read_latch);
+            if (dac.pll_index >= dac.pll.size() || dac.pll_byte > 1 ||
+                (dac.pll_index == Voodoo::Ics5342::pll_control && dac.pll_byte != 0))
+                throw Error("invalid Voodoo save-state PLL position");
+        } else {
+            u32 legacy_bar_base = 0;
+            r.pod(legacy_bar_base); // A host mapping cache in v2, superseded by the PCI BAR.
+        }
+        v.dac_ = dac;
+        v.dac_read_latch_ = dac_read_latch;
+        // bar_base_ still identifies the live mapping. Use the saved BAR even
+        // during a size probe, when reading PCI config returns the size mask.
+        v.on_bar_written(0, v.bar(0), v.bar_size(0));
     }
 
     static void save_s3(const S3Trio64& s, StateWriter& w) {

@@ -2,7 +2,10 @@
 #include "console.hpp"
 #include "machine.hpp"
 #include "state.hpp"
+#include "voodoo.hpp"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <string>
@@ -35,6 +38,31 @@ SystemConfig base_config(const std::string& bios) {
     cfg.video.voodoo_enabled = false;
     return cfg;
 }
+
+struct VoodooStateFiles {
+    const std::string bios = unique_state("voodoo_firmware") + ".bin";
+    const std::string snapshot = unique_state("voodoo");
+
+    VoodooStateFiles() {
+        // These tests never execute the firmware. Supply only the ROM image
+        // required to construct a machine without external BIOS assets.
+        write_file(bios, std::vector<u8>(0x10000, 0xff));
+    }
+
+    ~VoodooStateFiles() {
+        std::error_code ec;
+        std::filesystem::remove(bios, ec);
+        std::filesystem::remove(snapshot, ec);
+    }
+
+    SystemConfig config() const {
+        auto cfg = base_config(bios);
+        cfg.memory.size_mb = 16;
+        cfg.video.voodoo_enabled = true;
+        cfg.video.voodoo_memory_mb = 2;
+        return cfg;
+    }
+};
 
 bool same_cpu(const CpuState& a, const CpuState& b) {
     if (a.eip != b.eip || a.eflags != b.eflags || a.cycles != b.cycles) return false;
@@ -203,4 +231,66 @@ TEST(state_cli_options_parse) {
     const CommandLine cli = parse_command_line(5, argv);
     CHECK_EQ(cli.config.load_state_path, std::string("in.obx"));
     CHECK_EQ(cli.config.save_state_path, std::string("out.obx"));
+}
+
+TEST(state_voodoo_restores_bar_ownership_and_probe) {
+    const VoodooStateFiles files;
+    const auto cfg = files.config();
+    const std::array<u8, 4> peer_rom{0x78, 0x56, 0x34, 0x12};
+    Machine source(cfg);
+    Machine target(cfg);
+    constexpr u32 base = 0xe6000000u;
+    const u32 old_base = target.voodoo()->bar(0);
+    const u32 peer = old_base + 0x1000u;
+    target.bus().map_rom(peer, u32(peer_rom.size()), peer_rom.data(), "peer ROM");
+    source.voodoo()->config_write32(0x10, base);
+    source.voodoo()->config_write32(0x10, 0xffffffffu);
+    source.save_state(files.snapshot);
+
+    for (int i = 0; i < 2; ++i) {
+        target.load_state(files.snapshot);
+        CHECK_EQ(target.voodoo()->config_read32(0x10), 0xff000000u);
+        CHECK_EQ(target.voodoo()->bar(0), base);
+        CHECK_EQ(target.bus().read32(base), source.voodoo()->status());
+        CHECK_EQ(target.bus().read32(old_base), 0xffffffffu);
+        CHECK_EQ(target.bus().read32(peer), 0x12345678u);
+        CHECK_EQ(std::ranges::count_if(target.bus().regions(), [&](const auto& region) {
+            return region.device == target.voodoo();
+        }), 1);
+    }
+
+    source.voodoo()->config_write32(0x10, 0);
+    source.save_state(files.snapshot);
+    target.load_state(files.snapshot);
+    CHECK_EQ(target.voodoo()->config_read32(0x10), 0u);
+    CHECK_EQ(target.bus().read32(base), 0xffffffffu);
+    CHECK_EQ(target.bus().read32(old_base), 0xffffffffu);
+    CHECK_EQ(target.bus().read32(peer), 0x12345678u);
+}
+
+TEST(state_voodoo_resumes_a_live_dac_transfer) {
+    const VoodooStateFiles files;
+    const auto cfg = files.config();
+    Machine source(cfg);
+    const u32 base = source.voodoo()->bar(0);
+    const u32 dac_data = base + 0x22cu;
+    const u32 fbi_init2 = base + 0x218u;
+    source.voodoo()->config_write32(0x40, 5);
+    source.bus().write32(dac_data, 0x6a0u);
+    source.bus().write32(dac_data, 0x401u);
+    source.bus().write32(dac_data, 0x51bu);
+    source.bus().write32(dac_data, 0x532u);
+    source.bus().write32(dac_data, 0x701u);
+    source.bus().write32(dac_data, 0xd00u); // Latch M. Next read should fetch N.
+    source.save_state(files.snapshot);
+
+    Machine target(cfg);
+    target.load_state(files.snapshot);
+    CHECK_EQ(target.bus().read32(fbi_init2) & 0xffu, 0x1bu);
+    target.bus().write32(dac_data, 0xd00u);
+    CHECK_EQ(target.bus().read32(fbi_init2) & 0xffu, 0x32u);
+    target.bus().write32(dac_data, 0xd00u);
+    CHECK_EQ(target.bus().read32(fbi_init2) & 0xffu, 0x2au);
+    target.bus().write32(dac_data, 0xe00u);
+    CHECK_EQ(target.bus().read32(fbi_init2) & 0xffu, 0xa0u);
 }

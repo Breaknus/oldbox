@@ -3,6 +3,7 @@
 #include "voodoo.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -152,6 +153,73 @@ TEST(voodoo_status_and_register_aliasing) {
     CHECK_EQ(g.bus.read8(0xf0000000u + 0x110u), 0u); // byte accesses are illegal
     g.bus.write32(0xf0000000u + 0x800110u, 0xdeadbeefu); // texture window
     CHECK_EQ(g.voodoo.read_reg(0x110), 0x00004202u);
+}
+
+TEST(voodoo_bar_reprogramming_keeps_a_peer_overlay) {
+    Bus bus(16u * 1024u * 1024u);
+    const std::array<u8, 4> peer_rom{0x78, 0x56, 0x34, 0x12};
+    Voodoo v(bus, 2);
+    constexpr u32 first = 0xe6000000u;
+    constexpr u32 second = 0xe7000000u;
+    constexpr u32 peer = first + 0x1000u;
+    v.config_write32(0x10, first);
+    bus.map_rom(peer, u32(peer_rom.size()), peer_rom.data(), "peer ROM");
+    v.config_write32(0x10, second);
+    CHECK_EQ(bus.read32(first), 0xffffffffu);
+    CHECK_EQ(bus.read32(peer), 0x12345678u);
+    CHECK_EQ(bus.read32(second), v.status());
+}
+
+TEST(voodoo_ics5342_pll_stream_and_latch) {
+    Bus bus(16u * 1024u * 1024u);
+    Voodoo v(bus, 2);
+    constexpr u32 base = 0xe6000000u;
+    constexpr u32 dac_data = base + 0x22cu;
+    constexpr u32 fbi_init2 = base + 0x218u;
+    v.config_write32(0x10, base);
+    const auto dac_read = [&](u32 port) {
+        bus.write32(dac_data, 0x800u | (port << 8));
+        return bus.read32(fbi_init2) & 0xffu;
+    };
+
+    v.config_write32(0x40, 1);
+    bus.write32(fbi_init2, 0x80000040u);
+    bus.write32(dac_data, 0x70bu);
+    CHECK_EQ(dac_read(5), 0x40u); // DAC access does not depend on the remap.
+    v.config_write32(0x40, 5);
+    CHECK_EQ(bus.read32(fbi_init2) & 0xffu, 0x79u);
+    CHECK_EQ(bus.read32(fbi_init2) & 0xffu, 0x79u); // Latch read is passive.
+    CHECK_EQ(dac_read(5), 0x2eu);
+
+    bus.write32(dac_data, 0x401u);
+    bus.write32(dac_data, 0x51bu);
+    bus.write32(dac_data, 0x532u);
+    CHECK_EQ(dac_read(7), 2u); // Both address ports use the same cursor.
+    bus.write32(dac_data, 0x701u);
+    CHECK_EQ(dac_read(5), 0x1bu);
+    CHECK_EQ(dac_read(5), 0x32u);
+    CHECK_EQ(dac_read(5), 0x2au); // Auto-increment to the next pair.
+
+    bus.write32(dac_data, 0x4feu); // Only the low nibble selects the PLL register.
+    bus.write32(dac_data, 0x533u);
+    CHECK_EQ(dac_read(4), 0xfu); // PLL control is one byte.
+    bus.write32(dac_data, 0x70eu);
+    CHECK_EQ(dac_read(5), 0x33u);
+    (void)dac_read(5);
+    (void)dac_read(5);
+    CHECK_EQ(dac_read(5), 0x7du); // 0xf consumes two bytes and wraps to 0.
+    bus.write32(dac_data, 0x6a0u);
+    CHECK_EQ(dac_read(6), 0xa0u);
+
+    v.config_write32(0x40, 1);
+    CHECK_EQ(bus.read32(fbi_init2), 0x80000040u);
+    v.reset();
+    v.config_write32(0x40, 5);
+    CHECK_EQ(bus.read32(fbi_init2) & 0xffu, 0u);
+    CHECK_EQ(dac_read(6), 0u);
+    bus.write32(dac_data, 0x701u);
+    CHECK_EQ(dac_read(5), 0x55u);
+    CHECK_EQ(dac_read(5), 0x49u);
 }
 
 TEST(voodoo_solid_triangle_frame_and_swap) {

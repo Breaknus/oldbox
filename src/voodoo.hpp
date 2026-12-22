@@ -53,6 +53,22 @@ private:
     struct Texel {
         u8 r = 0, g = 0, b = 0, a = 255;
     };
+    struct Ics5342 {
+        static constexpr u8 pll_control = 0x0e;
+        // Power-on M/N pairs from the CLK0 and CLK1 frequency tables.
+        std::array<std::array<u8, 2>, 16> pll{{
+            {0x7d, 0x50}, {0x55, 0x49}, {0x2a, 0x43}, {0x77, 0x4a},
+            {0x79, 0x49}, {0x6f, 0x47}, {0x74, 0x2b}, {0x71, 0x29},
+            {}, {}, {0x4f, 0x2b}, {0x79, 0x2e},
+        }};
+        u8 pll_index = 0;
+        u8 pll_byte = 0;
+        u8 command = 0;
+
+        [[nodiscard]] u8 read(u8 port);
+        void write(u8 port, u8 value);
+        void advance_pll();
+    };
 
     // ---- register file -------------------------------------------------
     [[nodiscard]] u32 reg(u32 address) const { return regs_[(address & 0x3ffu) >> 2]; }
@@ -133,6 +149,8 @@ private:
     int draw_buffer_ = 0;
     int display_buffer_ = 0;
     u32 bar_base_ = 0;
+    Ics5342 dac_;
+    u8 dac_read_latch_ = 0;
 };
 
 } // namespace oldbox

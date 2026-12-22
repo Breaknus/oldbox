@@ -336,6 +336,8 @@ void Voodoo::reset() {
     clut_.fill(0);
     ncc0_.fill(0);
     ncc1_.fill(0);
+    dac_ = Ics5342{};
+    dac_read_latch_ = 0;
 
     std::fill(fbi_.begin(), fbi_.end(), u8(0));
     std::fill(tmu_.begin(), tmu_.end(), u8(0));
@@ -362,19 +364,19 @@ void Voodoo::reset() {
 // PCI / bus plumbing
 // ---------------------------------------------------------------------------
 
-void Voodoo::on_bar_written(u8 index, u32 value, u32 size) {
-    (void)size;
+void Voodoo::on_bar_written(u8 index, u32 value, u32 /*size*/) {
     if (index != 0) return;
-    const u32 base = value & 0xfffffff0u;
-    if (bar_base_ && bar_base_ != base) bus_.unmap(bar_base_, 16u * megabyte);
+    constexpr u32 window_size = 16u * megabyte;
+    const u32 base = value & ~(window_size - 1);
+    if (bar_base_ && bar_base_ != base) bus_.unmap_device(bar_base_, window_size, this);
     bar_base_ = base;
     if (base == 0) return;
     // The card owns one contiguous 16 MiB window.  Mapping it here keeps the
     // device usable even when the machine layer only programs the PCI BAR.
     for (const auto& region : bus_.regions()) {
-        if (region.device == this && region.base == base && region.size == 16u * megabyte) return;
+        if (region.device == this && region.base == base && region.size == window_size) return;
     }
-    bus_.map_mmio(base, 16u * megabyte, this, "Voodoo");
+    bus_.map_mmio(base, window_size, this, "Voodoo");
 }
 
 u32 Voodoo::config_read32(u8 off) {
@@ -479,11 +481,57 @@ void Voodoo::write_reg(u32 index, u32 value) {
     write_reg_internal(index & 0x3ffcu, value, true);
 }
 
+void Voodoo::Ics5342::advance_pll() {
+    if (pll_byte == 0 && pll_index != pll_control) {
+        pll_byte = 1;
+    } else {
+        pll_byte = 0;
+        pll_index = (pll_index + 1u) & 0x0fu;
+    }
+}
+
+u8 Voodoo::Ics5342::read(u8 port) {
+    switch (port) {
+    case 4:
+    case 7:
+        return pll_index;
+    case 5: {
+        const u8 value = pll[pll_index][pll_byte];
+        advance_pll();
+        return value;
+    }
+    case 6:
+        return command;
+    default:
+        return 0xff;
+    }
+}
+
+void Voodoo::Ics5342::write(u8 port, u8 value) {
+    switch (port) {
+    case 4:
+    case 7:
+        pll_index = value & 0x0fu;
+        pll_byte = 0;
+        break;
+    case 5:
+        pll[pll_index][pll_byte] = value;
+        advance_pll();
+        break;
+    case 6:
+        command = value;
+        break;
+    }
+}
+
 u32 Voodoo::read_reg_internal(u32 index) const {
     index &= 0x3ffcu;
     switch (index) {
     case reg_status:
         return status_value();
+    case reg_fbi_init2:
+        if (cfg_[0x40] & 0x04u) return dac_read_latch_;
+        return reg(index);
     case reg_pixels_in:
         return counter_pixels_in_ & 0xffffffu;
     case reg_chroma_fail:
@@ -655,10 +703,15 @@ void Voodoo::write_reg_internal(u32 index, u32 value, bool force) {
     case reg_hsync:
     case reg_vsync:
     case reg_clut_data:
-    case reg_dac_data:
     case reg_max_rgb_delta:
         set_reg(index, value);
         return;
+    case reg_dac_data: {
+        const u8 port = u8((value >> 8) & 7u);
+        if (value & 0x0800u) dac_read_latch_ = dac_.read(port);
+        else dac_.write(port, u8(value));
+        return;
+    }
 
     case reg_video_dimensions: {
         set_reg(index, value);

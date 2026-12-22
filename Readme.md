@@ -414,7 +414,10 @@ ATAPI-устройством и отвечает `NOT READY / 3Ah`, пока л�
   S3 unlock, packed MMIO 2D engine (fill/blit/line).
 - Voodoo SST-1: PCI 121a:0001, 16 MiB BAR, регистровый файл, triangle setup,
   edge walking, Z/alpha/chroma/fog/stipple, перспективно-корректные текстуры,
-  mip/bilinear, LFB и swapbuffer. Это именно растровый софтверный конвейер,
+  mip/bilinear, LFB и swapbuffer. При загрузке снимка окно MMIO
+  восстанавливается из PCI BAR. FBI читает и записывает параметры PLL и
+  регистр команд внешнего ЦАП ICS5342 через `dacData` и `fbiInit2`.
+  Это именно растровый софтверный конвейер,
   без Glide/OpenGL и без перехвата вызовов.
 - AWE64: reset/version DSP, mixer, single/auto-init DMA, MPU-401 UART,
   EMU8000 (32 голоса), полноценный OPL3 (YMF262) FM в `src/opl3.cpp`:
