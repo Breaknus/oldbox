@@ -58,8 +58,10 @@ void configure_macos_app(SystemConfig& defaults, bool gui_launch) {
     if (!fs::is_regular_file(vga)) throw Error("The OldBox app is missing its S3 option ROM.");
     defaults.firmware.vga_bios_path = vga.string();
 
-    const auto floppy = resources / "boot.img";
-    if (fs::is_regular_file(floppy)) defaults.storage.floppy_path = floppy.string();
+    if (gui_launch) {
+        const auto floppy = resources / "boot.img";
+        if (fs::is_regular_file(floppy)) defaults.storage.floppy_path = floppy.string();
+    }
     const auto wavetable = resources / "1mgm.sf2";
     if (fs::is_regular_file(wavetable)) defaults.audio.wavetable = wavetable.string();
 }
