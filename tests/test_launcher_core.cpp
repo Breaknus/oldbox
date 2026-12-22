@@ -5,6 +5,7 @@
 #include "launch_plan.hpp"
 #include "scan_process.hpp"
 #include "sha256.hpp"
+#include "ui_scroll.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -264,6 +265,42 @@ TEST(dump_build_and_scan_folder) {
     CHECK(got_iso);
     CHECK(got_floppy);
     CHECK(got_cue);
+}
+
+TEST(file_browser_scrollbar_geometry) {
+    using ui::scroll_rows_for_track_y;
+    using ui::scroll_thumb;
+    // The C:\Isos case: 16 rows, 13 visible, 422 px track.  The thumb must be
+    // inside the track at every scroll position and cover the track bottom
+    // exactly at the last page.
+    const float track_y = 182.0f;
+    const float track_h = 422.0f;
+    const ui::ScrollThumb top = scroll_thumb(track_y, track_h, 16, 13, 0);
+    CHECK(top.h > 0.0f);
+    CHECK(top.h < track_h);
+    CHECK(top.y + top.h < track_y + track_h);
+    const ui::ScrollThumb bottom = scroll_thumb(track_y, track_h, 16, 13, 3);
+    CHECK(std::abs((bottom.y + bottom.h) - (track_y + track_h)) < 0.5f);
+    // Thumb travels down as the list scrolls.
+    CHECK(top.y < bottom.y);
+    // Press mapping: ends clamp, middle maps proportionally, and a press on a
+    // thumb-centre round-trips to the same scroll position.
+    CHECK_EQ(scroll_rows_for_track_y(track_y, track_h, 16, 13, track_y), 0);
+    CHECK_EQ(scroll_rows_for_track_y(track_y, track_h, 16, 13, track_y + track_h), 3);
+    CHECK_EQ(scroll_rows_for_track_y(track_y, track_h, 16, 13, track_y + track_h * 0.5f), 2);
+    for (int scroll = 0; scroll <= 3; ++scroll) {
+        const ui::ScrollThumb t = scroll_thumb(track_y, track_h, 16, 13, scroll);
+        CHECK_EQ(scroll_rows_for_track_y(track_y, track_h, 16, 13, t.y + t.h * 0.5f), scroll);
+    }
+    // Everything visible: no scrollbar, no scrolling.
+    CHECK_EQ(scroll_thumb(0.0f, 100.0f, 10, 10, 4).h, 0.0f);
+    CHECK_EQ(scroll_rows_for_track_y(0.0f, 100.0f, 10, 10, 50.0f), 0);
+    // A thumb never shrinks below min_thumb even in a huge list.
+    const ui::ScrollThumb long_list = scroll_thumb(0.0f, 300.0f, 10000, 20, 0);
+    CHECK_EQ(long_list.h, 24.0f);
+    // Dragging past the ends stays clamped instead of scrolling out of range.
+    CHECK_EQ(scroll_rows_for_track_y(0.0f, 300.0f, 10000, 20, -500.0f), 0);
+    CHECK_EQ(scroll_rows_for_track_y(0.0f, 300.0f, 10000, 20, 2000.0f), 9980);
 }
 
 TEST(fat_inspection_os_and_bootable) {

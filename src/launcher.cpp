@@ -8,6 +8,7 @@
 #include "icon_rgba.inc"
 #include "launch_plan.hpp"
 #include "scan_process.hpp"
+#include "ui_scroll.hpp"
 #include "ui_text.hpp"
 
 #include <SDL3/SDL.h>
@@ -185,6 +186,10 @@ struct FileBrowser {
     std::string error;
     std::string title;
     Rect list_rect;
+    // Scrollbar track while the browser is drawn; a press on it jumps there
+    // and holding the button drags the thumb.
+    Rect scroll_track;
+    bool scroll_drag = false;
 };
 
 struct App {
@@ -226,6 +231,10 @@ struct App {
     bool gallery_overlay = false;
     int gallery_index = 0;
     bool theme_overlay = false;
+    // Hover highlights belong to the topmost layer of the frame: while the
+    // file browser modal or an overlay covers the screen, widgets below must
+    // not react to the pointer (the modal blocker already swallows clicks).
+    bool ui_hover = true;
     int hdd_choice = -1;
     int floppy_choice = -1;
     float game_desc_scroll = 0.0f, game_desc_max_scroll = 0.0f;
@@ -1521,7 +1530,7 @@ SDL_Color field_focused_label_color(bool focused);
 
 void draw_button(App& app, Rect r, const std::string& label, int style, bool disabled, const std::string& action,
                  int index = -1) {
-    const bool hovered = !disabled && r.contains(app.mouse_x, app.mouse_y);
+    const bool hovered = !disabled && app.ui_hover && r.contains(app.mouse_x, app.mouse_y);
     SDL_Color top, bottom, border, text_color = kText;
     if (style == 1) { // primary
         top = disabled ? gTheme.primary_disabled_top : (hovered ? gTheme.primary_hover_top : gTheme.primary_top);
@@ -1550,7 +1559,7 @@ void draw_button(App& app, Rect r, const std::string& label, int style, bool dis
 }
 
 void draw_chip(App& app, Rect r, const std::string& label, bool on, const std::string& action, int index) {
-    const bool hovered = r.contains(app.mouse_x, app.mouse_y);
+    const bool hovered = app.ui_hover && r.contains(app.mouse_x, app.mouse_y);
     SDL_Color fill = on ? gTheme.chip_on_fill : (hovered ? gTheme.quiet_hover_fill : gTheme.quiet_fill);
     SDL_Color border = on ? kAccent : (hovered ? kAccentDark : kBorder);
     fill_rounded(app.renderer, r, 0.0f, border, border);
@@ -1561,7 +1570,7 @@ void draw_chip(App& app, Rect r, const std::string& label, bool on, const std::s
 }
 
 void draw_checkbox_toggle(App& app, Rect r, const std::string& label, bool on, const std::string& action) {
-    const bool hovered = r.contains(app.mouse_x, app.mouse_y);
+    const bool hovered = app.ui_hover && r.contains(app.mouse_x, app.mouse_y);
     constexpr float box = 18.0f;
     const Rect box_rect{r.x, r.y + (r.h - box) * 0.5f, box, box};
     const SDL_Color frame = on ? kAccent : (hovered ? kAccentDark : kBorder);
@@ -1585,7 +1594,7 @@ void draw_edit_field(App& app, Rect r, const std::string& label, int field_id, c
     std::string* text = field_text(app, field_id);
     if (!text) return;
     const bool focused = app.active.text == text;
-    const bool hovered = r.contains(app.mouse_x, app.mouse_y);
+    const bool hovered = app.ui_hover && r.contains(app.mouse_x, app.mouse_y);
     const SDL_Color border = focused ? kAccent : (hovered ? gTheme.field_hover_border : kBorder);
     fill_rounded(app.renderer, r, 0.0f, border, border);
     fill_rounded(app.renderer, r.inset(1.2f), 0.0f, gTheme.field_top, gTheme.field_bottom);
@@ -2067,7 +2076,7 @@ void render_library(App& app) {
         const int game_index = app.visible_games[std::size_t(pos)];
         const GameRecord& game = app.library.games[std::size_t(game_index)];
         const Rect tile{x, y, tile_w, tile_h};
-        const bool hovered = tile.contains(app.mouse_x, app.mouse_y);
+        const bool hovered = app.ui_hover && tile.contains(app.mouse_x, app.mouse_y);
         const bool selected = game_index == app.selected_game;
         const SDL_Color border = selected ? kAccent : (hovered ? kAccentDark : kBorder);
         fill_panel(app.renderer, tile, 12.0f, selected ? kPanelLight : kPanel, border, true);
@@ -2233,7 +2242,7 @@ void render_game(App& app) {
             const bool is_found = i < int(found.size()) && found[std::size_t(i)] != nullptr;
             const bool selected = i == app.primary_dump;
             const Rect row{dumps_inner.x, y, dumps_inner.w, row_h - 4.0f};
-            if (selected || row.contains(app.mouse_x, app.mouse_y)) {
+            if (selected || (app.ui_hover && row.contains(app.mouse_x, app.mouse_y))) {
                 fill_rounded(app.renderer, row, 0.0f, selected ? gTheme.row_selected : gTheme.row_normal,
                              selected ? gTheme.row_selected : gTheme.row_normal);
             }
@@ -2329,7 +2338,7 @@ void render_game(App& app) {
         const bool selected = slot == 0 ? app.hdd_choice == -1 : app.hdd_choice == slot - 1;
         const Compatibility compat = evaluate_hdd_for_game(game, hdd, app.floppy_choice >= 0);
         const Rect card{inner_x, y, inner_w, card_h};
-        const bool hovered = card.contains(app.mouse_x, app.mouse_y);
+        const bool hovered = app.ui_hover && card.contains(app.mouse_x, app.mouse_y);
         fill_panel(app.renderer, card, 8.0f, selected ? kPanelLight : kPanel,
                    selected ? kAccent : (hovered ? kAccentDark : kBorder), false);
         fill_circle(app.renderer, card.x + 16.0f, card.y + card.h * 0.5f, 6.0f, kBorder);
@@ -2552,7 +2561,7 @@ void render_import(App& app) {
         const float y = dumps_inner.y + float(i) * row_h - app.import_dump_scroll;
         if (y + row_h < dumps_inner.y || y > dumps_inner.y + dumps_inner.h) continue;
         const Rect row{dumps_inner.x, y, dumps_inner.w, row_h - 4.0f};
-        if (row.contains(app.mouse_x, app.mouse_y))
+        if (app.ui_hover && row.contains(app.mouse_x, app.mouse_y))
             fill_rounded(app.renderer, row, 0.0f, gTheme.row_normal, gTheme.row_normal);
         std::string label;
         bool is_new = i >= existing_dumps;
@@ -2667,15 +2676,15 @@ void render_file_browser(App& app) {
     }
     SDL_SetRenderClipRect(app.renderer, nullptr);
     if (fb.entries.size() > std::size_t(visible_rows)) {
-        const float track_h = list_rect.h;
-        const float total_h = float(fb.entries.size()) * row_height;
-        const float thumb_h = std::max(24.0f, track_h * float(visible_rows) * row_height / total_h);
-        const float max_scroll = float(fb.entries.size() - visible_rows);
-        const float thumb_y = list_rect.y + (track_h - thumb_h) * (float(fb.scroll) / std::max(1.0f, max_scroll));
-        fill_rounded(app.renderer, Rect{list_rect.x + list_rect.w + 6.0f, list_rect.y, 4.0f, track_h}, 0.0f,
-                     with_alpha(kBorder, 150), with_alpha(kBorder, 150));
-        fill_rounded(app.renderer, Rect{list_rect.x + list_rect.w + 6.0f, thumb_y, 4.0f, thumb_h}, 0.0f,
-                     kAccentDark, kAccentDark);
+        const Rect track{list_rect.x + list_rect.w + 6.0f, list_rect.y, 4.0f, list_rect.h};
+        const ui::ScrollThumb thumb =
+            ui::scroll_thumb(track.y, track.h, int(fb.entries.size()), visible_rows, fb.scroll);
+        fill_rounded(app.renderer, track, 0.0f, with_alpha(kBorder, 150), with_alpha(kBorder, 150));
+        fill_rounded(app.renderer, Rect{track.x, thumb.y, 4.0f, thumb.h}, 0.0f, kAccentDark, kAccentDark);
+        // The bar is only four pixels wide, so accept presses on a wider
+        // stripe: click jumps there, holding the button drags the thumb.
+        add_hotspot(app, Rect{track.x - 4.0f, track.y, 12.0f, track.h}, "fb_scroll");
+        fb.scroll_track = track;
     }
 
     const float footer_y = panel.y + panel.h - 46.0f;
@@ -2840,12 +2849,26 @@ void render_frame(App& app) {
                            gTheme.background_bottom.b, 255);
     SDL_RenderClear(app.renderer);
     draw_background(app);
+    // Only the topmost layer follows the pointer: with a modal or an overlay
+    // open, the covered screen must freeze its hover highlights (its clicks
+    // are swallowed by the overlay blocker anyway).
+    app.ui_hover = !app.fb.open && !app.gallery_overlay && !app.theme_overlay;
     if (app.screen == Screen::Library) render_library(app);
     else if (app.screen == Screen::Game) render_game(app);
     else render_import(app);
-    if (app.fb.open) render_file_browser(app);
-    if (app.gallery_overlay) render_gallery_overlay(app);
-    if (app.theme_overlay) render_theme_overlay(app);
+    if (app.fb.open) {
+        app.ui_hover = true;
+        render_file_browser(app);
+    }
+    if (app.gallery_overlay) {
+        app.ui_hover = true;
+        render_gallery_overlay(app);
+    }
+    if (app.theme_overlay) {
+        app.ui_hover = true;
+        render_theme_overlay(app);
+    }
+    app.ui_hover = true;
     render_toast(app);
     SDL_RenderPresent(app.renderer);
 }
@@ -2861,6 +2884,7 @@ std::string parent_directory(const std::string& path) {
 void close_browser(App& app) {
     clear_active(app);
     app.fb.open = false;
+    app.fb.scroll_drag = false;
     app.fb.multi.clear();
     app.fb.error.clear();
 }
@@ -2925,6 +2949,17 @@ void cancel_import(App& app) {
     } else {
         app.screen = Screen::Library;
     }
+}
+
+// Jump the file browser scroll so the scrollbar thumb centres on the pointer;
+// also the drag update while the button is held.
+void fb_scroll_jump(App& app, float pointer_y) {
+    if (!app.fb.open) return;
+    const float row_height = 32.0f;
+    const int visible = std::max(1, int(app.fb.list_rect.h / row_height));
+    if (app.fb.entries.size() <= std::size_t(visible)) return;
+    app.fb.scroll = ui::scroll_rows_for_track_y(app.fb.scroll_track.y, app.fb.scroll_track.h,
+                                                int(app.fb.entries.size()), visible, pointer_y);
 }
 
 void dispatch_action(App& app, const std::string& action, int index) {
@@ -3021,6 +3056,11 @@ void dispatch_action(App& app, const std::string& action, int index) {
         browser_confirm(app);
     } else if (action == "fb_cancel") {
         close_browser(app);
+    } else if (action == "fb_scroll") {
+        // Jump to the pressed position and remember the grab; motion events
+        // keep re-centring the thumb until the button is released.
+        fb_scroll_jump(app, app.mouse_y);
+        app.fb.scroll_drag = true;
     } else if (action == "fb_block") {
         // Modal blocker; intentionally swallows clicks on the screen below.
     }
@@ -3278,6 +3318,7 @@ void handle_event(App& app, SDL_Event& event) {
             SDL_ConvertEventToRenderCoordinates(app.renderer, &event);
             app.mouse_x = event.motion.x;
             app.mouse_y = event.motion.y;
+            if (app.fb.open && app.fb.scroll_drag) fb_scroll_jump(app, app.mouse_y);
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             if (event.button.button != SDL_BUTTON_LEFT) break;
@@ -3285,6 +3326,10 @@ void handle_event(App& app, SDL_Event& event) {
             app.mouse_x = event.button.x;
             app.mouse_y = event.button.y;
             handle_mouse_click(app, app.mouse_x, app.mouse_y);
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (event.button.button != SDL_BUTTON_LEFT) break;
+            app.fb.scroll_drag = false;
             break;
         case SDL_EVENT_MOUSE_WHEEL:
             handle_mouse_wheel(app, event.wheel.y, (SDL_GetModState() & SDL_KMOD_CTRL) != 0);
