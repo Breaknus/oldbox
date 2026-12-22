@@ -55,6 +55,19 @@ private:
     struct Texel {
         u8 r = 0, g = 0, b = 0, a = 255;
     };
+    struct TextureLevel {
+        u32 base;
+        int width, height;
+        unsigned row_bytes;
+        float scale;
+    };
+    struct TextureSampler {
+        std::array<TextureLevel, 9> levels;
+        u32 mode, tlod;
+        int format;
+        unsigned bytes;
+        std::size_t size, mask;
+    };
     struct Ics5342 {
         static constexpr u8 pll_control = 0x0e;
         // Power-on M/N pairs from the CLK0 and CLK1 frequency tables.
@@ -93,7 +106,8 @@ private:
 
     // ---- rendering -----------------------------------------------------
     void execute_triangle();
-    void shade_pixel(int x, int y, int screen_y, const Params& p, bool subpixel);
+    void shade_pixel(int x, int y, int screen_y, const Params& p, bool subpixel,
+                     const TextureSampler* sampler);
     void fast_fill();
     void swap_buffers();
     void update_output();
@@ -110,11 +124,14 @@ private:
     void level_size(int level, int& width, int& height) const;
     [[nodiscard]] bool level_present(int level) const;
     [[nodiscard]] u32 level_offset(int first, int level) const;
+    [[nodiscard]] u32 texture_base(int first) const;
     [[nodiscard]] std::size_t texture_address(int level, int s, int t) const;
-    [[nodiscard]] Texel fetch_texel(std::size_t address) const;
-    [[nodiscard]] Texel sample_level(int level, float s, float t, bool bilinear) const;
-    [[nodiscard]] Texel sample_texture(float s, float t, float lod, float lodmin,
-                                       float lodmax, bool bilinear) const;
+    [[nodiscard]] TextureSampler make_texture_sampler() const;
+    [[nodiscard]] Texel fetch_texel(const TextureSampler& sampler, std::size_t address) const;
+    [[nodiscard]] Texel sample_level(const TextureSampler& sampler, int level,
+                                     float s, float t, bool bilinear) const;
+    [[nodiscard]] Texel sample_texture(const TextureSampler& sampler, float s, float t, float lod,
+                                       float lodmin, float lodmax, bool bilinear) const;
 
     // ---- linear frame buffer / texture windows ------------------------
     [[nodiscard]] u8 lfb_read8(u32 offset) const;

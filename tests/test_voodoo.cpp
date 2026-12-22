@@ -20,8 +20,9 @@ struct Gpu {
     Bus bus{16u * 1024u * 1024u};
     Voodoo voodoo;
 
-    explicit Gpu(Voodoo::TextureLodLayout lod_layout = Voodoo::TextureLodLayout::Sst1)
-        : voodoo(bus, 4, lod_layout) { reset_state(); }
+    explicit Gpu(Voodoo::TextureLodLayout lod_layout = Voodoo::TextureLodLayout::Sst1,
+                 u32 memory_mb = 4)
+        : voodoo(bus, memory_mb, lod_layout) { reset_state(); }
 
     void reset_state() {
         voodoo.reset();
@@ -944,6 +945,90 @@ TEST(voodoo_texture_mip_level) {
     textured_triangle(g);
     g.swap();
     CHECK_EQ(g.pixel(5, 5), 0x00ff0000u);
+}
+
+TEST(voodoo_texture_bilinear_tracks_layout_texels_and_palette_between_triangles) {
+    Gpu g(Voodoo::TextureLodLayout::Extended28);
+    constexpr u32 bilinear = 1u << 2;
+    constexpr u32 lod4 = 16u | (16u << 6) | (1u << 24);
+    setup_texture(g, (10u << 8) | bilinear);
+    g.voodoo.write_reg(0x304, lod4);
+    g.voodoo.write_reg(0x318, 0x100); // LODs 3–8 start at 0x800.
+    g.set_st(16.0f, 16.0f); // Blend the first 2x2 texels of LOD 4.
+
+    const auto memory = g.voodoo.texture_memory();
+    const auto fill16 = [&](std::size_t base, std::size_t row_bytes, u16 color) {
+        for (const std::size_t row : {base, base + row_bytes}) {
+            for (std::size_t s = 0; s < 4; s += 2) {
+                memory[row + s] = u8(color);
+                memory[row + s + 1] = u8(color >> 8);
+            }
+        }
+    };
+    const auto draw = [&] {
+        textured_triangle(g);
+        g.swap();
+        return g.pixel(5, 5);
+    };
+
+    fill16(0x800 + 32 * 32 * 2, 16 * 2, 0xf800);
+    CHECK_EQ(draw(), 0x00ff0000u);
+    g.voodoo.write32(Gpu::texture_load16(0, 0, 4), 0x001f001f);
+    g.voodoo.write32(Gpu::texture_load16(0, 1, 4), 0x001f001f);
+    CHECK_EQ(draw(), 0x000000ffu);
+
+    g.voodoo.write_reg(0x318, 0x200);
+    fill16(0x1000 + 32 * 32 * 2, 16 * 2, 0x07e0);
+    CHECK_EQ(draw(), 0x0000ff00u);
+
+    g.voodoo.write_reg(0x304, lod4 | (1u << 21)); // T is twice as wide as S.
+    fill16(0x1000 + 16 * 32 * 2, 8 * 2, 0xffff);
+    CHECK_EQ(draw(), 0x00ffffffu);
+
+    g.voodoo.write_reg(0x300, (5u << 8) | bilinear); // One byte per palette index.
+    constexpr std::size_t indexed = 0x1000 + 16 * 32;
+    for (const std::size_t row : {indexed, indexed + 8})
+        memory[row] = memory[row + 1] = 4;
+    g.voodoo.write_reg(0x334, 0x82ff0000u); // Palette index 4.
+    CHECK_EQ(draw(), 0x00ff0000u);
+    g.voodoo.write_reg(0x334, 0x8200ff00u);
+    CHECK_EQ(draw(), 0x0000ff00u);
+}
+
+TEST(voodoo_texture_bilinear_wraps_coordinates_and_three_mib_texture_memory) {
+    Gpu g(Voodoo::TextureLodLayout::Sst1, 3);
+    constexpr u32 bilinear_565 = (10u << 8) | (1u << 2);
+    setup_texture(g, bilinear_565);
+    const auto memory = g.voodoo.texture_memory();
+    const std::size_t base = memory.size() - 8;
+    g.voodoo.write_reg(0x30c, u32(base / 8));
+
+    // At S=0, the left tap wraps to S=255 and the right tap is at S=0.
+    // The latter crosses the end of TREX memory only in the second row.
+    memory[503] = memory[1015] = 0xf8; // Red, S=255, rows 0 and 1.
+    memory[base] = memory[504] = 0x1f;  // Blue, S=0, rows 0 and 1.
+    g.set_st(0.0f, 1.0f);
+    textured_triangle(g);
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), 0x00840084u);
+
+    g.voodoo.write_reg(0x300, bilinear_565 | (1u << 6)); // Clamp S.
+    textured_triangle(g);
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), 0x000000ffu);
+}
+
+TEST(voodoo_texture_trilinear_samples_both_mip_levels) {
+    Gpu g;
+    setup_texture(g, (10u << 8) | (1u << 30) | (1u << 2));
+    g.voodoo.write_reg(0x304, 30u | (30u << 6)); // LOD 7.5.
+    g.voodoo.write32(Gpu::texture_load16(0, 0, 7), 0xf800f800);
+    g.voodoo.write32(Gpu::texture_load16(0, 1, 7), 0xf800f800);
+    g.voodoo.write32(Gpu::texture_load16(0, 0, 8), 0x001f);
+    g.set_st(128.0f, 128.0f);
+    textured_triangle(g);
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), 0x00840084u);
 }
 
 TEST(voodoo_texture_sst1_ignores_upper_tlod_bits_on_upload_and_draw) {

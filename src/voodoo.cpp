@@ -1096,6 +1096,21 @@ void Voodoo::texture_write32(u32 offset, u32 value) {
 // Texture sampling
 // ---------------------------------------------------------------------------
 
+namespace {
+int texture_format(u32 mode) {
+    return int((mode >> 8) & 0xfu);
+}
+
+unsigned texel_size(int format) {
+    return format <= 5 ? 1u : 2u;
+}
+
+u32 packed_level_bytes(int width, int height, unsigned bytes) {
+    // Section 8 packs each level into at least four texels.
+    return std::max(4u, u32(width) * u32(height)) * bytes;
+}
+} // namespace
+
 u32 Voodoo::texture_lod() const {
     // The SST-1 register table gives bits 23:0. The detailed tables also
     // describe bits 27:24, available with the extended register layout.
@@ -1104,8 +1119,7 @@ u32 Voodoo::texture_lod() const {
 }
 
 unsigned Voodoo::texel_bytes() const {
-    const int format = int((reg(reg_texture_mode) >> 8) & 0xfu);
-    return format <= 5 ? 1u : 2u;
+    return texel_size(texture_format(reg(reg_texture_mode)));
 }
 
 void Voodoo::level_size(int level, int& width, int& height) const {
@@ -1140,10 +1154,13 @@ u32 Voodoo::level_offset(int first, int level) const {
         if (!level_present(i)) continue;
         int w = 0, h = 0;
         level_size(i, w, h);
-        // Section 8 packs each level into at least four texels.
-        offset += std::max(4u, u32(w) * u32(h)) * bytes;
+        offset += packed_level_bytes(w, h, bytes);
     }
     return offset;
+}
+
+u32 Voodoo::texture_base(int first) const {
+    return (reg(reg_tex_base0 + 4u * u32(first)) & 0x7ffffu) << 3;
 }
 
 std::size_t Voodoo::texture_address(int level, int s, int t) const {
@@ -1151,12 +1168,36 @@ std::size_t Voodoo::texture_address(int level, int s, int t) const {
     level_size(level, w, h);
     const bool multibase = (texture_lod() & (1u << 24)) != 0;
     const int first = multibase ? std::min(level, 3) : 0;
-    const u32 base = (reg(reg_tex_base0 + 4u * u32(first)) & 0x7ffffu) << 3;
     const u32 offset = level_offset(first, level);
     const std::size_t linear = std::size_t(t) * std::size_t(w) + std::size_t(s);
-    u64 address = u64(base) + u64(offset) + u64(linear) * texel_bytes();
+    const u64 address = u64(texture_base(first)) + u64(offset) + u64(linear) * texel_bytes();
     if (tmu_.empty()) return 0;
     return std::size_t(address % tmu_.size());
+}
+
+Voodoo::TextureSampler Voodoo::make_texture_sampler() const {
+    TextureSampler sampler;
+    sampler.mode = reg(reg_texture_mode);
+    sampler.tlod = texture_lod();
+    sampler.format = texture_format(sampler.mode);
+    sampler.bytes = texel_size(sampler.format);
+    sampler.size = tmu_.size();
+    sampler.mask = std::has_single_bit(sampler.size) ? sampler.size - 1 : 0;
+
+    const bool multibase = (sampler.tlod & (1u << 24)) != 0;
+    u32 base = texture_base(0);
+    float scale = 1.0f;
+    for (int level = 0; level <= 8; ++level) {
+        if (multibase && level > 0 && level <= 3) base = texture_base(level);
+        TextureLevel& mip = sampler.levels[level];
+        level_size(level, mip.width, mip.height);
+        mip.base = base;
+        mip.row_bytes = unsigned(mip.width) * sampler.bytes;
+        mip.scale = scale;
+        if (level_present(level)) base += packed_level_bytes(mip.width, mip.height, sampler.bytes);
+        scale *= 0.5f;
+    }
+    return sampler;
 }
 
 namespace {
@@ -1166,14 +1207,13 @@ u8 ncc_y(const std::array<u32, 12>& table, unsigned index) {
 }
 } // namespace
 
-Voodoo::Texel Voodoo::fetch_texel(std::size_t address) const {
+Voodoo::Texel Voodoo::fetch_texel(const TextureSampler& sampler, std::size_t address) const {
     Texel out;
-    const u32 mode = reg(reg_texture_mode);
-    const int format = int((mode >> 8) & 0xfu);
-    const bool ncc1 = (mode & (1u << 5)) != 0;
-    if (tmu_.empty()) return out;
-    if (texel_bytes() == 1) {
-        const u8 v = tmu_[address % tmu_.size()];
+    const int format = sampler.format;
+    const bool ncc1 = (sampler.mode & (1u << 5)) != 0;
+    address = sampler.mask ? address & sampler.mask : address % sampler.size;
+    if (sampler.bytes == 1) {
+        const u8 v = tmu_[address];
         switch (format) {
         case 0: // 8-bit RGB 3-3-2
             out.r = expand3((v >> 5) & 7u);
@@ -1211,8 +1251,8 @@ Voodoo::Texel Voodoo::fetch_texel(std::size_t address) const {
             break;
         }
     } else {
-        const u16 v = u16(tmu_[address % tmu_.size()]) |
-                      (u16(tmu_[(address + 1) % tmu_.size()]) << 8);
+        const std::size_t next = address + 1 < sampler.size ? address + 1 : 0;
+        const u16 v = u16(tmu_[address]) | (u16(tmu_[next]) << 8);
         switch (format) {
         case 8: // ARGB 8-3-3-2
             out.a = u8(v >> 8);
@@ -1263,46 +1303,46 @@ Voodoo::Texel Voodoo::fetch_texel(std::size_t address) const {
     return out;
 }
 
-Voodoo::Texel Voodoo::sample_level(int level, float s, float t, bool bilinear) const {
-    int w = 0, h = 0;
-    level_size(level, w, h);
-    const u32 mode = reg(reg_texture_mode);
-    const bool clamp_s = (mode & (1u << 6)) != 0;
-    const bool clamp_t = (mode & (1u << 7)) != 0;
+Voodoo::Texel Voodoo::sample_level(const TextureSampler& sampler, int level,
+                                  float s, float t, bool bilinear) const {
+    const TextureLevel& mip = sampler.levels[level];
+    const bool clamp_s = (sampler.mode & (1u << 6)) != 0;
+    const bool clamp_t = (sampler.mode & (1u << 7)) != 0;
 
-    const auto wrap_coord = [](float value, int size, bool clamp_mode) -> int {
-        value = std::clamp(value, -1.0e6f, 1.0e6f);
-        if (clamp_mode) return clamp_int(int(std::floor(value)), 0, size - 1);
-        int i = int(std::floor(value));
-        i %= size;
-        if (i < 0) i += size;
-        return i;
+    const auto wrap_coord = [](int i, int size, bool clamp_mode) -> unsigned {
+        if (clamp_mode) return unsigned(clamp_int(i, 0, size - 1));
+        // Each mip dimension is a power of two, including for non-square textures.
+        return unsigned(i) & unsigned(size - 1);
+    };
+    const auto column = [&](int i) {
+        return wrap_coord(i, mip.width, clamp_s) * sampler.bytes;
+    };
+    const auto row = [&](int j) {
+        return mip.base + wrap_coord(j, mip.height, clamp_t) * mip.row_bytes;
     };
 
     // The iterators count level-0 texels on both axes. Mipmapping scales
     // both by the level; the aspect ratio controls the wrap/clamp bounds.
-    const float scale = 1.0f / float(1u << level);
-    const float u = std::clamp(s * scale - 0.5f, -1.0e6f, 1.0e6f);
-    const float v = std::clamp(t * scale - 0.5f, -1.0e6f, 1.0e6f);
-    if (!bilinear) {
-        const int iu = wrap_coord(u, w, clamp_s);
-        const int iv = wrap_coord(v, h, clamp_t);
-        return fetch_texel(texture_address(level, iu, iv));
-    }
-
+    constexpr int max_coord = 1'000'000;
+    const float u = std::clamp(s * mip.scale - 0.5f, -float(max_coord), float(max_coord));
+    const float v = std::clamp(t * mip.scale - 0.5f, -float(max_coord), float(max_coord));
     const int i0 = int(std::floor(u));
     const int j0 = int(std::floor(v));
+    const auto col0 = column(i0);
+    const auto row0 = row(j0);
+    if (!bilinear) {
+        return fetch_texel(sampler, row0 + col0);
+    }
+
     const float fu = u - float(i0);
     const float fv = v - float(j0);
 
-    const auto sample = [&](int i, int j) {
-        return fetch_texel(texture_address(level, wrap_coord(float(i), w, clamp_s),
-                                          wrap_coord(float(j), h, clamp_t)));
-    };
-    const Texel c00 = sample(i0, j0);
-    const Texel c10 = sample(i0 + 1, j0);
-    const Texel c01 = sample(i0, j0 + 1);
-    const Texel c11 = sample(i0 + 1, j0 + 1);
+    const auto col1 = column(std::min(i0 + 1, max_coord));
+    const auto row1 = row(std::min(j0 + 1, max_coord));
+    const Texel c00 = fetch_texel(sampler, row0 + col0);
+    const Texel c10 = fetch_texel(sampler, row0 + col1);
+    const Texel c01 = fetch_texel(sampler, row1 + col0);
+    const Texel c11 = fetch_texel(sampler, row1 + col1);
     const auto lerp = [&](u8 a, u8 b, u8 c, u8 d) {
         const float top = float(a) + (float(b) - float(a)) * fu;
         const float bottom = float(c) + (float(d) - float(c)) * fu;
@@ -1316,11 +1356,11 @@ Voodoo::Texel Voodoo::sample_level(int level, float s, float t, bool bilinear) c
     return out;
 }
 
-Voodoo::Texel Voodoo::sample_texture(float s, float t, float lod, float lodmin,
-                                      float lodmax, bool bilinear) const {
-    if (!finite(s) || !finite(t)) return {};
+Voodoo::Texel Voodoo::sample_texture(const TextureSampler& sampler, float s, float t, float lod,
+                                    float lodmin, float lodmax, bool bilinear) const {
+    if (!sampler.size || !finite(s) || !finite(t)) return {};
     const float clamped_lod = std::clamp(lod, 0.0f, 8.0f);
-    if (texture_lod() & (1u << 19)) {
+    if (sampler.tlod & (1u << 19)) {
         const bool valid_range = lodmin <= lodmax;
         const int first = valid_range ? int(std::floor(lodmin + 0.5f)) : 0;
         const int last = valid_range ? int(std::floor(lodmax + 0.5f)) : 8;
@@ -1334,15 +1374,14 @@ Voodoo::Texel Voodoo::sample_texture(float s, float t, float lod, float lodmin,
         const float resident_index = (clamped_lod - float(first_resident)) * 0.5f;
         const int nearest = first_resident + 2 * int(std::floor(resident_index + 0.5f));
         const int level = std::clamp(nearest, first_resident, last_resident);
-        return sample_level(level, s, t, bilinear);
+        return sample_level(sampler, level, s, t, bilinear);
     }
-    const u32 mode = reg(reg_texture_mode);
-    const bool trilinear = (mode & (1u << 30)) != 0;
+    const bool trilinear = (sampler.mode & (1u << 30)) != 0;
     if (trilinear && bilinear) {
         const int level = clamp_int(int(std::floor(clamped_lod)), 0, 8);
         const float frac = clamped_lod - float(level);
-        const Texel a = sample_level(level, s, t, true);
-        const Texel b = sample_level(std::min(level + 1, 8), s, t, true);
+        const Texel a = sample_level(sampler, level, s, t, true);
+        const Texel b = sample_level(sampler, std::min(level + 1, 8), s, t, true);
         const auto mix = [&](u8 x, u8 y) {
             return clamp_u8(int(std::lround(float(x) + (float(y) - float(x)) * frac)));
         };
@@ -1354,7 +1393,7 @@ Voodoo::Texel Voodoo::sample_texture(float s, float t, float lod, float lodmin,
         return out;
     }
     const int level = clamp_int(int(std::floor(clamped_lod + 0.5f)), 0, 8);
-    return sample_level(level, s, t, bilinear);
+    return sample_level(sampler, level, s, t, bilinear);
 }
 
 // ---------------------------------------------------------------------------
@@ -1516,7 +1555,8 @@ u32 Voodoo::blend(u32 src, u32 dst, u8 src_alpha, u8 dst_alpha,
 // Triangle rasterizer
 // ---------------------------------------------------------------------------
 
-void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpixel) {
+void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpixel,
+                         const TextureSampler* sampler) {
     const u32 fbz = reg(reg_fbz_mode);
     const float px = float(x) + (subpixel ? 0.5f : 0.0f);
     const float py = float(y) + (subpixel ? 0.5f : 0.0f);
@@ -1572,9 +1612,8 @@ void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpi
     u32 tex_rgb = 0x00ffffffu;
     u8 tex_a = 255;
     const u32 cp = reg(reg_fbz_color_path);
-    const bool textured = (cp & (1u << 27)) != 0 && (reg(reg_fbi_init3) & (1u << 6)) == 0;
-    if (textured) {
-        const u32 tmode = reg(reg_texture_mode);
+    if (sampler) {
+        const u32 tmode = sampler->mode;
         float s = sw, t = tw;
         const bool perspective = (tmode & 1u) != 0;
         if (perspective) {
@@ -1604,7 +1643,7 @@ void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpi
         const float texels = std::max(gx, gy);
         float lod = texels > 1e-9f ? std::log2(texels) : 0.0f;
 
-        const u32 tlod = texture_lod();
+        const u32 tlod = sampler->tlod;
         const float lodmin = float(tlod & 0x3fu) / 4.0f;
         const float lodmax = std::min(8.0f, float((tlod >> 6) & 0x3fu) / 4.0f);
         const float lodbias = float(sign_extend<i32>((tlod >> 12) & 0x3fu, 6)) / 4.0f;
@@ -1617,7 +1656,7 @@ void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpi
         const bool minification = lod > lodmin;
         const bool bilinear = minification ? (tmode & (1u << 1)) != 0
                                            : (tmode & (1u << 2)) != 0;
-        const Texel texel = sample_texture(s, t, lod, lodmin, lodmax, bilinear);
+        const Texel texel = sample_texture(*sampler, s, t, lod, lodmin, lodmax, bilinear);
         tex_rgb = pack_rgb(texel.r, texel.g, texel.b);
         tex_a = texel.a;
     }
@@ -1626,7 +1665,7 @@ void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpi
     // The comparison happens immediately after texture lookup, before the
     // colour combine unit and the fog unit.
     const u32 chroma = reg(reg_chroma_key);
-    const u32 chroma_rgb = textured ? tex_rgb : iter_rgb;
+    const u32 chroma_rgb = sampler ? tex_rgb : iter_rgb;
     if ((fbz & (1u << 1)) &&
         ((chroma_rgb >> 16) & 0xffu) == ((chroma >> 16) & 0xffu) &&
         ((chroma_rgb >> 8) & 0xffu) == ((chroma >> 8) & 0xffu) &&
@@ -1775,7 +1814,10 @@ void Voodoo::execute_triangle() {
     y1 = std::min(y1, bottom_up ? y_origin - clip_low : clip_high);
     if (y0 > y1) return;
 
-    const bool subpixel = (reg(reg_fbz_color_path) & (1u << 26)) != 0;
+    const u32 cp = reg(reg_fbz_color_path);
+    const bool subpixel = (cp & (1u << 26)) != 0;
+    const bool textured = (cp & (1u << 27)) != 0 && (reg(reg_fbi_init3) & (1u << 6)) == 0;
+    const TextureSampler sampler = textured ? make_texture_sampler() : TextureSampler{};
     const float vx[3] = {p.ax, p.bx, p.cx};
     const float vy[3] = {p.ay, p.by, p.cy};
 
@@ -1817,7 +1859,8 @@ void Voodoo::execute_triangle() {
         }
         x0 = std::max(x0, 0);
         x1 = std::min(x1, width_ - 1);
-        for (int x = x0; x <= x1; ++x) shade_pixel(x, y, screen_y, p, subpixel);
+        for (int x = x0; x <= x1; ++x)
+            shade_pixel(x, y, screen_y, p, subpixel, textured ? &sampler : nullptr);
     }
 }
 
