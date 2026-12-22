@@ -48,8 +48,9 @@ echo   [11] Windows 95 OSR2 setup: MS-DOS 7 A: + MSCDEX, CD D:, HDD C:
 echo   [12] Boot installed Windows 95 from HDD (chainloader floppy)
 echo   [13] Boot installed Windows 95 from HDD (BIOS boot, no floppy,
 echo        WORLD9 CD on D:; press F1 past the floppy-fail message)
+echo   [14] OldBox game library (launcher: scans, DB, HDD/floppy targets)
 echo.
-set /p "CHOICE=Choice [1-9,11-13]: "
+set /p "CHOICE=Choice [1-9,11-14]: "
 
 if "%CHOICE%"=="1" goto :win
 if "%CHOICE%"=="2" goto :win_del
@@ -63,6 +64,7 @@ if "%CHOICE%"=="9" goto :win_dd2
 if "%CHOICE%"=="11" goto :win95ms
 if "%CHOICE%"=="12" goto :win95boot
 if "%CHOICE%"=="13" goto :win95hdd
+if "%CHOICE%"=="14" goto :library
 echo Unknown choice.
 pause
 exit /b 1
@@ -238,4 +240,9 @@ if not exist "%WIN95HDD%" (
     exit /b 1
 )
 "%EXE%" --bios "%BIOS%" --vga-bios "%VGABIOS%" --hdd "%WIN95HDD%" %CDARG%
+goto :eof
+
+:library
+rem No command-line options opens the SDL game library / launcher.
+"%EXE%"
 goto :eof
