@@ -802,6 +802,79 @@ TEST(voodoo_video_dimensions) {
     CHECK_EQ(g.pixel(10, 10), 0x000000ffu);
 }
 
+TEST(voodoo_programmed_geometry_covers_last_column_and_line) {
+    constexpr u32 dimensions = (480u << 16) | 639u;
+    constexpr u32 init1 = 10u << 4;
+    constexpr u32 init2 = 150u << 11;
+    for (const u32 last : {0x20cu, 0x214u, 0x218u}) {
+        Gpu g;
+        for (const auto [reg, value] : std::array{
+                 std::pair{0x20cu, dimensions}, std::pair{0x214u, init1}, std::pair{0x218u, init2}}) {
+            if (reg != last) g.voodoo.write_reg(reg, value);
+        }
+        g.voodoo.write_reg(last, last == 0x20cu ? dimensions : last == 0x214u ? init1 : init2);
+        CHECK_EQ(g.voodoo.read_reg(0x20c), dimensions);
+        CHECK_EQ(g.voodoo.read_reg(0x214), init1);
+        CHECK_EQ(g.voodoo.read_reg(0x218), init2);
+        CHECK_EQ(g.voodoo.frame().width, 640);
+        CHECK_EQ(g.voodoo.frame().height, 480);
+        CHECK_EQ(g.voodoo.frame().stride, 640);
+
+        g.set_clip(639, 640, 479, 480);
+        g.voodoo.write_reg(0x148, 0x00ff00u);
+        g.voodoo.write_reg(0x124, 0);
+        g.swap();
+        CHECK_EQ(g.pixel(639, 479), 0x00ff00u);
+        CHECK_EQ(g.pixel(638, 479), 0u);
+        CHECK_EQ(g.pixel(639, 478), 0u);
+
+        const auto serial = g.voodoo.frame().serial;
+        g.voodoo.write_reg(0x214, init1);
+        g.voodoo.write_reg(0x218, init2);
+        CHECK_EQ(g.voodoo.frame().serial, serial);
+        CHECK_EQ(g.pixel(639, 479), 0x00ff00u);
+        CHECK_EQ((g.voodoo.status() >> 10) & 3u, 1u);
+    }
+}
+
+TEST(voodoo_programmed_geometry_keeps_literal_extents_without_both_matches) {
+    Gpu g;
+    g.voodoo.write_reg(0x20c, (480u << 16) | 639u);
+    g.voodoo.write_reg(0x214, 10u << 4);
+    // Aligned fallback spacing happens to match the wide plane.
+    CHECK_EQ(g.voodoo.frame().width, 639);
+    g.set_clip(0, 640, 0, 480);
+    g.voodoo.write_reg(0x218, 151u << 11);
+    CHECK_EQ(g.voodoo.frame().width, 639);
+    g.voodoo.write_reg(0x214, 9u << 4);
+    g.voodoo.write_reg(0x218, 150u << 11);
+    CHECK_EQ(g.voodoo.frame().width, 639);
+    g.voodoo.write_reg(0x214, 10u << 4);
+    g.voodoo.write_reg(0x20c, (480u << 16) | 640u);
+    CHECK_EQ(g.voodoo.frame().width, 640);
+}
+
+TEST(voodoo_programmed_geometry_drains_old_pitch_and_keeps_explicit_clip) {
+    Gpu g;
+    g.voodoo.write_reg(0x20c, (32u << 16) | 127u);
+    g.voodoo.write_reg(0x214, 2u << 4);
+    g.set_clip(0, 127, 1, 2); // Right equals the synthesized narrow default.
+    g.fbz(1u << 9);          // RGB writes to the front buffer.
+    g.voodoo.write_reg(0x148, 0xff0000u);
+    g.voodoo.write_reg(0x124, 0);
+    CHECK_EQ(g.voodoo.raster_stats().batches, 0u);
+
+    // Two pages are also the old fallback stride. The pitch alone changes.
+    g.voodoo.write_reg(0x218, 2u << 11);
+    CHECK_EQ(g.voodoo.frame().width, 128);
+    CHECK_EQ(g.voodoo.raster_stats().batches, 1u);
+    CHECK_EQ(g.voodoo.read_reg(0x118), 127u);
+    CHECK_EQ(g.voodoo.read_reg(0x11c), (1u << 16) | 2u);
+    // The queued fill began at row 1 with the old physical pitch.
+    CHECK_EQ(g.voodoo.read16(0x400000u + 127u * 2), 0xf800u);
+    CHECK_EQ(g.voodoo.read16(0x400000u + 126u * 2), 0u);
+}
+
 TEST(voodoo_passthrough_and_init_enable) {
     Bus bus(16u * 1024u * 1024u);
     Voodoo v(bus, 2);

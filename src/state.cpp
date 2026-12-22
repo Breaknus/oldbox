@@ -702,7 +702,8 @@ private:
         v.flush_raster();
         v.clear_raster_queue();
         load_pci_base(v, r);
-        r.vec(v.fbi_); r.vec(v.tmu_); r.vec(v.texture_rom_); r.vec(v.output_);
+        std::vector<u32> output;
+        r.vec(v.fbi_); r.vec(v.tmu_); r.vec(v.texture_rom_); r.vec(output);
         r.array(v.regs_); r.array(v.fog_table_alpha_); r.array(v.fog_table_delta_);
         r.array(v.clut_); r.array(v.ncc0_); r.array(v.ncc1_);
         r.pod(v.params_);
@@ -710,7 +711,8 @@ private:
         r.pod(v.pixel_counts_.alpha_fail); r.pod(v.pixel_counts_.out);
         r.pod(v.triangles_); r.pod(v.frames_); r.pod(v.tick_acc_);
         r.pod(v.output_enabled_); r.pod(v.passthrough_);
-        r.pod(v.width_); r.pod(v.height_); r.pod(v.draw_buffer_); r.pod(v.display_buffer_);
+        int width = 0, height = 0;
+        r.pod(width); r.pod(height); r.pod(v.draw_buffer_); r.pod(v.display_buffer_);
         Voodoo::Ics5342 dac;
         u8 dac_read_latch = 0;
         if (has_dac_state) {
@@ -724,6 +726,7 @@ private:
             u32 legacy_bar_base = 0;
             r.pod(legacy_bar_base); // A host mapping cache in v2, superseded by the PCI BAR.
         }
+        v.restore_frame_geometry(width, height, std::move(output));
         v.dac_ = dac;
         v.dac_read_latch_ = dac_read_latch;
         // bar_base_ still identifies the live mapping. Use the saved BAR even

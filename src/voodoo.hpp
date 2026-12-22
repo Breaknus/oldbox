@@ -116,6 +116,8 @@ private:
     [[nodiscard]] u32 status_value() const;
 
     // ---- frame buffer geometry ----------------------------------------
+    void write_geometry_reg(u32 index, u32 value);
+    void restore_frame_geometry(int width, int height, std::vector<u32> output);
     [[nodiscard]] u32 color_bytes() const;
     [[nodiscard]] u32 buffer_stride() const;
     [[nodiscard]] int color_buffer(int relative) const;

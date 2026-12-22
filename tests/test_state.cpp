@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <string>
 
@@ -40,19 +41,21 @@ SystemConfig base_config(const std::string& bios) {
 }
 
 struct VoodooStateFiles {
-    const std::string bios = unique_state("voodoo_firmware") + ".bin";
-    const std::string snapshot = unique_state("voodoo");
+    const std::filesystem::path directory = std::filesystem::path("temp") /
+        std::format("voodoo-state-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::string bios = (directory / "bios.bin").string();
+    const std::string snapshot = (directory / "state.obx").string();
 
     VoodooStateFiles() {
         // These tests never execute the firmware. Supply only the ROM image
         // required to construct a machine without external BIOS assets.
+        std::filesystem::create_directories(directory);
         write_file(bios, std::vector<u8>(0x10000, 0xff));
     }
 
     ~VoodooStateFiles() {
         std::error_code ec;
-        std::filesystem::remove(bios, ec);
-        std::filesystem::remove(snapshot, ec);
+        std::filesystem::remove_all(directory, ec);
     }
 
     SystemConfig config() const {
@@ -63,6 +66,34 @@ struct VoodooStateFiles {
         return cfg;
     }
 };
+
+void save_legacy_voodoo_mode(Machine& machine, const std::string& path, u32 tile_count) {
+    auto& v = *machine.voodoo();
+    v.write_reg(0x208, 0x00190026u);
+    machine.save_state(path);
+    auto bytes = read_file(path);
+    // Locate the consecutive saved registers by their values. Insert the tile
+    // count after saving to reproduce a file whose planes still use literal X.
+    const std::array regs{v.read_reg(0x208), v.read_reg(0x20c), v.read_reg(0x210),
+                          v.read_reg(0x214), v.read_reg(0x218)};
+    const auto* pattern = reinterpret_cast<const u8*>(regs.data());
+    const auto position = std::search(bytes.begin(), bytes.end(), pattern, pattern + sizeof regs);
+    if (position == bytes.end()) throw Error("missing Voodoo mode in snapshot fixture");
+    const u32 init1 = regs[3] | (tile_count << 4);
+    std::memcpy(&position[3 * sizeof(u32)], &init1, sizeof init1);
+
+    StateHeader header;
+    std::memcpy(&header, bytes.data(), sizeof header);
+    u32 crc = 0xffffffffu;
+    for (const u8 byte : std::span(bytes).subspan(header.header_size)) {
+        crc ^= byte;
+        for (unsigned bit = 0; bit < 8; ++bit)
+            crc = (crc & 1u) ? (crc >> 1) ^ 0xedb88320u : crc >> 1;
+    }
+    header.payload_crc = crc ^ 0xffffffffu;
+    std::memcpy(bytes.data(), &header, sizeof header);
+    write_file(path, bytes);
+}
 
 bool same_cpu(const CpuState& a, const CpuState& b) {
     if (a.eip != b.eip || a.eflags != b.eflags || a.cycles != b.cycles) return false;
@@ -293,4 +324,82 @@ TEST(state_voodoo_resumes_a_live_dac_transfer) {
     CHECK_EQ(target.bus().read32(fbi_init2) & 0xffu, 0x2au);
     target.bus().write32(dac_data, 0xe00u);
     CHECK_EQ(target.bus().read32(fbi_init2) & 0xffu, 0xa0u);
+}
+
+TEST(state_voodoo_repacks_legacy_color_depth_and_latched_scanout) {
+    const VoodooStateFiles files;
+    Machine machine(files.config());
+    auto& v = *machine.voodoo();
+    constexpr u32 dimensions = (32u << 16) | 127u;
+    constexpr u32 init2 = 2u << 11;
+    const u32 init1 = v.read_reg(0x214) | (2u << 4);
+    v.write_reg(0x210, 0);
+    v.write_reg(0x20c, dimensions);
+    v.write_reg(0x218, init2);
+    v.write_reg(0x118, (3u << 16) | 119u);
+    v.write_reg(0x11c, (5u << 16) | 29u);
+
+    constexpr std::array samples{std::pair{126u, 0u}, std::pair{0u, 1u}, std::pair{126u, 31u}};
+    const auto lfb = [](u32 pitch, u32 x, u32 y) { return 0x400000u + 2u * (pitch * y + x); };
+    v.write_reg(0x114, 1u << 4); // Write the back buffer, then latch blue output.
+    for (const auto [x, y] : samples) v.write16(lfb(127, x, y), 0x001fu);
+    v.write_reg(0x128, 0);
+    for (const auto [x, y] : samples) {
+        v.write_reg(0x114, 0); // The displayed plane has changed since the swap.
+        v.write16(lfb(127, x, y), 0x07e0u);
+        v.write_reg(0x114, 1u << 4);
+        v.write16(lfb(127, x, y), 0xf800u);
+        v.write_reg(0x114, 15u); // Depth-only LFB write format.
+        v.write16(lfb(127, x, y), u16(0x1234u + y));
+    }
+    save_legacy_voodoo_mode(machine, files.snapshot, 2);
+
+    for (int load = 0; load < 2; ++load) {
+        machine.load_state(files.snapshot);
+        const auto frame = v.frame();
+        CHECK_EQ(frame.width, 128);
+        CHECK_EQ(frame.height, 32);
+        CHECK_EQ(frame.stride, 128);
+        CHECK_EQ(frame.serial, 1u);
+        CHECK_EQ(v.display_swap_generation(), 1u);
+        CHECK_EQ((v.status() >> 10) & 3u, 1u);
+        CHECK_EQ(v.read_reg(0x20c), dimensions);
+        CHECK_EQ(v.read_reg(0x214), init1);
+        CHECK_EQ(v.read_reg(0x218), init2);
+        CHECK_EQ(v.read_reg(0x118), (3u << 16) | 119u);
+        CHECK_EQ(v.read_reg(0x11c), (5u << 16) | 29u);
+        if (frame.width != 128 || !frame.valid()) return;
+        for (const auto [x, y] : samples) {
+            CHECK_EQ(frame.pixels[y * 128u + x], 0xff0000ffu);
+            CHECK_EQ(frame.pixels[y * 128u + 127u], 0xff000000u);
+            const std::array expected{0x07e0u, 0xf800u, 0x1234u + y};
+            for (u32 plane = 0; plane < expected.size(); ++plane) {
+                v.write_reg(0x114, plane << 6);
+                CHECK_EQ(v.read16(lfb(128, x, y)), expected[plane]);
+                CHECK_EQ(v.read16(lfb(128, 127, y)), 0u);
+            }
+        }
+        machine.save_state(files.snapshot); // A widened snapshot must load unchanged.
+    }
+}
+
+TEST(state_voodoo_keeps_legacy_pitch_when_depth_plane_is_partial) {
+    const VoodooStateFiles files;
+    Machine machine(files.config());
+    auto& v = *machine.voodoo();
+    v.write_reg(0x20c, (512u << 16) | 767u);
+    v.write_reg(0x218, 192u << 11);
+    constexpr u32 last_depth = 0x400000u + (512u << 10) - 2;
+    v.write_reg(0x114, 15u);
+    v.write16(last_depth, 0x4321u);
+    v.write_reg(0x114, 2u << 6);
+    save_legacy_voodoo_mode(machine, files.snapshot, 12);
+
+    machine.load_state(files.snapshot);
+    CHECK_EQ(v.frame().width, 767);
+    CHECK_EQ(v.read16(last_depth), 0x4321u);
+    v.write_reg(0x214, v.read_reg(0x214));
+    v.write_reg(0x218, (192u << 11) | 2u); // Unrelated bits may change.
+    CHECK_EQ(v.frame().width, 767);
+    CHECK_EQ(v.read16(last_depth), 0x4321u);
 }
