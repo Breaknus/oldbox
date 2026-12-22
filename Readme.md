@@ -24,6 +24,10 @@ SDL3-фронтендом. Проект написан с нуля по перв
 ## Быстрый старт
 
 Требования: CMake ≥ 3.25, компилятор с C++20, Python 3.
+
+Сборка на Apple Silicon и запуск `OldBox.app` из Finder описаны в
+[docs/macos.md](docs/macos.md). Пресет сборки — `macos-release`.
+
 Windows-сборка (Visual Studio 2026, MSVC, без `as`/`ld`) описана в
 [docs/windows.md](docs/windows.md):
 `build-windows.bat` или `cmake --preset windows-vs2026` + `cmake --build --preset windows-vs2026-release`.

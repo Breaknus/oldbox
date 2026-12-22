@@ -145,7 +145,7 @@ struct CommandLine {
     std::vector<std::string> warnings;
 };
 
-CommandLine parse_command_line(int argc, char** argv);
+CommandLine parse_command_line(int argc, char** argv, SystemConfig defaults = {});
 void print_usage(const char* argv0);
 std::string cpu_name(CpuModel model);
 u32 cpu_mhz(CpuModel model);
