@@ -1207,6 +1207,21 @@ u8 ncc_y(const std::array<u32, 12>& table, unsigned index) {
 }
 } // namespace
 
+Voodoo::Texel Voodoo::decode_texture_rgb565(u16 value) {
+    const Rgba8 color = expand_565(value);
+    return {color.r, color.g, color.b, color.a};
+}
+
+Voodoo::Texel Voodoo::decode_texture_argb4444(u16 value) {
+    return {expand4((value >> 8) & 0xfu), expand4((value >> 4) & 0xfu),
+            expand4(value & 0xfu), expand4(value >> 12)};
+}
+
+Voodoo::Texel Voodoo::fetch_palette_texel(u8 index, u8 alpha) const {
+    const u32 color = clut_[index];
+    return {u8(color >> 16), u8(color >> 8), u8(color), alpha};
+}
+
 Voodoo::Texel Voodoo::fetch_texel(const TextureSampler& sampler, std::size_t address) const {
     Texel out;
     const int format = sampler.format;
@@ -1240,13 +1255,8 @@ Voodoo::Texel Voodoo::fetch_texel(const TextureSampler& sampler, std::size_t add
             out.r = out.g = out.b = i;
             break;
         }
-        case 5: { // 8-bit palette
-            const u32 p = clut_[v];
-            out.r = u8(p >> 16);
-            out.g = u8(p >> 8);
-            out.b = u8(p);
-            break;
-        }
+        case 5: // 8-bit palette
+            return fetch_palette_texel(v);
         default:
             break;
         }
@@ -1268,10 +1278,7 @@ Voodoo::Texel Voodoo::fetch_texel(const TextureSampler& sampler, std::size_t add
             break;
         }
         case 10: // RGB 5-6-5
-            out.r = expand5((v >> 11) & 31u);
-            out.g = expand6((v >> 5) & 63u);
-            out.b = expand5(v & 31u);
-            break;
+            return decode_texture_rgb565(v);
         case 11: // ARGB 1-5-5-5
             out.a = (v & 0x8000u) ? 255 : 0;
             out.r = expand5((v >> 10) & 31u);
@@ -1279,23 +1286,13 @@ Voodoo::Texel Voodoo::fetch_texel(const TextureSampler& sampler, std::size_t add
             out.b = expand5(v & 31u);
             break;
         case 12: // ARGB 4-4-4-4
-            out.a = expand4((v >> 12) & 0xfu);
-            out.r = expand4((v >> 8) & 0xfu);
-            out.g = expand4((v >> 4) & 0xfu);
-            out.b = expand4(v & 0xfu);
-            break;
+            return decode_texture_argb4444(v);
         case 13: // alpha/intensity 8-8
             out.a = u8(v >> 8);
             out.r = out.g = out.b = u8(v);
             break;
-        case 14: { // alpha/palette 8-8
-            out.a = u8(v >> 8);
-            const u32 p = clut_[v & 0xffu];
-            out.r = u8(p >> 16);
-            out.g = u8(p >> 8);
-            out.b = u8(p);
-            break;
-        }
+        case 14: // alpha/palette 8-8
+            return fetch_palette_texel(u8(v), u8(v >> 8));
         default:
             break;
         }
@@ -1339,10 +1336,37 @@ Voodoo::Texel Voodoo::sample_level(const TextureSampler& sampler, int level,
 
     const auto col1 = column(std::min(i0 + 1, max_coord));
     const auto row1 = row(std::min(j0 + 1, max_coord));
-    const Texel c00 = fetch_texel(sampler, row0 + col0);
-    const Texel c10 = fetch_texel(sampler, row0 + col1);
-    const Texel c01 = fetch_texel(sampler, row1 + col0);
-    const Texel c11 = fetch_texel(sampler, row1 + col1);
+    const auto gather = [&](auto fetch) {
+        return std::array{fetch(row0 + col0), fetch(row0 + col1),
+                          fetch(row1 + col0), fetch(row1 + col1)};
+    };
+    const auto [c00, c10, c01, c11] = [&] {
+        const std::size_t mask = sampler.mask;
+        if (mask) {
+            const u8* memory = tmu_.data();
+            const auto read16 = [&](std::size_t address) {
+                // Mip bases, row strides and 16-bit columns are even.
+                // The power-of-two mask preserves alignment at the RAM boundary.
+                address &= mask;
+                return u16(u16(memory[address]) | (u16(memory[address + 1]) << 8));
+            };
+            switch (sampler.format) {
+            case 5:
+                return gather([&](std::size_t address) {
+                    return fetch_palette_texel(memory[address & mask]);
+                });
+            case 10:
+                return gather([&](std::size_t address) {
+                    return decode_texture_rgb565(read16(address));
+                });
+            case 12:
+                return gather([&](std::size_t address) {
+                    return decode_texture_argb4444(read16(address));
+                });
+            }
+        }
+        return gather([&](std::size_t address) { return fetch_texel(sampler, address); });
+    }();
     const auto lerp = [&](u8 a, u8 b, u8 c, u8 d) {
         const float top = float(a) + (float(b) - float(a)) * fu;
         const float bottom = float(c) + (float(d) - float(c)) * fu;
@@ -1630,27 +1654,29 @@ void Voodoo::shade_pixel(int x, int y, int screen_y, const Params& p, bool subpi
             t = 0.0f;
         }
 
-        float dsdx = p.dsdx, dtdx = p.dtdx, dsdy = p.dsdy, dtdy = p.dtdy;
-        if (perspective && std::abs(winv) > 1e-9f) {
-            const float w2 = winv * winv;
-            dsdx = (p.dsdx * winv - sw * p.dwdx) / w2;
-            dtdx = (p.dtdx * winv - tw * p.dwdx) / w2;
-            dsdy = (p.dsdy * winv - sw * p.dwdy) / w2;
-            dtdy = (p.dtdy * winv - tw * p.dwdy) / w2;
-        }
-        const float gx = std::hypot(dsdx, dtdx);
-        const float gy = std::hypot(dsdy, dtdy);
-        const float texels = std::max(gx, gy);
-        float lod = texels > 1e-9f ? std::log2(texels) : 0.0f;
-
         const u32 tlod = sampler->tlod;
         const float lodmin = float(tlod & 0x3fu) / 4.0f;
         const float lodmax = std::min(8.0f, float((tlod >> 6) & 0x3fu) / 4.0f);
-        const float lodbias = float(sign_extend<i32>((tlod >> 12) & 0x3fu, 6)) / 4.0f;
-        lod += lodbias;
-        if (tmode & (1u << 4)) lod += 0.375f;
-        lod = std::clamp(lod, 0.0f, 8.0f);
-        if (lodmin <= lodmax) lod = std::clamp(lod, lodmin, lodmax);
+        float lod = lodmin;
+        if (lodmin != lodmax) {
+            float dsdx = p.dsdx, dtdx = p.dtdx, dsdy = p.dsdy, dtdy = p.dtdy;
+            if (perspective && std::abs(winv) > 1e-9f) {
+                const float w2 = winv * winv;
+                dsdx = (p.dsdx * winv - sw * p.dwdx) / w2;
+                dtdx = (p.dtdx * winv - tw * p.dwdx) / w2;
+                dsdy = (p.dsdy * winv - sw * p.dwdy) / w2;
+                dtdy = (p.dtdy * winv - tw * p.dwdy) / w2;
+            }
+            const float gx = std::hypot(dsdx, dtdx);
+            const float gy = std::hypot(dsdy, dtdy);
+            const float texels = std::max(gx, gy);
+            lod = texels > 1e-9f ? std::log2(texels) : 0.0f;
+            const float lodbias = float(sign_extend<i32>((tlod >> 12) & 0x3fu, 6)) / 4.0f;
+            lod += lodbias;
+            if (tmode & (1u << 4)) lod += 0.375f;
+            lod = std::clamp(lod, 0.0f, 8.0f);
+            if (lodmin <= lodmax) lod = std::clamp(lod, lodmin, lodmax);
+        }
         if (tlod & (1u << 23)) lod = std::floor(lod);
 
         const bool minification = lod > lodmin;

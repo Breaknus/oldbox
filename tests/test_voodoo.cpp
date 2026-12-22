@@ -995,27 +995,84 @@ TEST(voodoo_texture_bilinear_tracks_layout_texels_and_palette_between_triangles)
     CHECK_EQ(draw(), 0x0000ff00u);
 }
 
-TEST(voodoo_texture_bilinear_wraps_coordinates_and_three_mib_texture_memory) {
-    Gpu g(Voodoo::TextureLodLayout::Sst1, 3);
+TEST(voodoo_texture_bilinear_palette_blends_four_taps_and_reads_palette_updates) {
+    Gpu g;
+    setup_texture(g, (5u << 8) | (1u << 2));
+    g.voodoo.write32(0x800000, 0x0504);
+    g.voodoo.write32(0x800200, 0x0706);
+    g.voodoo.write_reg(0x334, 0x82ff0000u); // Index 4: red.
+    g.voodoo.write_reg(0x338, 0x8200ff00u); // Index 5: green.
+    g.voodoo.write_reg(0x334, 0x830000ffu); // Index 6: blue.
+    g.voodoo.write_reg(0x338, 0x83ffffffu); // Index 7: white.
+    g.set_st(0.75f, 1.25f); // Tap weights 3/16, 1/16, 9/16, and 3/16.
+    textured_triangle(g);
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), 0x006341bdu); // (96, 64, 191) before RGB565 writeback.
+
+    g.voodoo.write_reg(0x338, 0x83000000u); // Change the fourth tap to black.
+    textured_triangle(g);
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), 0x0031108cu);
+}
+
+TEST(voodoo_texture_bilinear_wraps_coordinates_and_texture_memory) {
     constexpr u32 bilinear_565 = (10u << 8) | (1u << 2);
-    setup_texture(g, bilinear_565);
-    const auto memory = g.voodoo.texture_memory();
-    const std::size_t base = memory.size() - 8;
-    g.voodoo.write_reg(0x30c, u32(base / 8));
+    for (const u32 memory_mb : {3u, 4u}) {
+        Gpu g(Voodoo::TextureLodLayout::Sst1, memory_mb);
+        setup_texture(g, bilinear_565);
+        const auto memory = g.voodoo.texture_memory();
+        const std::size_t base = memory.size() - 8;
+        g.voodoo.write_reg(0x30c, u32(base / 8));
 
-    // At S=0, the left tap wraps to S=255 and the right tap is at S=0.
-    // The latter crosses the end of TREX memory only in the second row.
-    memory[503] = memory[1015] = 0xf8; // Red, S=255, rows 0 and 1.
-    memory[base] = memory[504] = 0x1f;  // Blue, S=0, rows 0 and 1.
-    g.set_st(0.0f, 1.0f);
+        // The left taps wrap to S=255. The right taps are at S=0, on
+        // opposite sides of the TREX memory limit.
+        memory[503] = 0xf8; // Red, S=255, row 0.
+        memory[base] = 0xe0; // Green, S=0, row 0.
+        memory[base + 1] = 0x07;
+        memory[1014] = 0x1f; // Blue, S=255, row 1.
+        memory[504] = memory[505] = 0xff; // White, S=0, row 1.
+        g.set_st(0.25f, 1.25f); // Tap weights 1/16, 3/16, 3/16, and 9/16.
+        textured_triangle(g);
+        g.swap();
+        CHECK_EQ(g.pixel(5, 5), 0x009cbebdu);
+
+        g.voodoo.write_reg(0x300, bilinear_565 | (1u << 6)); // Clamp S.
+        textured_triangle(g);
+        g.swap();
+        CHECK_EQ(g.pixel(5, 5), 0x00bdffbdu);
+    }
+}
+
+TEST(voodoo_texture_fixed_fractional_lod_preserves_filtering_and_quantization) {
+    Gpu g;
+    // Only magnification enables bilinear. Trilinear uses both mip levels
+    // when magnification selects bilinear and the quantized LOD is fractional.
+    setup_texture(g, (12u << 8) | 1u | (1u << 2) | (1u << 30));
+    g.voodoo.write_reg(0x104, (1u << 27) | 5u); // RGB and alpha from TREX.
+    constexpr u32 fixed_half_lod = 2u | (2u << 6) | (12u << 12); // LOD 0.5, bias +3.
+    g.voodoo.write_reg(0x304, fixed_half_lod);
+    g.voodoo.write32(Gpu::texture_load16(0, 1, 0), 0x1f000000u);
+    g.voodoo.write32(Gpu::texture_load16(2, 1, 0), 0x000040f0u);
+    g.voodoo.write32(Gpu::texture_load16(0, 2, 0), 0x800f0000u);
+    g.voodoo.write32(Gpu::texture_load16(2, 2, 0), 0x0000ffffu);
+    g.voodoo.write32(Gpu::texture_load16(0, 0, 1), 0x40f01f00u);
+    g.voodoo.write32(Gpu::texture_load16(0, 1, 1), 0xffff800fu);
+
+    // W varies across the triangle. At (5,5), W=0.5 and projection
+    // gives S=1.75 and T=2.25. The fixed range overrides the biased LOD.
+    g.set_st(0.875f, 1.125f, 0.1875f);
+    g.voodoo.write_reg(0x05c, Gpu::fixed30(0.0625f));
+
+    g.voodoo.write_reg(0x10c, (129u << 24) | 5u); // Pass only at alpha 129.
     textured_triangle(g);
     g.swap();
-    CHECK_EQ(g.pixel(5, 5), 0x00840084u);
+    CHECK_EQ(g.pixel(5, 5), 0x006b51adu); // Blend of LOD 0 and 1.
 
-    g.voodoo.write_reg(0x300, bilinear_565 | (1u << 6)); // Clamp S.
+    g.voodoo.write_reg(0x304, fixed_half_lod | (1u << 23));
+    g.voodoo.write_reg(0x10c, (132u << 24) | 5u); // Pass only at alpha 132.
     textured_triangle(g);
     g.swap();
-    CHECK_EQ(g.pixel(5, 5), 0x000000ffu);
+    CHECK_EQ(g.pixel(5, 5), 0x006341bdu); // Quantized to LOD 0.
 }
 
 TEST(voodoo_texture_trilinear_samples_both_mip_levels) {

@@ -127,6 +127,9 @@ private:
     [[nodiscard]] u32 texture_base(int first) const;
     [[nodiscard]] std::size_t texture_address(int level, int s, int t) const;
     [[nodiscard]] TextureSampler make_texture_sampler() const;
+    [[nodiscard]] static Texel decode_texture_rgb565(u16 value);
+    [[nodiscard]] static Texel decode_texture_argb4444(u16 value);
+    [[nodiscard]] Texel fetch_palette_texel(u8 index, u8 alpha = 255) const;
     [[nodiscard]] Texel fetch_texel(const TextureSampler& sampler, std::size_t address) const;
     [[nodiscard]] Texel sample_level(const TextureSampler& sampler, int level,
                                      float s, float t, bool bilinear) const;
