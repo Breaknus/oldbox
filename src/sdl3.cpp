@@ -813,8 +813,12 @@ int run_sdl_frontend(Machine& machine) {
         const int frames_run = run_sdl_guest_frames(next_frame, service_events, running,
             [&] { return console.paused(); },
             [&] {
+                const auto* voodoo = machine.voodoo();
+                const u64 swap_before = voodoo ? voodoo->display_swap_generation() : 0;
                 machine.run_frame();
                 push_audio(st, machine);
+                return voodoo && voodoo->display_swap_generation() != swap_before &&
+                       machine.active_video() == voodoo;
             }, SDL_GetTicksNS);
         if (running()) {
             render_frame(st, machine);

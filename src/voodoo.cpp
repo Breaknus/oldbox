@@ -2238,7 +2238,10 @@ void Voodoo::swap_buffers() {
     // of the relative draw selection in fbzMode.
     display_buffer_ = color_buffer(1);
     draw_buffer_ = display_buffer_;
-    if (!passthrough_) output_enabled_ = true;
+    if (!passthrough_) {
+        output_enabled_ = true;
+        ++display_swap_generation_;
+    }
     update_output();
     ++frames_;
 }

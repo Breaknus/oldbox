@@ -327,6 +327,35 @@ TEST(voodoo_solid_triangle_frame_and_swap) {
     CHECK_EQ((g.voodoo.status() >> 10) & 3u, 1u);
 }
 
+TEST(voodoo_display_swap_generation_tracks_visible_swaps) {
+    Bus bus(16u * 1024u * 1024u);
+    Voodoo v(bus, 2);
+    const u64 initial_generation = v.display_swap_generation();
+    v.write_reg(0x128, 0); // Swap while VGA passthrough is selected.
+    CHECK_EQ(v.frames(), 1u);
+    CHECK_EQ(v.display_swap_generation(), initial_generation);
+
+    v.write_reg(0x210, 0); // Select Voodoo output for the next swap.
+    CHECK(!v.output_active());
+    CHECK_EQ(v.display_swap_generation(), initial_generation);
+    v.write_reg(0x128, 0);
+    CHECK(v.output_active());
+    CHECK_EQ(v.display_swap_generation(), initial_generation + 1);
+
+    v.tick(4'000'000);
+    CHECK_EQ(v.frames(), 3u);
+    CHECK_EQ(v.display_swap_generation(), initial_generation + 1);
+    v.write_reg(0x128, 0);
+    CHECK_EQ(v.display_swap_generation(), initial_generation + 2);
+
+    v.reset();
+    CHECK_EQ(v.frames(), 0u);
+    CHECK_EQ(v.display_swap_generation(), initial_generation + 2);
+    v.write_reg(0x210, 0);
+    v.write_reg(0x128, 0);
+    CHECK_EQ(v.display_swap_generation(), initial_generation + 3);
+}
+
 TEST(voodoo_relative_buffers_keep_back_draws_off_scanout_until_swap) {
     Gpu g;
     g.voodoo.write_reg(0x148, 0xff0000);
@@ -1484,12 +1513,17 @@ TEST(voodoo_parallel_save_and_load_pending_commands) {
     // Save without a read, swap, or tick to make the preceding draws visible.
     source.save_state(snapshot);
     CHECK(v.raster_stats().worker_pixels > 0);
+    v.write_reg(0x128, 0);
+    const u64 live_swap_generation = v.display_swap_generation();
+    CHECK_EQ(v.frames(), 1u);
     // Worker copies now differ from the saved red TMU and green framebuffer.
     // Queue another draw to exercise the load barrier as well.
     v.write32(0x800000, 0x001f001fu);
     v.write_reg(0x080, 0);
     CHECK_EQ(v.read32(0x800000), 0x001f001fu);
     source.load_state(snapshot);
+    CHECK_EQ(v.frames(), 0u);
+    CHECK_EQ(v.display_swap_generation(), live_swap_generation);
     CHECK_EQ(v.read32(0x800000), 0xf800f800u);
     CHECK_EQ(v.read32(0x400000u + 2 * (10 * 640 + 10)), 0x07e007e0u);
     CHECK_EQ(v.triangles(), 1u);

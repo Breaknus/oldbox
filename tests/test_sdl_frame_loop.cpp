@@ -14,6 +14,7 @@ struct GuestBatch {
     bool running = true;
     bool paused = false;
     bool stop_on_first_step = false;
+    std::size_t present_after_step = 0;
     std::vector<Event> pending;
     std::vector<Event> arriving_during_first_step;
     std::vector<Event> dispatched;
@@ -37,6 +38,7 @@ struct GuestBatch {
                     pending.swap(arriving_during_first_step);
                     if (stop_on_first_step) running = false;
                 }
+                return input_at_step.size() == present_after_step;
             },
             [&] { return ticks; });
     }
@@ -62,6 +64,34 @@ TEST(sdl_frame_loop_catch_up_dispatches_input_in_order_before_next_step) {
     CHECK_EQ(batch.next_frame, 3 * sdl_frame_ns);
     CHECK(batch.input_at_step.front().empty());
     CHECK((batch.input_at_step.at(1) == std::vector{Event::KeyDown, Event::MouseMotion, Event::KeyUp}));
+}
+
+TEST(sdl_frame_loop_yields_after_swap_and_resumes_catch_up) {
+    GuestBatch batch;
+    batch.ticks = 4 * sdl_frame_ns;
+    batch.present_after_step = 1;
+    batch.arriving_during_first_step = {Event::KeyDown};
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.polls, 1);
+    CHECK_EQ(batch.next_frame, sdl_frame_ns);
+    CHECK(batch.input_at_step.front().empty());
+
+    // The next iteration still services events before catching up.
+    CHECK_EQ(batch.run(), 3);
+    CHECK_EQ(batch.polls, 4);
+    CHECK_EQ(batch.next_frame, 4 * sdl_frame_ns);
+    CHECK(batch.input_at_step.at(1) == std::vector{Event::KeyDown});
+}
+
+TEST(sdl_frame_loop_yields_after_swap_in_a_catch_up_step) {
+    GuestBatch batch;
+    batch.ticks = 4 * sdl_frame_ns;
+    batch.present_after_step = 2;
+    batch.arriving_during_first_step = {Event::MouseMotion};
+    CHECK_EQ(batch.run(), 2);
+    CHECK_EQ(batch.polls, 2);
+    CHECK_EQ(batch.next_frame, 2 * sdl_frame_ns);
+    CHECK(batch.input_at_step.at(1) == std::vector{Event::MouseMotion});
 }
 
 TEST(sdl_frame_loop_quit_prevents_further_guest_steps) {
