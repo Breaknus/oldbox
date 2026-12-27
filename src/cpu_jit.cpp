@@ -155,7 +155,8 @@ public:
     bool run(Cpu& cpu, u64 deadline, u64 instruction_limit);
 
 private:
-    enum class Op : u8 { invalid, nop, copy, immediate, lea, alu, incdec, branch, jump, x87 };
+    enum class Op : u8 { invalid, nop, copy, immediate, lea, alu, incdec, branch, jump,
+                         push, pop, call, ret, x87 };
     struct Instruction {
         Cpu::DecodedInstruction decoded;
         Op op = Op::invalid;
@@ -194,6 +195,8 @@ private:
     static Instruction decode(const u8* code);
     Native compile(Block& block, const u8* code, u32 available);
     static u8* ram_address(Context* ctx, u32 offset, u32 access) noexcept;
+    static bool push_stack(Context* ctx, u32 value) noexcept;
+    static u8* stack_read_address(Context* ctx) noexcept;
     static void emit_instruction(A64& a, const Instruction& ins, u32 ip, unsigned completed,
                                  std::array<unsigned, 2 * max_instructions>& exits, unsigned& exit_count);
     static void emit_alu(A64& a, const Instruction& ins);
@@ -263,7 +266,30 @@ CpuJit::Instruction CpuJit::decode(const u8* code) {
         break;
     case Decoded::ordinary:
         if (op == 0x90) ins.op = Op::nop;
-        else if (op == 0xeb || op == 0xe9) {
+        else if (op >= 0x50 && op <= 0x5f) {
+            ins.op = op < 0x58 ? Op::push : Op::pop;
+            ins.reg = op & 7;
+        } else if (op == 0x68 || op == 0x6a) {
+            ins.op = Op::push;
+            ins.rhs_imm = true;
+            ins.immediate = op == 0x6a ? u32(i32(i8(code[1]))) : le32(code + 1);
+            d.length = op == 0x6a ? 2 : 5;
+        } else if (op == 0xff) {
+            Cpu::decode_ram_modrm(code, d);
+            if (d.reg == 6) {
+                ins.op = Op::push;
+                ins.reg = d.rm;
+                ins.width = 4;
+            }
+        } else if (op == 0xe8) {
+            ins.op = Op::call;
+            d.length = 5;
+            d.literal = le32(code + 1);
+        } else if (op == 0xc3 || op == 0xc2) {
+            ins.op = Op::ret;
+            d.length = op == 0xc2 ? 3 : 1;
+            ins.immediate = op == 0xc2 ? le16(code + 1) : 0;
+        } else if (op == 0xeb || op == 0xe9) {
             ins.op = Op::jump;
             d.length = op == 0xeb ? 2 : 5;
             d.literal = op == 0xeb ? u32(i32(i8(code[1]))) : le32(code + 1);
@@ -339,6 +365,25 @@ u8* CpuJit::ram_address(Context* ctx, u32 offset, u32 access) noexcept {
     return bus.plain_ram_span(masked, width);
 }
 
+bool CpuJit::push_stack(Context* ctx, u32 value) noexcept {
+    auto& cpu = *ctx->cpu;
+    if (!cpu.stack32()) return false;
+    const u32 sp = cpu.state_.gpr[4] - 4;
+    const u32 access = 4 | (u32(SegReg::ss) << 4) | 0x80u;
+    auto* ram = ram_address(ctx, sp, access);
+    if (!ram) return false;
+    // Commit ESP only once the write can no longer fault or modify this block.
+    put_le32(ram, value);
+    cpu.state_.gpr[4] = sp;
+    return true;
+}
+
+u8* CpuJit::stack_read_address(Context* ctx) noexcept {
+    auto& cpu = *ctx->cpu;
+    if (!cpu.stack32()) return nullptr;
+    return ram_address(ctx, cpu.state_.gpr[4], 4 | (u32(SegReg::ss) << 4));
+}
+
 void CpuJit::emit_offset(A64& a, const Cpu::DecodedInstruction& d) {
     using enum A64::Reg;
     a.imm(x1, d.literal);
@@ -382,7 +427,7 @@ void CpuJit::emit_instruction(A64& a, const Instruction& ins, u32 ip, unsigned c
     using enum A64::Reg;
     const auto& d = ins.decoded;
     const bool memory = d.mod != 3;
-    if (memory && (ins.op == Op::copy || ins.op == Op::alu || ins.op == Op::x87)) {
+    if (memory && (ins.op == Op::copy || ins.op == Op::alu || ins.op == Op::x87 || ins.op == Op::push)) {
         emit_offset(a, d);
         a.move(x0, x19);
         a.imm(x2, u32(ins.width) | (u32(d.segment) << 4) |
@@ -429,6 +474,35 @@ void CpuJit::emit_instruction(A64& a, const Instruction& ins, u32 ip, unsigned c
         a.imm(x0, ip + d.length + d.literal);
         a.store(x0, x19, offsetof(Context, next_eip));
         break;
+    case Op::push:
+    case Op::call:
+        // In particular PUSH ESP and PUSH [ESP+disp] consume the old ESP.
+        if (ins.op == Op::call) a.imm(x1, ip + d.length);
+        else if (ins.rhs_imm) a.imm(x1, ins.immediate);
+        else if (memory) a.load(x1, x4, 0);
+        else a.load(x1, x20, 4 * ins.reg);
+        a.move(x0, x19);
+        a.call(push_stack);
+        emit_exit(a, 0x37000060, completed, exits, exit_count); // TBNZ x0, #0, +12
+        if (ins.op == Op::call) {
+            a.imm(x0, ip + d.length + d.literal);
+            a.store(x0, x19, offsetof(Context, next_eip));
+        }
+        break;
+    case Op::pop:
+    case Op::ret:
+        a.move(x0, x19);
+        a.call(stack_read_address);
+        emit_exit(a, 0xb5000060, completed, exits, exit_count); // CBNZ x0, +12
+        a.load(x1, x0, 0);
+        a.load(x2, x20, 4 * 4);
+        a.imm(x3, 4 + ins.immediate);
+        a.alu(A64::add, x2, x2, x3);
+        a.store(x2, x20, 4 * 4);
+        // POP ESP replaces the incremented pointer with the popped value.
+        if (ins.op == Op::pop) a.store(x1, x20, 4 * ins.reg);
+        else a.store(x1, x19, offsetof(Context, next_eip));
+        break;
     case Op::x87:
         a.load(x0, x19, offsetof(Context, cpu), 8);
         a.imm(x1, ip);
@@ -454,7 +528,7 @@ CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available) {
         instructions[count++] = ins;
         length += ins.decoded.length;
         uses_fpu |= ins.op == Op::x87;
-        if (ins.op == Op::branch || ins.op == Op::jump) break;
+        if (ins.op == Op::branch || ins.op == Op::jump || ins.op == Op::call || ins.op == Op::ret) break;
     }
 
     if (count < 2) {
