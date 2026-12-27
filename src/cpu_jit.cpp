@@ -118,6 +118,7 @@ private:
         u32 next_eip;
     };
     using Native = unsigned (*)(Context*, CpuState*) noexcept;
+    using RamAddress = u8* (*)(Context*, u32) noexcept;
     static constexpr unsigned set_count = 16384, way_count = 4;
     struct Set {
         std::array<u64, way_count> tags{}; // full linear address and EIP
@@ -141,7 +142,10 @@ private:
 
     static Instruction decode(const u8* code);
     Native compile(Block& block, const u8* code, u32 available, u32 ip, Set& set, unsigned way);
-    static u8* ram_address(Context* ctx, u32 offset, u32 access) noexcept;
+    template<SegReg Seg, u32 Width, bool Write>
+    static u8* ram_address(Context* ctx, u32 offset) noexcept;
+    template<SegReg Seg>
+    static RamAddress select_ram_address(u8 width, bool write) noexcept;
     static bool push_stack(Context* ctx, u32 value) noexcept;
     static u8* stack_read_address(Context* ctx) noexcept;
     static void emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsigned completed,
@@ -282,18 +286,17 @@ CpuJit::Instruction CpuJit::decode(const u8* code) {
     return ins;
 }
 
-u8* CpuJit::ram_address(Context* ctx, u32 offset, u32 access) noexcept {
+template<SegReg Seg, u32 Width, bool Write>
+u8* CpuJit::ram_address(Context* ctx, u32 offset) noexcept {
     auto& cpu = *ctx->cpu;
     auto& bus = cpu.bus_;
-    const u32 width = access & 15u;
-    const auto& seg = cpu.state_.seg[(access >> 4) & 7u];
-    const bool write = (access & 0x80u) != 0;
+    const auto& seg = cpu.state_.seg[unsigned(Seg)];
     const bool code = (seg.access & 0x18u) == 0x18u;
-    if (!seg.valid || Cpu::segment_limit_fault(seg, offset, width) ||
-        (write ? code || !(seg.access & 2u) : code && !(seg.access & 2u))) return nullptr;
+    if (!seg.valid || Cpu::segment_limit_fault(seg, offset, Width) ||
+        (Write ? code || !(seg.access & 2u) : code && !(seg.access & 2u))) return nullptr;
 
     const u32 linear = seg.base + offset;
-    if ((linear & 0xfffu) > 0x1000u - width) return nullptr;
+    if ((linear & 0xfffu) > 0x1000u - Width) return nullptr;
     u32 phys = linear;
     if (cpu.state_.cr0 & 0x80000000u) {
         const u32 tag = linear >> 12;
@@ -301,24 +304,34 @@ u8* CpuJit::ram_address(Context* ctx, u32 offset, u32 access) noexcept {
         const u32 flags = cpu.tlb_flags_[page];
         const bool user = cpu.cpl() == 3;
         if (!flags || cpu.tlb_tag_[page] != tag || (user && !(flags & 4u)) ||
-            (write && (!(flags & 16u) || (!(flags & 2u) && (user || (cpu.state_.cr0 & 0x10000u))))))
+            (Write && (!(flags & 16u) || (!(flags & 2u) && (user || (cpu.state_.cr0 & 0x10000u))))))
             return nullptr;
         phys = cpu.tlb_phys_[page] | (linear & 0xfffu);
     }
     const u32 masked = phys & bus.a20_mask_;
     // Compare physical spans after A20 masking, so aliases cannot modify
     // any already-validated instruction inside the running block.
-    if (write && u64(masked) < u64(ctx->code_phys) + ctx->code_size &&
-                 u64(ctx->code_phys) < u64(masked) + width) return nullptr;
-    return bus.plain_ram_span(masked, width);
+    if (Write && u64(masked) < u64(ctx->code_phys) + ctx->code_size &&
+                 u64(ctx->code_phys) < u64(masked) + Width) return nullptr;
+    return bus.plain_ram_span(masked, Width);
+}
+
+template<SegReg Seg>
+CpuJit::RamAddress CpuJit::select_ram_address(u8 width, bool write) noexcept {
+    switch (width) {
+    case 1: return write ? ram_address<Seg, 1, true> : ram_address<Seg, 1, false>;
+    case 2: return write ? ram_address<Seg, 2, true> : ram_address<Seg, 2, false>;
+    case 4: return write ? ram_address<Seg, 4, true> : ram_address<Seg, 4, false>;
+    case 8: return write ? ram_address<Seg, 8, true> : ram_address<Seg, 8, false>;
+    default: return nullptr;
+    }
 }
 
 bool CpuJit::push_stack(Context* ctx, u32 value) noexcept {
     auto& cpu = *ctx->cpu;
     if (!cpu.stack32()) return false;
     const u32 sp = cpu.state_.gpr[4] - 4;
-    const u32 access = 4 | (u32(SegReg::ss) << 4) | 0x80u;
-    auto* ram = ram_address(ctx, sp, access);
+    auto* ram = ram_address<SegReg::ss, 4, true>(ctx, sp);
     if (!ram) return false;
     // Commit ESP only once the write can no longer fault or modify this block.
     put_le32(ram, value);
@@ -329,7 +342,7 @@ bool CpuJit::push_stack(Context* ctx, u32 value) noexcept {
 u8* CpuJit::stack_read_address(Context* ctx) noexcept {
     auto& cpu = *ctx->cpu;
     if (!cpu.stack32()) return nullptr;
-    return ram_address(ctx, cpu.state_.gpr[4], 4 | (u32(SegReg::ss) << 4));
+    return ram_address<SegReg::ss, 4, false>(ctx, cpu.state_.gpr[4]);
 }
 
 void CpuJit::emit_offset(Emitter& a, const Cpu::DecodedInstruction& d) {
@@ -376,11 +389,18 @@ void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsign
     const auto& d = ins.decoded;
     const bool memory = d.mod != 3;
     if (memory && (ins.op == Op::copy || ins.op == Op::alu || ins.op == Op::x87 || ins.op == Op::push)) {
+        // Only the access shape is static. The helper checks live CPU and bus state.
+        const bool write = ins.write && (ins.op != Op::alu || ins.rm_dest);
+        RamAddress address = nullptr;
+        switch (SegReg(d.segment)) {
+        case SegReg::ds: address = select_ram_address<SegReg::ds>(ins.width, write); break;
+        case SegReg::ss: address = select_ram_address<SegReg::ss>(ins.width, write); break;
+        default: break;
+        }
+        if (!address) { a.valid = false; return; }
         emit_offset(a, d);
         a.move(arg0, context);
-        a.imm(arg2, u32(ins.width) | (u32(d.segment) << 4) |
-                    (ins.write && (ins.op != Op::alu || ins.rm_dest) ? 0x80u : 0));
-        a.call(ram_address);
+        a.call(address);
         emit_exit(a, Success::pointer, completed, exits, exit_count);
         a.move(ram, result);
     }
