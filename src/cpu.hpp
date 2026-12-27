@@ -429,7 +429,7 @@ private:
     u16 opcode_cs_ = 0;
     unsigned instruction_bytes_ = 0;
     int cycles_ = 0;
-    // Only static 32-bit instruction fields, validated against live RAM
+    // Only static instruction fields, validated against CS.D and live RAM
     // before use. No address translations or host pointers survive a step.
     enum class DecodedOp : u8 { ordinary, alu, test, store, load, lea, jcc, mov_imm, incdec };
     struct DecodedInstruction {
@@ -447,7 +447,9 @@ private:
         u8 index = 4; // no index
         u8 scale = 0;
         u8 segment = u8(SegReg::ds);
+        bool cs32 = false;
     };
+    static_assert(sizeof(DecodedInstruction) == 32);
     friend class CpuJit;
     struct JitDeleter { void operator()(CpuJit* jit) const; };
     std::unique_ptr<CpuJit, JitDeleter> jit_;
@@ -492,7 +494,7 @@ private:
     std::array<DecodedInstruction, 4096> decode_cache_{};
     u64 decode_cache_hits_ = 0;
     static void decode_ram_modrm(const u8* code, DecodedInstruction& decoded);
-    static DecodedInstruction decode_ram_instruction(const u8* code);
+    static DecodedInstruction decode_ram_instruction(const u8* code, bool cs32);
     void execute_instruction();
     void execute_decoded(const DecodedInstruction& entry);
     void execute_opcode(u8 op);

@@ -13,11 +13,13 @@
 
 namespace oldbox {
 
-Cpu::DecodedInstruction Cpu::decode_ram_instruction(const u8* code) {
+Cpu::DecodedInstruction Cpu::decode_ram_instruction(const u8* code, bool cs32) {
     DecodedInstruction decoded;
     const u8 op = code[0];
+    const u8 default_size = cs32 ? 4 : 2;
+    decoded.cs32 = cs32;
     decoded.opcode = op;
-    decoded.size = (op & 1) ? 4 : 1;
+    decoded.size = (op & 1) ? default_size : 1;
     decoded.mod = 3;
     if (op < 0x40 && (op & 7) < 4) decoded.op = DecodedOp::alu;
     else if (op == 0x84 || op == 0x85) decoded.op = DecodedOp::test;
@@ -31,13 +33,14 @@ Cpu::DecodedInstruction Cpu::decode_ram_instruction(const u8* code) {
         return decoded;
     } else if (op >= 0xb0 && op <= 0xbf) {
         decoded.op = DecodedOp::mov_imm;
-        decoded.size = (op & 8) ? 4 : 1;
+        decoded.size = (op & 8) ? default_size : 1;
         decoded.reg = op & 7;
-        decoded.literal = decoded.size == 4 ? le32(code + 1) : code[1];
+        decoded.literal = decoded.size == 1 ? code[1] : (cs32 ? le32(code + 1) : le16(code + 1));
         decoded.length = 1 + decoded.size;
         return decoded;
     } else if (op >= 0x40 && op <= 0x4f) {
         decoded.op = DecodedOp::incdec;
+        decoded.size = default_size;
         decoded.reg = op & 7;
         decoded.length = 1;
         return decoded;
@@ -57,22 +60,34 @@ void Cpu::decode_ram_modrm(const u8* code, DecodedInstruction& decoded) {
     decoded.rm = raw & 7;
     u32 next = 2;
     if (decoded.mod != 3) {
-        decoded.base = decoded.rm;
-        if (decoded.rm == 4) {
-            const u8 sib = code[next++];
-            decoded.base = sib & 7;
-            decoded.index = (sib >> 3) & 7;
-            decoded.scale = sib >> 6;
+        if (!decoded.cs32) {
+            const bool direct = decoded.mod == 0 && decoded.rm == 6;
+            if (direct || decoded.mod == 2) {
+                decoded.literal = le16(code + next);
+                next += 2;
+            } else if (decoded.mod == 1) {
+                decoded.literal = u32(i32(i8(code[next++])));
+            }
+            if (!direct && (decoded.rm == 2 || decoded.rm == 3 || decoded.rm == 6))
+                decoded.segment = u8(SegReg::ss);
+        } else {
+            decoded.base = decoded.rm;
+            if (decoded.rm == 4) {
+                const u8 sib = code[next++];
+                decoded.base = sib & 7;
+                decoded.index = (sib >> 3) & 7;
+                decoded.scale = sib >> 6;
+            }
+            const bool no_base = decoded.mod == 0 && decoded.base == 5;
+            if (no_base || decoded.mod == 2) {
+                decoded.literal = le32(code + next);
+                next += 4;
+            } else if (decoded.mod == 1) {
+                decoded.literal = u32(i32(i8(code[next++])));
+            }
+            if (no_base) decoded.base = 8;
+            if (decoded.base == 4 || decoded.base == 5) decoded.segment = u8(SegReg::ss);
         }
-        const bool no_base = decoded.mod == 0 && decoded.base == 5;
-        if (no_base || decoded.mod == 2) {
-            decoded.literal = le32(code + next);
-            next += 4;
-        } else if (decoded.mod == 1) {
-            decoded.literal = u32(i32(i8(code[next++])));
-        }
-        if (no_base) decoded.base = 8;
-        if (decoded.base == 4 || decoded.base == 5) decoded.segment = u8(SegReg::ss);
     }
     decoded.length = u8(next);
 }
@@ -172,7 +187,7 @@ CpuJit::Instruction CpuJit::decode(const u8* code) {
     Instruction ins;
     const u8 op = code[0];
     auto& d = ins.decoded;
-    d = Cpu::decode_ram_instruction(code);
+    d = Cpu::decode_ram_instruction(code, true);
 
     using Decoded = Cpu::DecodedOp;
     switch (d.op) {
