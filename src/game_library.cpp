@@ -356,6 +356,32 @@ std::string make_unique_game_id(const Library& library, const std::string& title
     return base + "-" + std::to_string(std::time(nullptr));
 }
 
+std::vector<ScanViewItem> main_scan_items(const GameRecord& game, const std::string& disc_path) {
+    std::vector<ScanViewItem> items;
+    items.reserve(3);
+    auto add = [&items](const std::string& path, const std::string& caption) {
+        if (path.empty()) return;
+        for (const ScanViewItem& item : items)
+            if (item.path == path) return;
+        items.push_back(ScanViewItem{path, caption});
+    };
+    add(game.cover, "Обложка");
+    {
+        std::string caption = "Диск";
+        // The resolved path may point at any disc of a multi-disc set; label
+        // it with the matching DiscArtwork when there is one.
+        for (const DiscArtwork& disc : game.discs) {
+            if (disc.path == disc_path && !disc.label.empty()) {
+                caption += " · " + disc.label;
+                break;
+            }
+        }
+        add(disc_path, caption);
+    }
+    add(game.back, "Задняя обложка");
+    return items;
+}
+
 bool load_library(const std::string& path, Library& out, std::string& error) {
     out = Library{};
     std::error_code ec;
