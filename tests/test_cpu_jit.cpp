@@ -31,6 +31,7 @@ void check_cpu(CpuHarness& native, CpuHarness& interpreted) {
     auto& a = native.state();
     auto& b = interpreted.state();
     CHECK(std::equal(std::begin(a.gpr), std::end(a.gpr), std::begin(b.gpr)));
+    CHECK(std::equal(std::begin(a.mmx), std::end(a.mmx), std::begin(b.mmx)));
     CHECK_EQ(a.eip, b.eip);
     CHECK_EQ(a.eflags, b.eflags);
     CHECK_EQ(a.cycles, b.cycles);
@@ -650,6 +651,359 @@ TEST(cpu_jit_cache_arena_recycle_invalidates_all_other_ways) {
         CHECK(h.cpu.try_jit_block(h.state().cycles + 64));
         CHECK_EQ(h.r(0), eax + 16);
         CHECK_EQ(h.eip(), ip + 16);
+    }
+}
+
+namespace {
+void seed_mmx(CpuHarness& h) {
+    auto& s = h.state();
+    for (unsigned i = 0; i < 8; ++i) {
+        s.mmx[i] = 0x123456789abcdef0ull ^ (0x101010101010101ull * i);
+        s.fpu[i] = {i == 0 ? 9.5L : 0.0L, i != 0, u8(i == 0), 0x4002, 0x9800000000000000ull};
+    }
+    s.fpu_top = 3;
+    s.fpu_tag = 0xfffcu;
+    s.fpu_last_ip = 0x1234;
+    s.fpu_last_cs = 0x08;
+    s.fpu_last_op = 0x1e8;
+}
+
+void check_mmx_mode(const CpuHarness& h) {
+    const auto& s = h.cpu.state();
+    CHECK_EQ(s.fpu_top, 0);
+    CHECK_EQ(s.fpu_tag, 0u);
+    for (const auto& r : s.fpu) {
+        CHECK(!r.empty);
+        CHECK_EQ(r.ext80_valid, 0u);
+    }
+}
+}
+
+TEST(cpu_jit_mmx_movq_registers_memory_and_tags_match_interpreter) {
+    constexpr u64 value = 0xFEDCBA9876543210ull;
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        seed_mmx(*h);
+        h->state().seg[unsigned(SegReg::ss)].base = 0x1000;
+        h->state().seg[unsigned(SegReg::ds)].base = 0x2000;
+        h->set_r(5, 0x2000);
+        h->set_r(1, 2);
+        h->bus.write64(0x3005, value);
+        h->bytes({
+            0xd9, 0xe8,             // fld1, before entering MMX mode
+            0x0f, 0x6f, 0x44, 0x8d, 0xfd, // movq mm0,[ebp+ecx*4-3] (SS, unaligned)
+            0x0f, 0x6f, 0xf8,       // movq mm7,mm0
+            0x0f, 0x7f, 0xfa,       // movq mm2,mm7
+            0x0f, 0x7f, 0x15,       // movq [disp32],mm2 (DS)
+        });
+        h->emit32(0x1201);
+        h->bytes({
+            0x0f, 0x6f, 0x35,       // movq mm6,[disp32]
+        });
+        h->emit32(0x1201);
+        h->bytes({
+            0x0f, 0x6f, 0xf6,       // movq mm6,mm6
+            0x0f, 0x7f, 0xf6,       // movq mm6,mm6
+            0x0f, 0x77,             // EMMS interpreted
+            0xd9, 0xe8,             // fld1
+            0xf4,
+        });
+    }
+    CHECK(!native.cpu.try_jit_block(64));
+    check_native_steps(native, interp, 8);
+    for (auto* h : {&native, &interp}) {
+        CHECK_EQ(h->state().cycles, 30u);
+        CHECK_EQ(h->cpu.last_opcode(), 0x0f7fu);
+        for (unsigned reg : {0u, 2u, 6u, 7u}) CHECK_EQ(h->state().mmx[reg], value);
+        CHECK_EQ(h->bus.read64(0x3201), value);
+        check_mmx_mode(*h);
+        h->cpu.step(); // EMMS
+        CHECK_EQ(h->state().fpu_tag, 0xffffu);
+        for (auto& r : h->state().fpu) CHECK(r.empty);
+        h->cpu.step(); // FLD1
+        CHECK_EQ(h->state().fpu_top, 7);
+        CHECK_EQ(h->cpu.fpu_st(0), 1.0L);
+    }
+    CHECK_EQ(native.cpu.jit_stats().x87, 1u);
+    check_cpu(native, interp);
+}
+
+TEST(cpu_jit_mmx_movq_x87_observes_transition_in_same_block) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        seed_mmx(*h);
+        h->set_r(6, 0x3400);
+        h->bytes({
+            0x0f, 0x6f, 0xc1, // movq mm0,mm1
+            0xd9, 0x1e,       // fstp dword [esi]; TOP must already be zero
+            0x40,             // inc eax
+        });
+        h->halt();
+    }
+    CHECK(!native.cpu.try_jit_block(64));
+    check_native_steps(native, interp, 3);
+    CHECK_EQ(native.cpu.jit_stats().x87, 1u);
+    for (auto* h : {&native, &interp}) {
+        CHECK_EQ(h->bus.read32(0x3400), std::bit_cast<u32>(9.5f));
+        CHECK_EQ(h->state().fpu_top, 1);
+        CHECK_EQ(h->state().fpu_tag, 0x0003u);
+        CHECK_EQ(h->state().fpu_invalid, false);
+    }
+}
+
+TEST(cpu_jit_mmx_movq_respects_mixed_cycle_and_instruction_limits) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        seed_mmx(*h);
+        h->cpu.set_tsc_mhz(233);
+        h->bytes({0x40, 0x0f, 0x6f, 0xc1, 0x0f, 0x7f, 0xc2});
+        h->halt(); // inc eax; movq mm0,mm1; movq mm2,mm0
+    }
+    CHECK(!native.cpu.try_jit_block(64));
+    CHECK(!native.cpu.try_jit_block(9));
+    CHECK(!native.cpu.try_jit_block(10, 2));
+    check_cpu(native, interp);
+    CHECK_EQ(native.cpu.jit_stats().instructions, 0u);
+    CHECK(native.cpu.try_jit_block(10, 3));
+    for (int i = 0; i < 3; ++i) interp.cpu.step();
+    CHECK_EQ(native.cpu.jit_stats().instructions, 3u);
+    CHECK_EQ(native.state().cycles, 10u);
+    CHECK_EQ(native.state().eip, 0x1007u);
+    CHECK_EQ(native.cpu.current_instruction_ip(), 0x1004u);
+    CHECK_EQ(native.cpu.last_opcode(), 0x0f7fu);
+    CHECK_EQ(native.cpu.jit_stats().x87, 0u);
+    check_cpu(native, interp);
+}
+
+TEST(cpu_jit_mmx_movq_cross_page_failure_and_restart) {
+    constexpr u64 value = 0x10203040A1B2C3D4ull;
+    for (bool store : {false, true}) for (bool prefix : {false, true}) {
+        CpuHarness native, interp;
+        interp.cpu.set_jit_enabled(false);
+        const u32 fault_ip = 0x1000 + (prefix ? 4 : 0);
+        for (auto* h : {&native, &interp}) {
+            seed_mmx(*h);
+            h->state().mmx[0] = value;
+            h->state().cr0 |= 0x80010000u; // paging and supervisor write protect
+            h->state().cr3 = 0x8000;
+            h->mem().write32(0x8000, 0x9003); // page directory
+            h->mem().write32(0x9000, 0x0003); // GDT/IDT
+            h->mem().write32(0x9004, 0x1003); // code/handler
+            h->mem().write32(0x9010, 0x4003); // exception stack
+            h->mem().write32(0x9014, 0x5003); // first data fragment
+            install_gate(*h, 14);
+            h->set_r(6, 0x5ffc);
+            h->mem().write32(0x5ffc, 0x89abcdef);
+            h->mem().write32(0x6000, 0x76543210);
+            if (prefix) h->bytes({0x40, 0x0f, 0x6f, 0xd0}); // inc eax; movq mm2,mm0
+            h->bytes({0x0f, u8(store ? 0x7f : 0x6f), 0x06, 0x90});
+            h->halt();
+            h->set_eip(0x1100);
+            h->bytes({0x83, 0xc4, 0x04, 0xcf}); // add esp,4; iret
+            h->set_eip(0x1000);
+            CHECK_EQ(h->cpu.translate(0x1000, false), 0x1000u);
+            CHECK_EQ(h->cpu.translate(0x5ffc, store), 0x5ffcu);
+        }
+        CHECK(!native.cpu.try_jit_block(64));
+        if (prefix) {
+            check_native_steps(native, interp, 2);
+            CHECK_EQ(native.state().cycles, 6u);
+            CHECK_EQ(native.cpu.last_opcode(), 0x0f6fu);
+        } else {
+            CHECK(!native.cpu.try_jit_block(64));
+            CHECK_EQ(native.cpu.jit_stats().instructions, 0u);
+            check_cpu(native, interp);
+        }
+        CHECK_EQ(native.eip(), fault_ip);
+        CHECK_EQ(native.mem().read32(0x5ffc), 0x89abcdefu); // no native half-store
+        CHECK_EQ(native.cpu.jit_stats().x87, 0u);
+        for (auto* h : {&native, &interp}) {
+            h->cpu.step();
+            CHECK_EQ(h->cpu.last_exception_vector(), 14);
+            CHECK_EQ(h->state().cr2, 0x6000u);
+            CHECK_EQ(h->eip(), 0x1100u);
+            CHECK_EQ(h->mem().read32(h->r(4) + 4), fault_ip);
+            CHECK_EQ(h->mem().read32(0x5ffc), store ? u32(value) : 0x89abcdefu);
+            CHECK_EQ(h->state().mmx[0], value);
+            CHECK_EQ(h->state().fpu_tag, prefix ? 0u : 0xfffcu);
+        }
+        check_cpu(native, interp);
+        for (auto* h : {&native, &interp}) {
+            h->mem().write32(0x9018, 0x6003); // map second fragment
+            h->cpu.invalidate_tlb_page(0x6000);
+            h->cpu.step(); // add esp,4
+            h->cpu.step(); // iret
+            CHECK_EQ(h->eip(), fault_ip);
+            h->cpu.step(); // restarted MOVQ
+            CHECK_EQ(h->eip(), fault_ip + 3);
+            CHECK_EQ(h->mem().read64(0x5ffc), store ? value : 0x7654321089abcdefull);
+            CHECK_EQ(h->state().mmx[0], store ? value : 0x7654321089abcdefull);
+            check_mmx_mode(*h);
+        }
+        check_cpu(native, interp);
+    }
+}
+
+TEST(cpu_jit_mmx_movq_store_respects_dirty_and_write_protection) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        seed_mmx(*h);
+        h->state().cr0 |= 0x80010000u;
+        h->state().cr3 = 0x8000;
+        h->mem().write32(0x8000, 0x9003);
+        h->mem().write32(0x9000, 0x0003); // GDT/IDT
+        h->mem().write32(0x9004, 0x1003); // code
+        h->mem().write32(0x900c, 0x3003); // data
+        h->mem().write32(0x9010, 0x4003); // stack
+        install_gate(*h, 14);
+        h->set_r(6, 0x3000);
+        h->bytes({0x0f, 0x7f, 0x06, 0x90}); // movq [esi],mm0; nop
+        h->halt();
+        CHECK_EQ(h->cpu.translate(0x1000, false), 0x1000u);
+        CHECK_EQ(h->cpu.translate(0x3000, false), 0x3000u);
+    }
+    CHECK(!native.cpu.try_jit_block(64));
+    CHECK(!native.cpu.try_jit_block(64)); // must not promote a clean TLB entry
+    check_cpu(native, interp);
+    for (auto* h : {&native, &interp}) {
+        CHECK_EQ(h->mem().read64(0x3000), 0u);
+        CHECK(!(h->mem().read32(0x900c) & 0x40));
+        h->cpu.step(); // interpreter fills dirty bit
+        h->cpu.step();
+        CHECK(h->mem().read32(0x900c) & 0x40);
+        seed_mmx(*h);
+        h->state().mmx[0] = 0xF1E2D3C4B5A69788ull;
+        h->state().eip = 0x1000;
+    }
+    check_native_steps(native, interp, 2); // cached translation now permits native access
+    for (auto* h : {&native, &interp}) {
+        CHECK_EQ(h->mem().read64(0x3000), 0xF1E2D3C4B5A69788ull);
+        check_mmx_mode(*h);
+        h->state().eip = 0x1000;
+        seed_mmx(*h);
+        h->mem().write32(0x900c, 0x3001);
+        h->cpu.invalidate_tlb_page(0x3000);
+        CHECK_EQ(h->cpu.translate(0x3000, false), 0x3000u);
+    }
+    CHECK(!native.cpu.try_jit_block(128));
+    check_cpu(native, interp);
+    for (auto* h : {&native, &interp}) {
+        h->cpu.step();
+        CHECK_EQ(h->cpu.last_exception_vector(), 14);
+        CHECK_EQ(h->state().cr2, 0x3000u);
+        CHECK_EQ(h->eip(), 0x1100u);
+        CHECK_EQ(h->mem().read32(h->r(4) + 4), 0x1000u);
+        CHECK_EQ(h->mem().read64(0x3000), 0xF1E2D3C4B5A69788ull);
+        CHECK_EQ(h->state().fpu_tag, 0xfffcu);
+    }
+    check_cpu(native, interp);
+}
+
+TEST(cpu_jit_mmx_movq_second_half_segment_fault_preserves_order) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        seed_mmx(*h);
+        h->state().seg[unsigned(SegReg::ds)].limit = 0x3003;
+        install_gate(*h, 13);
+        h->set_r(6, 0x3000);
+        h->bytes({0x40, 0x0f, 0x7f, 0x06, 0x90}); // inc eax; movq [esi],mm0; nop
+        h->halt();
+    }
+    CHECK(!native.cpu.try_jit_block(64));
+    check_native_steps(native, interp, 1);
+    CHECK_EQ(native.eip(), 0x1001u);
+    CHECK_EQ(native.mem().read64(0x3000), 0u);
+    for (auto* h : {&native, &interp}) {
+        h->cpu.step();
+        CHECK_EQ(h->cpu.last_exception_vector(), 13);
+        CHECK_EQ(h->eip(), 0x1100u);
+        CHECK_EQ(h->mem().read32(h->r(4) + 4), 0x1001u);
+        CHECK_EQ(h->mem().read64(0x3000), u64(u32(h->state().mmx[0])));
+        CHECK_EQ(h->state().fpu_tag, 0xfffcu);
+    }
+    check_cpu(native, interp);
+}
+
+TEST(cpu_jit_mmx_movq_guarded_store_rejects_a20_code_alias) {
+    constexpr u64 value = 0x909090909090904aull;
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        seed_mmx(*h);
+        h->state().mmx[0] = value;
+        h->bytes({0x40, 0x0f, 0x7f, 0x07, 0x42, 0x90});
+        h->halt();
+        h->cpu.drive_a20m(true);
+        h->set_r(7, 0x101004); // aliases the next instruction
+    }
+    CHECK(!native.cpu.try_jit_block(64));
+    check_native_steps(native, interp, 1);
+    CHECK_EQ(native.eip(), 0x1001u);
+    CHECK_EQ(native.mem().read8(0x1004), 0x42u);
+    CHECK_EQ(native.state().fpu_tag, 0xfffcu);
+    for (auto* h : {&native, &interp}) {
+        h->cpu.step(); // store changes inc edx to dec edx
+        CHECK_EQ(h->mem().read64(0x1004), value);
+        check_mmx_mode(*h);
+        h->cpu.step();
+        CHECK_EQ(h->r(2), 0xffffffffu);
+    }
+    check_cpu(native, interp);
+}
+
+TEST(cpu_jit_mmx_movq_rechecks_cr0_and_defers_prefixes) {
+    for (u32 cr0 : {4u, 8u, 12u}) {
+        CpuHarness native, interp;
+        interp.cpu.set_jit_enabled(false);
+        for (auto* h : {&native, &interp}) {
+            seed_mmx(*h);
+            install_gate(*h, (cr0 & 4) ? 6 : 7);
+            h->set_r(6, 0x3000);
+            h->mem().write64(0x3000, 0x89abcdef01234567ull);
+            h->bytes({0x0f, 0x6f, 0x06, 0x90}); // movq mm0,[esi]; nop
+            h->halt();
+        }
+        CHECK(!native.cpu.try_jit_block(64));
+        check_native_steps(native, interp, 2);
+        for (auto* h : {&native, &interp}) {
+            seed_mmx(*h);
+            h->state().eip = 0x1000;
+            h->state().cr0 |= cr0;
+            h->state().seg[unsigned(SegReg::ds)].limit = 0x100;
+        }
+        CHECK(!native.cpu.try_jit_block(128));
+        check_cpu(native, interp);
+        for (auto* h : {&native, &interp}) {
+            h->cpu.step(); // MMX fault takes priority over invalid DS access
+            CHECK_EQ(h->cpu.last_exception_vector(), (cr0 & 4) ? 6 : 7);
+            CHECK_EQ(h->eip(), 0x1100u);
+            CHECK_EQ(h->mem().read32(h->r(4)), 0x1000u);
+            CHECK_EQ(h->state().fpu_tag, 0xfffcu);
+            CHECK_EQ(h->state().mmx[0], 0x123456789abcdef0ull);
+        }
+        check_cpu(native, interp);
+    }
+    for (u8 prefix : {u8(0xf0), u8(0x66), u8(0x67), u8(0xf2), u8(0xf3), u8(0x3e)}) {
+        CpuHarness native, interp;
+        interp.cpu.set_jit_enabled(false);
+        for (auto* h : {&native, &interp}) {
+            seed_mmx(*h);
+            install_gate(*h, 6);
+            h->bytes({prefix, 0x0f, 0x6f, 0xc1, 0x90});
+            h->halt();
+        }
+        CHECK(!native.cpu.try_jit_block(64));
+        CHECK(!native.cpu.try_jit_block(64));
+        CHECK_EQ(native.cpu.jit_stats().instructions, 0u);
+        check_cpu(native, interp);
+        for (auto* h : {&native, &interp}) h->cpu.step();
+        check_cpu(native, interp);
+        if (prefix == 0xf0) CHECK_EQ(native.cpu.last_exception_vector(), 6);
     }
 }
 
