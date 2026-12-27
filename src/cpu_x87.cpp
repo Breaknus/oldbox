@@ -1,4 +1,5 @@
 #include "cpu.hpp"
+#include "cpu_jit_host.hpp"
 #include "cpu_exception.hpp"
 #include <bit>
 #include <algorithm>
@@ -588,7 +589,7 @@ void Cpu::execute_x87(u8 opcode) {
     fpu_update_tag();
 }
 
-#if defined(__APPLE__) && defined(__aarch64__) && !defined(__arm64e__)
+#if defined(OLDBOX_NATIVE_JIT)
 // The emitter selects the operation during translation. Its RAM operand,
 // when present, has already passed all segment, paging and bus checks.
 template<u8 Opcode, u8 Kind, bool Memory>

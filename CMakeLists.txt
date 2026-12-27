@@ -8,6 +8,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(OLDBOX_WITH_SDL "Build the SDL3 frontend" ON)
 option(OLDBOX_BUILD_TESTS "Build unit and integration tests" ON)
+option(OLDBOX_BUILD_BENCH "Build the standalone headless benchmark" OFF)
+option(OLDBOX_VOODOO_SCALAR "Use scalar Voodoo texture filtering for reference comparisons" OFF)
 option(OLDBOX_FETCH_SDL "Fetch SDL3 when no system package is found" ON)
 option(OLDBOX_MACOS_FULL_LTO "Enable full link-time optimization for supported macOS Release builds" OFF)
 
@@ -40,6 +42,7 @@ add_library(oldbox_core STATIC
     src/pci.cpp
     src/cpu.cpp
     src/cpu_jit.cpp
+    src/cpu_jit_memory.cpp
     src/cpu_0f.cpp
     src/cpu_x87.cpp
     src/cpu_system.cpp
@@ -81,8 +84,15 @@ target_include_directories(oldbox_core SYSTEM PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann)
 target_link_libraries(oldbox_core PRIVATE Threads::Threads)
+if(WIN32)
+    # Dynamic unwind table registration for generated native JIT code.
+    target_link_libraries(oldbox_core PRIVATE ntdll)
+endif()
 target_compile_definitions(oldbox_core PUBLIC OLDBOX_VERSION="${PROJECT_VERSION}")
 oldbox_warnings(oldbox_core)
+if(OLDBOX_VOODOO_SCALAR)
+    set_source_files_properties(src/voodoo.cpp PROPERTIES COMPILE_DEFINITIONS OLDBOX_VOODOO_SCALAR=1)
+endif()
 
 if(OLDBOX_WITH_SDL)
     if(OLDBOX_FETCH_SDL)
@@ -144,6 +154,18 @@ add_executable(oldbox_scans src/scan_tool.cpp)
 target_link_libraries(oldbox_scans PRIVATE oldbox_core)
 oldbox_warnings(oldbox_scans)
 
+if(OLDBOX_BUILD_BENCH)
+    add_executable(oldbox_bench tools/oldbox_bench.cpp)
+    target_link_libraries(oldbox_bench PRIVATE oldbox_core)
+    target_include_directories(oldbox_bench SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann)
+    target_compile_definitions(oldbox_bench PRIVATE
+        OLDBOX_BENCH_SYSTEM="${CMAKE_SYSTEM_NAME}"
+        OLDBOX_BENCH_COMPILER="${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}"
+        OLDBOX_BENCH_BUILD_TYPE="$<CONFIG>"
+        OLDBOX_BENCH_SCALAR=$<BOOL:${OLDBOX_VOODOO_SCALAR}>)
+    oldbox_warnings(oldbox_bench)
+endif()
+
 if(OLDBOX_BUILD_TESTS)
     enable_testing()
     add_executable(oldbox_tests tests/test_main.cpp tests/test_cpu.cpp tests/test_cpu_audit.cpp tests/test_cpu_instructions.cpp tests/test_cpu_modes.cpp tests/test_cpu_system.cpp tests/test_cpu_pins.cpp tests/test_cpu_fpu.cpp tests/test_cpu_jit.cpp tests/test_io.cpp tests/test_trace.cpp tests/test_voodoo.cpp
@@ -160,6 +182,17 @@ if(OLDBOX_BUILD_TESTS)
     add_test(NAME oldbox_tests COMMAND oldbox_tests)
     # Tests use the asset paths published in the repository (assets/...).
     set_tests_properties(oldbox_tests PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    if(TARGET oldbox_bench)
+        add_executable(oldbox_bench_fixture tests/bench_fixture.cpp)
+        target_link_libraries(oldbox_bench_fixture PRIVATE oldbox_core)
+        target_include_directories(oldbox_bench_fixture PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        oldbox_warnings(oldbox_bench_fixture)
+        add_test(NAME oldbox_bench_cli COMMAND ${CMAKE_COMMAND}
+            "-DBENCH=$<TARGET_FILE:oldbox_bench>"
+            "-DFIXTURE=$<TARGET_FILE:oldbox_bench_fixture>"
+            "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bench.cmake)
+    endif()
 endif()
 
 if(OLDBOX_MACOS_FULL_LTO)
@@ -173,6 +206,14 @@ if(OLDBOX_MACOS_FULL_LTO)
     endif()
     target_link_options(oldbox PRIVATE "${oldbox_mac_release_lto_flag}")
     target_link_options(oldbox_scans PRIVATE "${oldbox_mac_release_lto_flag}")
+    if(TARGET oldbox_bench)
+        target_compile_options(oldbox_bench PRIVATE "${oldbox_mac_release_lto_flag}")
+        target_link_options(oldbox_bench PRIVATE "${oldbox_mac_release_lto_flag}")
+        if(TARGET oldbox_bench_fixture)
+            target_compile_options(oldbox_bench_fixture PRIVATE "${oldbox_mac_release_lto_flag}")
+            target_link_options(oldbox_bench_fixture PRIVATE "${oldbox_mac_release_lto_flag}")
+        endif()
+    endif()
 endif()
 
 install(TARGETS oldbox RUNTIME DESTINATION bin)

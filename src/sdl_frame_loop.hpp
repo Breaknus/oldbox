@@ -10,13 +10,16 @@ struct SdlGuestBatch {
     int deferred_frames = 0;
 };
 
+enum class SdlGuestStep { S3, Voodoo, VoodooSwap };
+
 // Run the guest portion of one frontend iteration. The step callback submits
-// the audio for that frame and returns true to yield for presentation.
+// the audio for that frame and reports the active video output after the step.
 template <typename ServiceEvents, typename Running, typename Paused,
           typename Step, typename Clock>
 SdlGuestBatch run_sdl_guest_frames(u64& next_frame, ServiceEvents service_events,
                                    Running running, Paused paused, Step step, Clock clock) {
     constexpr int max_frames = 3;
+    constexpr int max_s3_frames = 2;
     SdlGuestBatch batch;
     for (;;) {
         // Poll before the first frame and before each due catch-up frame.
@@ -27,10 +30,14 @@ SdlGuestBatch run_sdl_guest_frames(u64& next_frame, ServiceEvents service_events
             next_frame = clock();
             return batch;
         }
-        const bool present_now = step();
+        const auto display = step();
         ++batch.frames_run;
         next_frame += sdl_frame_ns;
         if (!running()) return batch;
+        // Limit batching when S3 is displaying; recheck the output after
+        // every step so that switching to Voodoo retains swap-driven pacing.
+        const bool present_now = display == SdlGuestStep::VoodooSwap ||
+            (display == SdlGuestStep::S3 && batch.frames_run >= max_s3_frames);
         const u64 now = clock();
         if (!present_now && batch.frames_run < max_frames && now >= next_frame) continue;
 

@@ -1,11 +1,16 @@
 #include "tests/cpu_harness.hpp"
+#include "cpu_jit_host.hpp"
 #include <algorithm>
 #include <bit>
+#include <cstring>
+#include <limits>
 
 using namespace oldbox;
 using namespace oldbox::test;
 
-#if defined(__APPLE__) && defined(__aarch64__) && !defined(__arm64e__)
+#if defined(OLDBOX_NATIVE_JIT)
+#include "cpu_jit_memory.hpp"
+
 namespace {
 void run_to(CpuHarness& h, u64 deadline, u64 limit = 0) {
     while (h.state().cycles < deadline && (!limit || h.state().instructions < limit) &&
@@ -31,6 +36,8 @@ void check_cpu(CpuHarness& native, CpuHarness& interpreted) {
     CHECK_EQ(a.cycles, b.cycles);
     CHECK_EQ(a.tsc, b.tsc);
     CHECK_EQ(a.instructions, b.instructions);
+    CHECK_EQ(a.cr2, b.cr2);
+    CHECK_EQ(native.cpu.last_exception_vector(), interpreted.cpu.last_exception_vector());
     CHECK_EQ(a.fpu_last_ip, b.fpu_last_ip);
     CHECK_EQ(a.fpu_last_cs, b.fpu_last_cs);
     CHECK_EQ(a.fpu_last_op, b.fpu_last_op);
@@ -40,7 +47,12 @@ void check_cpu(CpuHarness& native, CpuHarness& interpreted) {
     CHECK_EQ(a.fpu_top, b.fpu_top);
     CHECK_EQ(a.fpu_invalid, b.fpu_invalid);
     for (int i = 0; i < 8; ++i) {
-        CHECK_EQ(std::bit_cast<u64>(double(a.fpu[i].value)), std::bit_cast<u64>(double(b.fpu[i].value)));
+        // All native targets are little-endian. On extended-precision hosts
+        // compare the 80 meaningful bits, ignoring object padding. This
+        // checks NaN payloads and signed zero without narrowing to double.
+        constexpr size_t value_bytes = std::numeric_limits<long double>::digits == 64
+                                      ? 10 : sizeof(long double);
+        CHECK(std::memcmp(&a.fpu[i].value, &b.fpu[i].value, value_bytes) == 0);
         CHECK_EQ(a.fpu[i].empty, b.fpu[i].empty);
     }
     CHECK(native.cpu.recent_pcs() == interpreted.cpu.recent_pcs());
@@ -243,6 +255,251 @@ void check_native_steps(CpuHarness& native, CpuHarness& interp, unsigned count) 
 }
 }
 
+TEST(cpu_jit_register_arguments_and_address_wrap) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        h->set_r(6, 0xfffffff0);
+        h->set_r(1, 0x2000);
+        h->set_r(0, 0x7fffffff);
+        h->set_r(3, 1);
+        h->set_r(4, 0x8000);
+        h->bytes({
+            0x01, 0xd8,             // add eax,ebx: signed overflow
+            0x8d, 0x7c, 0x4e, 0x20, // lea edi,[esi+ecx*2+0x20]: wraps to 4010h
+            0x89, 0x44, 0x4e, 0x20, // mov [esi+ecx*2+0x20],eax
+            0x8b, 0x17,             // mov edx,[edi]
+            0x29, 0xda,             // sub edx,ebx
+            0x31, 0xd8,             // xor eax,ebx
+            0x83, 0xc8, 0x04,       // or eax,4
+            0x83, 0xe0, 0xfe,       // and eax,-2
+            0x52,                   // push edx
+            0x5d,                   // pop ebp
+            0x39, 0xd5,             // cmp ebp,edx
+            0x74, 0x02,             // jz over two NOPs (distinct branch arguments)
+            0x90, 0x90,
+        });
+        h->halt();
+    }
+    CHECK(!native.cpu.try_jit_block(64));
+    check_native_steps(native, interp, 12);
+    CHECK_EQ(native.eip(), native.code - 1);
+    CHECK_EQ(native.r(0), 0x80000004u);
+    CHECK_EQ(native.r(2), 0x7fffffffu);
+    CHECK_EQ(native.r(5), 0x7fffffffu);
+    CHECK_EQ(native.r(7), 0x4010u);
+    CHECK_EQ(native.mem().read32(0x4010), 0x80000000u);
+    CHECK_EQ(native.mem().read32(0x7ffc), 0x7fffffffu);
+    CHECK_EQ(native.r(4), 0x8000u);
+    CHECK(native.eflags() & ZF);
+}
+
+TEST(cpu_jit_memory_alu_retires_before_following_fault) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        install_gate(*h, 13);
+        h->state().seg[unsigned(SegReg::ds)].limit = 0x3fff;
+        h->set_r(0, 5);
+        h->set_r(3, 3);
+        h->set_r(6, 0x4000);
+        h->set_r(7, 0x3000);
+        h->mem().write32(0x3000, 0xfffffffe);
+        h->mem().write32(0x4000, 0x12345678);
+        h->bytes({
+            0x83, 0x07, 0x03, // add dword [edi],3: wraps to 1
+            0x03, 0x07,       // add eax,[edi]: 6
+            0x85, 0x1f,       // test [edi],ebx
+            0x89, 0x06,       // mov [esi],eax: segment fault
+            0x42,             // inc edx: must not execute
+        });
+        h->halt();
+    }
+    CHECK(!native.cpu.try_jit_block(64));
+    check_native_steps(native, interp, 3);
+    CHECK_EQ(native.eip(), 0x1007u);
+    CHECK_EQ(native.r(0), 6u);
+    for (auto* h : {&native, &interp}) {
+        CHECK_EQ(h->mem().read32(0x3000), 1u);
+        CHECK_EQ(h->mem().read32(0x4000), 0x12345678u);
+        h->cpu.step(); // only the faulting MOV is interpreted, no replay
+        CHECK_EQ(h->cpu.last_exception_vector(), 13);
+        CHECK_EQ(h->eip(), 0x1100u);
+        CHECK_EQ(h->mem().read32(h->r(4) + 4), 0x1007u);
+        CHECK_EQ(h->mem().read32(0x3000), 1u);
+        CHECK_EQ(h->mem().read32(0x4000), 0x12345678u);
+        CHECK_EQ(h->r(2), 0u);
+    }
+    check_cpu(native, interp);
+}
+
+TEST(cpu_jit_recreated_cpu_and_disabled_mode) {
+    for (u32 value : {0x12345678u, 0x87654321u}) {
+        CpuHarness native, interp;
+        interp.cpu.set_jit_enabled(false);
+        for (auto* h : {&native, &interp}) {
+            h->emit(0xb8); h->emit32(value); // mov eax,imm32
+            h->bytes({0x40, 0xeb, 0xf8});   // inc eax; jmp 1000h
+        }
+        CHECK(!native.cpu.try_jit_block(64));
+        check_native_steps(native, interp, 3);
+        CHECK_EQ(native.r(0), value + 1);
+        native.cpu.set_jit_enabled(false);
+        const auto retired = native.cpu.jit_stats().instructions;
+        CHECK(!native.cpu.try_jit_block(64));
+        run_to(native, 12);
+        run_to(interp, 12);
+        check_cpu(native, interp);
+        CHECK_EQ(native.cpu.jit_stats().instructions, retired);
+        CHECK_EQ(interp.cpu.jit_stats().blocks, 0u);
+        CHECK_EQ(interp.cpu.jit_stats().instructions, 0u);
+        CHECK_EQ(interp.cpu.jit_stats().x87, 0u);
+        native.cpu.set_jit_enabled(true);
+        check_native_steps(native, interp, 3);
+    }
+}
+
+TEST(cpu_jit_bounded_emitter_rejects_overflow) {
+    jit::CodeBuffer code;
+    while (code.size < code.bytes.size()) code.word(0);
+    CHECK(code.valid);
+    code.byte(0);
+    CHECK(!code.valid);
+    CHECK_EQ(code.size, code.bytes.size());
+
+    jit::Emitter emitter;
+    emitter.patch(0, false); // no emitted branch to patch
+    CHECK(!emitter.valid);
+}
+
+TEST(cpu_jit_code_publication_and_reuse) {
+    using Native = unsigned (*)(void*, void*) noexcept;
+    jit::ExecutableArena arena;
+    CHECK(arena.available());
+    if (!arena.available()) return;
+    auto publish = [&](u32 value) {
+        jit::Emitter code;
+        code.prologue();
+        code.imm(jit::Reg::result, value);
+        code.epilogue();
+        CHECK(code.valid);
+        CHECK(!arena.needs_recycle(code.size, code.unwind_info()));
+        return arena.publish({code.bytes.data(), code.size}, code.unwind_info());
+    };
+    auto* first = publish(0x12345678);
+    auto* second = publish(0x87654321); // shares the first code page
+    CHECK(first && second && first != second);
+    if (!first || !second) return;
+    CHECK_EQ(reinterpret_cast<Native>(first)(nullptr, nullptr), 0x12345678u);
+    CHECK_EQ(reinterpret_cast<Native>(second)(nullptr, nullptr), 0x87654321u);
+    CHECK(!arena.publish({}, {}));
+    CHECK(arena.needs_recycle(jit::ExecutableArena::capacity + 1, {}));
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION protection{};
+    CHECK(VirtualQuery(first, &protection, sizeof(protection)) == sizeof(protection));
+    CHECK_EQ(protection.Protect, DWORD(PAGE_EXECUTE_READ));
+    ULONG_PTR image_base = 0;
+    const auto first_pc = reinterpret_cast<ULONG_PTR>(first);
+    const auto second_pc = reinterpret_cast<ULONG_PTR>(second);
+    CHECK(RtlLookupFunctionEntry(second_pc, &image_base, nullptr));
+#endif
+    const bool reused = arena.rewind(); // drop all references before reuse
+    CHECK(reused);
+    if (!reused) return;
+#ifdef _WIN32
+    CHECK(!RtlLookupFunctionEntry(second_pc, &image_base, nullptr));
+#endif
+    auto* recycled = publish(0xfedcba98);
+    CHECK(recycled == first);
+    if (recycled) CHECK_EQ(reinterpret_cast<Native>(recycled)(nullptr, nullptr), 0xfedcba98u);
+    arena.release();
+    CHECK(!arena.available());
+    CHECK(!arena.rewind());
+#ifdef _WIN32
+    CHECK(!RtlLookupFunctionEntry(first_pc, &image_base, nullptr));
+#endif
+}
+
+#ifdef _WIN32
+TEST(cpu_jit_windows_unwinds_generated_frame) {
+    jit::ExecutableArena arena;
+    jit::Emitter code;
+    code.prologue();
+    const unsigned body = code.size;
+    code.imm(jit::Reg::result, 42);
+    code.epilogue();
+    auto* function = arena.publish({code.bytes.data(), code.size}, code.unwind_info());
+    CHECK(function);
+    if (!function) return;
+    const auto pc = reinterpret_cast<ULONG_PTR>(function + body);
+    ULONG_PTR image_base = 0;
+    auto* entry = RtlLookupFunctionEntry(pc, &image_base, nullptr);
+    CHECK(entry);
+    if (!entry) return;
+    CONTEXT context{};
+    context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    // Synthetic stack containing the values saved by the actual generated
+    // prologue. The Windows unwinder must recover the caller's stack,
+    // return address and nonvolatile registers using the registered entry.
+    alignas(16) std::array<u64, 8> stack{};
+    const auto caller_pc = reinterpret_cast<ULONG_PTR>(&cpu_jit_windows_unwinds_generated_frame);
+    constexpr u64 saved_first = 0x8877665544332211ull;
+    constexpr u64 saved_second = 0x1122334455667788ull;
+    const auto sp = reinterpret_cast<ULONG_PTR>(stack.data());
+#if defined(OLDBOX_JIT_A64)
+    stack[0] = sp + 32; // old FP
+    stack[1] = caller_pc; // LR
+    stack[2] = saved_first;
+    stack[3] = saved_second;
+    context.Sp = sp;
+    context.Fp = sp;
+    context.Pc = pc;
+#else
+    stack[5] = saved_second;
+    stack[6] = saved_first;
+    stack[7] = caller_pc;
+    context.Rsp = sp;
+    context.Rip = pc;
+#endif
+    PVOID handler_data = nullptr;
+    ULONG_PTR establisher = 0;
+    RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, pc, entry, &context,
+                     &handler_data, &establisher, nullptr);
+#if defined(OLDBOX_JIT_A64)
+    CHECK_EQ(context.Sp, sp + 32);
+    CHECK_EQ(context.Pc, caller_pc);
+    CHECK_EQ(context.Fp, sp + 32);
+    CHECK_EQ(context.X19, saved_first);
+    CHECK_EQ(context.X20, saved_second);
+#else
+    CHECK_EQ(context.Rsp, sp + 64);
+    CHECK_EQ(context.Rip, caller_pc);
+    CHECK_EQ(context.R12, saved_first);
+    CHECK_EQ(context.R13, saved_second);
+#endif
+}
+#endif
+
+TEST(cpu_jit_x87_preserves_host_precision) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    const auto epsilon = std::numeric_limits<long double>::epsilon();
+    for (auto* h : {&native, &interp}) {
+        auto& s = h->state();
+        s.fpu[0] = {1.0L, false};
+        s.fpu[1] = {epsilon, false};
+        s.fpu_tag = 0xfff0;
+        h->bytes({0xd8, 0xc1, 0x90}); // fadd st0,st1; nop
+        h->halt();
+    }
+    CHECK(!native.cpu.try_jit_block(64));
+    check_native_steps(native, interp, 2);
+    CHECK(native.state().fpu[0].value == 1.0L + epsilon);
+    CHECK(native.state().fpu[0].value > 1.0L);
+    CHECK_EQ(native.cpu.jit_stats().x87, 1u);
+    CHECK_EQ(interp.cpu.jit_stats().x87, 0u);
+}
+
 TEST(cpu_jit_cache_four_way_conflicts_and_eviction) {
     // All five linear addresses hash to the same 16K cache set.
     constexpr std::array<u32, 5> ips{0x1000, 0x5004, 0x9008, 0xd00c, 0x11010};
@@ -367,8 +624,8 @@ TEST(cpu_jit_cache_arena_recycle_invalidates_all_other_ways) {
         CHECK(h.cpu.try_jit_block(h.state().cycles + 64));
     }
     constexpr u32 hot = ips[2];
-    // Each translation emits at least seven A64 words per INC/DEC, plus
-    // prologue and epilogue. 80,000 translations exceed the 32 MiB arena.
+    // Both backends use at least 28 bytes per INC/DEC (including its flags
+    // helper call). 80,000 translations of 16 operations exceed 32 MiB.
     for (unsigned i = 0; i < 80000; ++i) {
         h.state().eip = hot;
         h.mem().write8(hot + 1, i % 2 ? 0x40 : 0x48);
@@ -818,5 +1075,15 @@ TEST(cpu_jit_stack_mmio_reads_and_writes_fall_back_once) {
             CHECK_EQ(device.writes, mmio_source ? 0u : 1u);
         }
     }
+}
+#else
+TEST(cpu_jit_unsupported_host_uses_interpreter) {
+    CpuHarness h;
+    h.bytes({0x40, 0x40, 0x90});
+    CHECK(!h.cpu.try_jit_block(64));
+    h.cpu.step();
+    CHECK(!h.cpu.try_jit_block(64));
+    CHECK_EQ(h.r(0), 1u);
+    CHECK_EQ(h.cpu.jit_stats().instructions, 0u);
 }
 #endif
