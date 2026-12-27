@@ -51,6 +51,35 @@ namespace {
     return r;
 }
 
+// FXAM class bits C3/C2/C0 (Intel PRM Vol. 2, FXAM and section 7.4.4).
+[[nodiscard]] u16 fxam_class(const FpuReg& r) {
+    if (r.empty) return 0x4100;
+    if (r.ext80_valid) {
+        const u16 exp = r.ext80_sign_exp & 0x7fffu;
+        const u64 mant = r.ext80_significand;
+        constexpr u64 integer_bit = u64(1) << 63;
+        if (exp == 0) {
+            if (mant == 0) return 0x4000; // zero
+            // The manual treats the exponent of a pseudo-denormal (J=1)
+            // as one when used as an operand.
+            return (mant & integer_bit) ? 0x0400 : 0x4400;
+        }
+        if (!(mant & integer_bit)) return 0x0000; // unsupported encoding
+        if (exp == 0x7fff) return mant == integer_bit ? 0x0500 : 0x0100;
+        return 0x0400; // normal
+    }
+    switch (std::fpclassify(r.value)) {
+    case FP_NAN: return 0x0100;
+    case FP_INFINITE: return 0x0500;
+    case FP_ZERO: return 0x4000;
+    case FP_SUBNORMAL:
+        // On a binary64 host, a subnormal host value is still normal in
+        // the extended-real format. Compare against the x87 exponent limit.
+        return std::ilogb(r.value) < -16382 ? 0x4400 : 0x0400;
+    default: return 0x0400;
+    }
+}
+
 // Convert a preserved extended-real transfer to an integer without using the
 // host floating-point mantissa. The remainder is retained for guest RC even
 // when the host has already rounded the cached value to a different integer.
@@ -386,7 +415,14 @@ void Cpu::execute_x87(u8 opcode) {
             case 0xe0: fpu_set_st(0, change_sign(fpu_st_register(0), false)); break;                 // FCHS
             case 0xe1: fpu_set_st(0, change_sign(fpu_st_register(0), true)); break;       // FABS
             case 0xe4: compare_status(st0(), 0.0L); break; // FTST
-            case 0xe5: set_c(std::signbit(st0()), !std::isfinite(st0()), std::isnan(st0())); break; // FXAM
+            case 0xe5: { // FXAM
+                const FpuReg& r = fpu_st_register(0);
+                const bool negative = r.ext80_valid ? (r.ext80_sign_exp & 0x8000u) != 0
+                                                     : std::signbit(r.value);
+                fs = u16((fs & ~0x4700u) | fxam_class(r) | (negative ? 0x0200u : 0));
+                // FXAM neither modifies the stack/tag word nor raises an x87 exception.
+                return;
+            }
             case 0xe8: fpu_push(1.0L); break;
             case 0xe9: fpu_push(3.32192809488736234787L); break;
             case 0xea: fpu_push(1.44269504088896340736L); break;

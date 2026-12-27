@@ -1,6 +1,8 @@
 #include "tests/cpu_harness.hpp"
 #include <bit>
 #include <cmath>
+#include <cstring>
+#include <limits>
 
 using namespace oldbox;
 using namespace oldbox::test;
@@ -168,6 +170,97 @@ TEST(fpu_ftst_status_relations) {
         h.halt(); h.run(5);
         CHECK_EQ(h.r16(0) & 0x4500u, c.cc);
         CHECK_EQ((h.r16(0) >> 11) & 7u, 7u);
+    }
+}
+
+TEST(fpu_fxam_exact_extended_classes) {
+    // C3/C2/C0 are the class; C1 is the sign. The cached host value can
+    // overflow to infinity, underflow to zero, or lose the sign of a NaN.
+    struct Case { const char* name; u64 mantissa; u16 exponent; u16 cc; bool empty = false; };
+    constexpr Case cases[] = {
+        {"normal",          0x8000000000000000ull, 0x3fff, 0x0400},
+        {"tiny normal",     0x8000000000000001ull, 0x0001, 0x0400},
+        {"large normal",    0xffffffffffffffffull, 0x7ffe, 0x0400},
+        {"denormal",        0x0000000000000001ull, 0x0000, 0x4400},
+        {"pseudo-denormal", 0x8000000000000001ull, 0x0000, 0x0400},
+        {"quiet NaN",       0xc000000000000001ull, 0x7fff, 0x0100},
+        {"signaling NaN",   0x8000000000000001ull, 0x7fff, 0x0100},
+        {"infinity",        0x8000000000000000ull, 0x7fff, 0x0500},
+        {"zero",            0x0000000000000000ull, 0x0000, 0x4000},
+        {"unnormal",        0x4000000000000000ull, 0x3fff, 0x0000},
+        {"pseudo-zero",     0x0000000000000000ull, 0x3fff, 0x0000},
+        {"pseudo-infinity", 0x0000000000000000ull, 0x7fff, 0x0000},
+        {"pseudo-NaN",      0x4000000000000001ull, 0x7fff, 0x0000},
+        {"empty",           0xc000000000000001ull, 0x7fff, 0x4100, true},
+    };
+    for (const auto& c : cases) for (u16 sign : {0, 0x8000}) {
+        CpuHarness h;
+        h.cpu.set_jit_enabled(false);
+        h.bus.write64(0x3000, c.mantissa);
+        h.bus.write16(0x3008, c.exponent | sign);
+        h.bytes({0xd9, 0xe8}); // FLD1, sentinel below ST(0)
+        h.bytes({0xdb, 0x2d}); h.emit32(0x3000); // FLD m80real
+        if (c.empty) h.bytes({0xdd, 0xc0}); // FFREE ST(0), leaving the bits intact
+        h.bytes({0xd9, 0xe5, 0xd9, 0xe5, 0xdf, 0xe0}); // FXAM twice; FNSTSW AX
+        h.run(c.empty ? 3 : 2);
+
+        auto& s = h.state();
+        const u16 expected = c.cc | (sign ? 0x0200 : 0);
+        s.fpu_status = (expected ^ 0x4700u) | 0x8025u; // invert all four C bits; retain exception flags
+        s.eflags = 0x08d7u;
+        const u16 status = expected | 0x8025u;
+        // Preserve a nonempty special tag too, if one was supplied by the guest.
+        if (!c.empty) s.fpu_tag |= u16(2u << (s.fpu_top * 2));
+        const u16 tag = s.fpu_tag;
+        const FpuReg reg = s.fpu[6];
+        constexpr size_t value_bytes = std::numeric_limits<long double>::digits == 64
+                                       ? 10 : sizeof(long double);
+        for (int i = 0; i < 2; ++i) {
+            h.cpu.step();
+            if (s.fpu_status != status) {
+                oldbox::test::fail(__FILE__, __LINE__, std::format("FXAM {} sign {:#06x}: status {:#06x}, expected {:#06x}",
+                    c.name, sign, s.fpu_status, status));
+            }
+            CHECK_EQ(s.fpu_top, 6);
+            CHECK_EQ(s.fpu_tag, tag);
+            CHECK_EQ(s.eflags, 0x08d7u);
+            CHECK_EQ(s.fpu_control, 0x037fu);
+            CHECK(!s.fpu_invalid);
+            CHECK_EQ(s.fpu[6].empty, c.empty);
+            CHECK_EQ(s.fpu[6].ext80_valid, 1u);
+            CHECK_EQ(s.fpu[6].ext80_sign_exp, c.exponent | sign);
+            CHECK_EQ(s.fpu[6].ext80_significand, c.mantissa);
+            CHECK(std::memcmp(&s.fpu[6].value, &reg.value, value_bytes) == 0);
+            CHECK(!s.fpu[7].empty);
+            CHECK_EQ(s.fpu[7].value, 1.0L);
+        }
+        h.cpu.step();
+        CHECK_EQ(h.r16(0), status | (6u << 11));
+    }
+}
+
+TEST(fpu_fxam_host_values) {
+    struct Case { long double value; u16 cc; };
+    const Case cases[] = {
+        {1.0L, 0x0400}, {0.0L, 0x4000},
+        {std::numeric_limits<long double>::infinity(), 0x0500},
+        {std::numeric_limits<long double>::quiet_NaN(), 0x0100},
+        // A subnormal double is well within the x87 normal exponent range.
+        {std::numeric_limits<double>::denorm_min(), 0x0400},
+        {std::numeric_limits<long double>::denorm_min(),
+            std::numeric_limits<long double>::min_exponent == -16381 ? u16(0x4400) : u16(0x0400)},
+    };
+    for (const auto& c : cases) for (bool negative : {false, true}) for (bool empty : {false, true}) {
+        CpuHarness h;
+        h.state().fpu[0] = {std::copysign(c.value, negative ? -1.0L : 1.0L), empty};
+        h.state().fpu_tag = empty ? 0xffff : 0xfffc;
+        const u16 expected = (empty ? 0x4100 : c.cc) | (negative ? 0x0200 : 0);
+        h.state().fpu_status = expected ^ 0x4700;
+        h.bytes({0xd9, 0xe5, 0xdf, 0xe0}); // FXAM; FNSTSW AX
+        h.run(2);
+        CHECK_EQ(h.r16(0), expected);
+        CHECK_EQ(h.state().fpu[0].empty, empty);
+        CHECK_EQ(h.state().fpu[0].ext80_valid, 0u);
     }
 }
 

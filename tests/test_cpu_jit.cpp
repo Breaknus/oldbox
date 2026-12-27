@@ -1158,4 +1158,45 @@ TEST(cpu_jit_x87_exact_i64_mixed_execution) {
     }
     check_cpu(native, interp);
 }
+
+TEST(cpu_jit_x87_fxam_mixed_execution) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        h->bus.write64(0x3000, 0xffffffffffffffffull);
+        h->bus.write16(0x3008, 0x7ffe); // finite m80real beyond the double range
+        h->bus.write64(0x3010, 0x0000000000000001ull); // smallest subnormal double
+        h->bus.write64(0x3020, std::bit_cast<u64>(1.0));
+        h->bytes({0xdb, 0x2d}); h->emit32(0x3000); // interpreted FLD m80real
+        h->bytes({0xd9, 0xe0, 0xd9, 0xc0}); // native FCHS; FLD ST0
+        h->bytes({0xd9, 0xe5, 0xdf, 0xe0}); // interpreted FXAM; FNSTSW AX
+        h->bytes({0xdd, 0x05}); h->emit32(0x3010); // native FLD m64real
+        h->bytes({0xdc, 0x0d}); h->emit32(0x3020); // native FMUL m64real
+        h->bytes({0xd9, 0xe5, 0xdf, 0xe0}); // interpreted FXAM; FNSTSW AX
+        h->halt();
+        h->cpu.step();
+    }
+    CHECK(!native.cpu.try_jit_block(64)); // first visit
+    check_native_steps(native, interp, 2);
+    CHECK_EQ(native.cpu.jit_stats().x87, 2u);
+    CHECK_EQ(native.eip(), 0x100au);
+    CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+    for (auto* h : {&native, &interp}) {
+        h->run(2);
+        CHECK_EQ(h->r16(0), 0x3600u); // negative normal, TOP=6
+        CHECK_EQ(h->state().fpu[6].ext80_sign_exp, 0xfffeu);
+    }
+    check_cpu(native, interp);
+
+    CHECK(!native.cpu.try_jit_block(native.state().cycles + 64)); // first visit
+    check_native_steps(native, interp, 2);
+    CHECK_EQ(native.cpu.jit_stats().x87, 4u);
+    CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+    for (auto* h : {&native, &interp}) {
+        h->run(2);
+        CHECK_EQ(h->r16(0), 0x2c00u); // positive normal, TOP=5
+        CHECK_EQ(h->state().fpu[5].ext80_valid, 0u);
+    }
+    check_cpu(native, interp);
+}
 #endif
