@@ -502,6 +502,8 @@ TEST(state_exact_i64_x87_loads_v8_and_rejects_invalid_metadata) {
     source.cpu().state().gpr[0] = 0x12345678;
     enter_smm_and_negate(source);
     source.cpu().state().gpr[0] = 0xfedcba98;
+    source.type_text("snapshot");
+    source.stop();
     source.save_state(files.snapshot);
     const auto current = read_file(files.snapshot);
     const auto* cpu_bytes = reinterpret_cast<const u8*>(&source.cpu().state());
@@ -510,15 +512,44 @@ TEST(state_exact_i64_x87_loads_v8_and_rejects_invalid_metadata) {
     if (position == current.end()) return;
     const auto cpu_offset = std::size_t(position - current.begin());
     constexpr auto records_size = 2 * sizeof(CpuState);
-    for (unsigned record : {0u, 1u}) {
-        auto invalid = current;
-        invalid[cpu_offset + record * sizeof(CpuState) + offsetof(CpuState, fpu) + offsetof(FpuReg, ext80_valid)] = 2;
-        rewrite_state(files.snapshot, invalid, state_version);
+    const auto check_rejected = [&](std::size_t offset, const auto bad_value, const char* message) {
         Machine target(cfg);
-        bool rejected = false;
+        load_i64_on_machine(target, 17);
+        target.cpu().state().gpr[0] = 0x2468ace0;
+        target.type_text("live guest");
+        target.save_state(files.snapshot);
+        const auto before = read_file(files.snapshot);
+
+        auto invalid = current;
+        std::memcpy(invalid.data() + offset, &bad_value, sizeof bad_value);
+        rewrite_state(files.snapshot, invalid, state_version);
+        std::string rejection;
         try { target.load_state(files.snapshot); }
-        catch (const Error&) { rejected = true; }
-        CHECK(rejected);
+        catch (const Error& e) { rejection = e.what(); }
+        CHECK_EQ(rejection, message);
+        CHECK(target.running());
+        CHECK(!target.cpu().in_smm());
+        CHECK_EQ(target.cpu().state().gpr[0], 0x2468ace0u);
+        target.save_state(files.snapshot);
+        CHECK(read_file(files.snapshot) == before); // Includes the prefix and both CPU records.
+
+        write_file(files.snapshot, current);
+        target.load_state(files.snapshot);
+        CHECK(target.running());
+        CHECK(target.cpu().in_smm());
+        CHECK_EQ(target.cpu().state().gpr[0], 0xfedcba98u);
+        CHECK(target.type_codes() == source.type_codes());
+        target.cpu().step(); // RSM
+        CHECK(!target.cpu().in_smm());
+        CHECK_EQ(target.cpu().state().gpr[0], 0x12345678u);
+        target.cpu().step(); // FISTP
+        CHECK_EQ(target.bus().read64(0x3010), 0ull - value);
+    };
+    for (unsigned record : {0u, 1u}) {
+        const auto base = cpu_offset + record * sizeof(CpuState);
+        check_rejected(base + offsetof(CpuState, fpu_top), 8, "invalid save-state x87 stack pointer");
+        check_rejected(base + offsetof(CpuState, fpu) + offsetof(FpuReg, ext80_valid), u8{2},
+                       "invalid save-state x87 payload marker");
     }
     auto legacy = current;
     const auto old_regs = legacy_x87_cpu_records(std::span(current).subspan(cpu_offset, records_size));

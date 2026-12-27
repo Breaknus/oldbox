@@ -114,8 +114,8 @@ public:
     static void load(Machine& m, StateReader& r, u32 file_version) {
         const u32 ver = [&] { u32 v = 0; r.pod(v); return v; }();
         if (ver != 2 && ver != 3) throw Error("unsupported save-state section version");
-        load_machine(m, r);
-        load_cpu(m.cpu_, r, file_version);
+        load_machine_and_cpu_registers(m, r, file_version);
+        load_cpu_context(m.cpu_, r);
         load_bus(m.bus_, r);
         if (m.flash_) load_flash(*m.flash_, r);
         load_pci_bus(m.pci_, r);
@@ -172,18 +172,45 @@ private:
         w.deque(m.type_codes_);
         w.pod(m.post_log_);
     }
-    static void load_machine(Machine& m, StateReader& r) {
-        r.pod(m.running_);
-        r.pod(m.frames_);
-        r.pod(m.irq_count_);
-        r.pod(m.last_frame_cycles_);
-        r.pod(m.start_cycles_);
-        r.pod(m.total_instructions_);
-        r.pod(m.port80_last_);
-        r.str(m.post_text_);
-        r.pod(m.next_type_cycle_);
-        r.deque(m.type_codes_);
-        r.pod(m.post_log_);
+    static void load_machine_and_cpu_registers(Machine& m, StateReader& r, u32 file_version) {
+        // The machine fields precede the CPU records on disk. Stage them all
+        // so either x87 validation error leaves the running guest untouched.
+        bool running = false;
+        u64 frames = 0, irq_count = 0, last_frame_cycles = 0;
+        u64 start_cycles = 0, total_instructions = 0, next_type_cycle = 0;
+        u32 port80_last = 0;
+        std::string post_text;
+        std::deque<u8> type_codes;
+        bool post_log = false;
+        r.pod(running);
+        r.pod(frames);
+        r.pod(irq_count);
+        r.pod(last_frame_cycles);
+        r.pod(start_cycles);
+        r.pod(total_instructions);
+        r.pod(port80_last);
+        r.str(post_text);
+        r.pod(next_type_cycle);
+        r.deque(type_codes);
+        r.pod(post_log);
+
+        CpuState state{}, smm_saved{};
+        load_cpu_registers(state, r, file_version);
+        load_cpu_registers(smm_saved, r, file_version);
+
+        m.running_ = running;
+        m.frames_ = frames;
+        m.irq_count_ = irq_count;
+        m.last_frame_cycles_ = last_frame_cycles;
+        m.start_cycles_ = start_cycles;
+        m.total_instructions_ = total_instructions;
+        m.port80_last_ = port80_last;
+        m.post_text_ = std::move(post_text);
+        m.next_type_cycle_ = next_type_cycle;
+        m.type_codes_ = std::move(type_codes);
+        m.post_log_ = post_log;
+        std::memcpy(&m.cpu_.state_, &state, sizeof state);
+        std::memcpy(&m.cpu_.smm_saved_, &smm_saved, sizeof smm_saved);
     }
 
     static void save_cpu(const Cpu& c, StateWriter& w) {
@@ -238,9 +265,7 @@ private:
             if (reg.ext80_valid > 1) throw Error("invalid save-state x87 payload marker");
     }
 
-    static void load_cpu(Cpu& c, StateReader& r, u32 file_version) {
-        load_cpu_registers(c.state_, r, file_version);
-        load_cpu_registers(c.smm_saved_, r, file_version);
+    static void load_cpu_context(Cpu& c, StateReader& r) {
         r.pod(c.smm_saved_ldt_base_); r.pod(c.smm_saved_ldt_limit_);
         r.pod(c.smm_saved_tr_base_); r.pod(c.smm_saved_tr_limit_);
         r.pod(c.smm_saved_tr_selector_); r.pod(c.smm_saved_tr_32bit_);
