@@ -2,6 +2,7 @@
 
 #if defined(__APPLE__) && defined(__aarch64__) && !defined(__arm64e__)
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstring>
 #include <libkern/OSCacheControl.h>
@@ -177,23 +178,30 @@ private:
         u32 next_eip;
     };
     using Native = unsigned (*)(Context*, CpuState*) noexcept;
+    static constexpr unsigned set_count = 16384, way_count = 4;
+    struct Set {
+        std::array<u64, way_count> tags{}; // full linear address and EIP
+        std::array<u8, way_count> negative_visits{};
+        u8 valid = 0;
+        u8 next = 0; // round-robin victim when every way is valid
+    };
     struct Block {
-        u32 ip = 0;
         unsigned length = 0;
         unsigned count = 0;
-        bool seen = false;
         bool uses_fpu = false;
-        u8 negative_visits = 0;
         Native native = nullptr;
         std::array<u8, max_instructions * x86_max_bytes> bytes;
         std::array<u8, max_instructions> offsets, opcodes, fpu_counts;
     };
-    std::array<Block, 16384> blocks_{};
+    // Negative-cache lookups only touch the compact index. Allocate the
+    // larger block data on demand at compilation and reuse it on eviction.
+    std::array<Set, set_count> sets_{};
+    std::array<std::array<std::unique_ptr<Block>, way_count>, set_count> blocks_{};
     u8* arena_ = nullptr;
     size_t used_ = 0;
 
     static Instruction decode(const u8* code);
-    Native compile(Block& block, const u8* code, u32 available);
+    Native compile(Block& block, const u8* code, u32 available, u32 ip, Set& set, unsigned way);
     static u8* ram_address(Context* ctx, u32 offset, u32 access) noexcept;
     static bool push_stack(Context* ctx, u32 value) noexcept;
     static u8* stack_read_address(Context* ctx) noexcept;
@@ -516,7 +524,7 @@ void CpuJit::emit_instruction(A64& a, const Instruction& ins, u32 ip, unsigned c
     }
 }
 
-CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available) {
+CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available, u32 ip, Set& set, unsigned way) {
     std::array<Instruction, max_instructions> instructions;
     u32 length = 0;
     unsigned count = 0;
@@ -535,7 +543,6 @@ CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available) {
         // Cache a negative result for this exact input. Changes in adjacent
         // bytes may make a previously short block worthwhile.
         block.count = 0;
-        block.negative_visits = 127;
         block.length = std::min(available, 2 * x86_max_bytes);
         std::memcpy(block.bytes.data(), code, block.length);
         return nullptr;
@@ -554,7 +561,7 @@ CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available) {
     u8 fpu_count = 0;
     for (unsigned i = 0; i < count; ++i) {
         const auto& ins = instructions[i];
-        emit_instruction(a, ins, block.ip + ins.ip_offset, i, exits, exit_count);
+        emit_instruction(a, ins, ip + ins.ip_offset, i, exits, exit_count);
         block.offsets[i] = ins.ip_offset;
         block.opcodes[i] = ins.decoded.opcode;
         fpu_count += u8(ins.op == Op::x87);
@@ -571,9 +578,8 @@ CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available) {
     if (code_size > arena_bytes - used_) {
         // No native frame is active here. Invalidate all code references
         // before recycling the bounded executable area.
-        for (auto& entry : blocks_) {
-            if (&entry != &block) entry.seen = false;
-        }
+        for (auto& entry : sets_) entry.valid = 0;
+        set.valid = u8(1u << way);
         used_ = 0;
     }
     if (__builtin_available(macOS 11.4, *)) {
@@ -597,11 +603,16 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
     const auto& cs = state.seg[unsigned(SegReg::cs)];
     const u32 ip = state.eip;
     const u32 linear = cs.base + ip;
-    const u32 index = (linear ^ (linear >> 12) ^ (linear >> 19)) & (blocks_.size() - 1);
-    auto& block = blocks_[index];
-    const bool hit = block.seen && block.ip == ip;
-    if (hit && block.negative_visits) {
-        --block.negative_visits;
+    const u32 index = (linear ^ (linear >> 12) ^ (linear >> 19)) & (set_count - 1);
+    auto& set = sets_[index];
+    const u64 tag = (u64(linear) << 32) | ip;
+    unsigned way = 0;
+    for (; way < way_count; ++way) {
+        if (set.tags[way] == tag && (set.valid & (1u << way))) break;
+    }
+    const bool hit = way < way_count;
+    if (hit && set.negative_visits[way]) {
+        --set.negative_visits[way];
         return false;
     }
 
@@ -628,14 +639,33 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
     if (!code) return false;
 
     if (!hit) {
-        block.seen = true;
-        block.ip = ip;
-        block.negative_visits = 0;
-        block.length = 0;
-        block.native = nullptr;
+        if (set.valid != (1u << way_count) - 1) {
+            way = std::countr_zero(~unsigned(set.valid));
+        } else {
+            way = set.next;
+            set.next = (set.next + 1) % way_count;
+        }
+        // A recycled or evicted slot may still contain old native metadata.
+        // Reset it before making the new tag visible to the next visit.
+        if (auto& block = blocks_[index][way]) {
+            block->length = 0;
+            block->native = nullptr;
+        }
+        set.tags[way] = tag;
+        set.negative_visits[way] = 0;
+        set.valid |= u8(1u << way);
         return false;
     }
-    if (!block.length) block.native = compile(block, code, span);
+    auto& slot = blocks_[index][way];
+    if (!slot) {
+        slot.reset(new (std::nothrow) Block);
+        if (!slot) {
+            cpu.jit_enabled_ = false;
+            return false;
+        }
+    }
+    auto& block = *slot;
+    if (!block.length) block.native = compile(block, code, span, ip, set, way);
     if (!block.length || block.length > span ||
         std::memcmp(code, block.bytes.data(), block.length) != 0) {
         block.length = 0;
@@ -643,7 +673,7 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
         return false;
     }
     if (!block.native) {
-        block.negative_visits = 127;
+        set.negative_visits[way] = 127;
         return false;
     }
     if ((block.uses_fpu && (state.cr0 & 0x0cu)) ||

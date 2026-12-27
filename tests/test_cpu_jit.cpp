@@ -243,6 +243,154 @@ void check_native_steps(CpuHarness& native, CpuHarness& interp, unsigned count) 
 }
 }
 
+TEST(cpu_jit_cache_four_way_conflicts_and_eviction) {
+    // All five linear addresses hash to the same 16K cache set.
+    constexpr std::array<u32, 5> ips{0x1000, 0x5004, 0x9008, 0xd00c, 0x11010};
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        for (unsigned i = 0; i < ips.size(); ++i) {
+            h->code = ips[i];
+            h->bytes({u8(0x40 + i), 0x40, 0xeb, 0xfc}); // inc reg; inc eax; jmp here
+        }
+    }
+    auto enter = [&](unsigned i) {
+        native.state().eip = interp.state().eip = ips[i];
+    };
+    auto cold_visit = [&] {
+        CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+        check_native_steps(native, interp, 3);
+    };
+    for (unsigned i = 0; i < 4; ++i) {
+        enter(i);
+        cold_visit();
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        enter(i);
+        check_native_steps(native, interp, 3);
+    }
+
+    // Mutation of a secondary byte invalidates only the matching way.
+    enter(2);
+    native.mem().write8(ips[2] + 1, 0x48); // dec eax
+    interp.mem().write8(ips[2] + 1, 0x48);
+    CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+    check_native_steps(native, interp, 3);
+
+    // The fifth key evicts one way. The other three still dispatch natively.
+    enter(4);
+    cold_visit();
+    for (unsigned i = 1; i < 4; ++i) {
+        enter(i);
+        check_native_steps(native, interp, 3);
+    }
+    enter(0);
+    cold_visit();
+}
+
+TEST(cpu_jit_cache_negative_way_and_byte_revalidation) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    constexpr u32 positive = 0x1000, negative = 0x5004;
+    for (auto* h : {&native, &interp}) {
+        h->code = positive;
+        h->bytes({0x40, 0xeb, 0xfd}); // inc eax; jmp here
+        h->code = negative;
+        h->halt();
+    }
+    CHECK(!native.cpu.try_jit_block(64)); // first visit to positive entry
+    check_native_steps(native, interp, 2);
+    native.state().eip = negative;
+    CHECK(!native.cpu.try_jit_block(64)); // first visit to negative entry
+    CHECK(!native.cpu.try_jit_block(64)); // cached negative result
+    native.state().eip = positive;
+    check_native_steps(native, interp, 2);
+
+    for (auto* h : {&native, &interp}) {
+        h->state().eip = negative;
+        h->code = negative;
+        h->bytes({0x41, 0xeb, 0xfd}); // the negative entry now has a compilable block
+    }
+    const u64 deadline = native.state().cycles + 64;
+    for (unsigned i = 0; i < 127; ++i)
+        CHECK(!native.cpu.try_jit_block(deadline));
+    CHECK(!native.cpu.try_jit_block(deadline)); // live-byte mismatch
+    check_native_steps(native, interp, 2);
+    native.state().eip = interp.state().eip = positive;
+    check_native_steps(native, interp, 2);
+}
+
+TEST(cpu_jit_cache_exact_linear_and_eip_tags) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        for (u32 linear : {0u, 0x1000u, 0x5004u}) {
+            h->code = linear;
+            h->bytes({0x40, 0xeb, 0xfd}); // identical bytes, branch target uses EIP
+        }
+    }
+    auto enter = [&](u32 linear, u32 ip) {
+        for (auto* h : {&native, &interp}) {
+            h->state().seg[unsigned(SegReg::cs)].base = linear - ip;
+            h->state().eip = ip;
+        }
+    };
+    auto cold_visit = [&] {
+        CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+        check_native_steps(native, interp, 2);
+    };
+    enter(0, 0); // a legitimate all-zero tag
+    cold_visit();
+    check_native_steps(native, interp, 2);
+    enter(0x1000, 0x1000);
+    cold_visit();
+    enter(0x5004, 0x1000); // same EIP and hash, different linear
+    cold_visit();
+    enter(0x1000, 0x200); // same linear, different EIP
+    cold_visit();
+    enter(0x1000, 0x1000);
+    check_native_steps(native, interp, 2);
+    enter(0x5004, 0x1000);
+    check_native_steps(native, interp, 2);
+    enter(0x1000, 0x200);
+    check_native_steps(native, interp, 2);
+}
+
+TEST(cpu_jit_cache_arena_recycle_invalidates_all_other_ways) {
+    // The first four blocks share one set. The fifth is in another set.
+    constexpr std::array<u32, 5> ips{0x1000, 0x5004, 0x9008, 0xd00c, 0x1230};
+    CpuHarness h;
+    for (u32 ip : ips) {
+        h.set_eip(ip);
+        for (unsigned i = 0; i < 16; ++i) h.emit(0x40); // 16 x inc eax
+        CHECK(!h.cpu.try_jit_block(h.state().cycles + 64));
+        CHECK(h.cpu.try_jit_block(h.state().cycles + 64));
+    }
+    constexpr u32 hot = ips[2];
+    // Each translation emits at least seven A64 words per INC/DEC, plus
+    // prologue and epilogue. 80,000 translations exceed the 32 MiB arena.
+    for (unsigned i = 0; i < 80000; ++i) {
+        h.state().eip = hot;
+        h.mem().write8(hot + 1, i % 2 ? 0x40 : 0x48);
+        const u32 eax = h.r(0);
+        CHECK(!h.cpu.try_jit_block(h.state().cycles + 64)); // changed bytes
+        CHECK(h.cpu.try_jit_block(h.state().cycles + 64));
+        CHECK_EQ(h.r(0), eax + (i % 2 ? 16u : 14u));
+        CHECK_EQ(h.eip(), hot + 16);
+    }
+    h.state().eip = hot;
+    CHECK(h.cpu.try_jit_block(h.state().cycles + 64)); // selected way survived recycle
+    for (u32 ip : ips) {
+        if (ip == hot) continue;
+        h.state().eip = ip;
+        CHECK(!h.cpu.try_jit_block(h.state().cycles + 64)); // invalidated, even though bytes match
+        const u32 eax = h.r(0);
+        CHECK(h.cpu.try_jit_block(h.state().cycles + 64));
+        CHECK_EQ(h.r(0), eax + 16);
+        CHECK_EQ(h.eip(), ip + 16);
+    }
+}
+
 TEST(cpu_jit_x87_materializes_tags_on_partial_exit) {
     CpuHarness native, interp;
     interp.cpu.set_jit_enabled(false);
