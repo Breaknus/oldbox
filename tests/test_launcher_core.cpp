@@ -730,3 +730,36 @@ TEST(hdd_create_dialog_helpers) {
     write_file(dir.path / "a-2.img", "x");
     CHECK_EQ(unique_hdd_file_name(dir.path.string(), "a.img"), "a-3.img");
 }
+
+TEST(main_scan_items) {
+    GameRecord game;
+    game.cover = "launcher/scans/g/cover.png";
+    game.back = "launcher/scans/g/back.png";
+    game.disc = "launcher/scans/g/disc.png";
+    game.discs = {{"Диск 1", "launcher/scans/g/disc-1.png"}, {"Диск 2", "launcher/scans/g/disc-2.png"}};
+
+    // Multi-disc: the resolved path is labelled with its DiscArtwork.
+    const auto second = main_scan_items(game, "launcher/scans/g/disc-2.png");
+    CHECK_EQ(second.size(), std::size_t(3));
+    CHECK_EQ(second[0].path, game.cover);
+    CHECK_EQ(second[0].caption, std::string("Обложка"));
+    CHECK_EQ(second[1].path, std::string("launcher/scans/g/disc-2.png"));
+    CHECK_EQ(second[1].caption, std::string("Диск · Диск 2"));
+    CHECK_EQ(second[2].path, game.back);
+    CHECK_EQ(second[2].caption, std::string("Задняя обложка"));
+
+    // game.disc does not match any labelled discs[] entry: plain caption.
+    const auto single = main_scan_items(game, game.disc);
+    CHECK_EQ(single[1].caption, std::string("Диск"));
+
+    // Empty and duplicate paths collapse.
+    GameRecord minimal;
+    minimal.cover = "c.png";
+    minimal.back = "c.png";
+    const auto dedup = main_scan_items(minimal, "");
+    CHECK_EQ(dedup.size(), std::size_t(1));
+    CHECK_EQ(dedup[0].caption, std::string("Обложка"));
+
+    GameRecord empty;
+    CHECK(main_scan_items(empty, "").empty());
+}

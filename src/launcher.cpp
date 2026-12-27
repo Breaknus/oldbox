@@ -231,6 +231,16 @@ struct App {
     int disc_scan_index = 0;
     bool gallery_overlay = false;
     int gallery_index = 0;
+    // The scan viewer is generic: the opener provides the image list
+    // (assets-relative paths), per-image captions and the window title.
+    // Extra scans use game.gallery; the cover/disc/back trio builds its own.
+    std::vector<std::string> gallery_list;
+    std::vector<std::string> gallery_captions;
+    std::string gallery_title;
+    // The cover/disc/back list of the current game card, rebuilt each frame;
+    // the "scan_open" hotspots carry indices into it.
+    std::vector<std::string> scan_trio;
+    std::vector<std::string> scan_trio_captions;
     bool theme_overlay = false;
     // "Create empty HDD" dialog state: chosen size in MB, file-name field and
     // the slider geometry while it is drawn (a press on the track jumps there
@@ -950,34 +960,53 @@ void open_game(App& app, int index) {
     app.selected_game = index;
     app.gallery_overlay = false;
     app.gallery_index = 0;
+    app.gallery_list.clear();
+    app.gallery_captions.clear();
+    app.gallery_title.clear();
     app.theme_overlay = false;
     configure_game_targets(app, index);
     app.screen = Screen::Game;
+}
+
+// Opens the scan viewer over an arbitrary image list (assets-relative
+// paths).  `title` is the overlay header, `captions` (when non-empty)
+// annotates the page counter line.
+void open_scan_viewer(App& app, std::vector<std::string> paths, std::vector<std::string> captions,
+                      std::string title, int index) {
+    if (paths.empty()) return;
+    app.gallery_overlay = true;
+    app.gallery_list = std::move(paths);
+    app.gallery_captions = std::move(captions);
+    app.gallery_title = std::move(title);
+    app.gallery_index = std::clamp(index, 0, int(app.gallery_list.size()) - 1);
+    clear_active(app);
 }
 
 void open_gallery(App& app, int index) {
     if (app.selected_game < 0 || app.selected_game >= int(app.library.games.size())) return;
     const GameRecord& game = app.library.games[std::size_t(app.selected_game)];
     if (game.gallery.empty()) return;
-    app.gallery_overlay = true;
-    app.gallery_index = std::clamp(index, 0, int(game.gallery.size()) - 1);
-    clear_active(app);
+    std::vector<std::string> captions(game.gallery.size());
+    for (std::size_t i = 0; i < captions.size(); ++i) captions[i] = "Скан " + std::to_string(i + 1);
+    open_scan_viewer(app, game.gallery, std::move(captions), game.title + " — дополнительные сканы", index);
 }
 
 void gallery_step(App& app, int delta) {
     if (!app.gallery_overlay) return;
-    if (app.selected_game < 0 || app.selected_game >= int(app.library.games.size())) {
+    const int count = int(app.gallery_list.size());
+    if (count == 0) {
         app.gallery_overlay = false;
         return;
     }
-    const GameRecord& game = app.library.games[std::size_t(app.selected_game)];
-    if (game.gallery.empty()) {
-        app.gallery_overlay = false;
-        return;
-    }
-    const int count = int(game.gallery.size());
+    if (count == 1) return;
     app.gallery_index = (app.gallery_index + delta) % count;
     if (app.gallery_index < 0) app.gallery_index += count;
+}
+
+int scan_trio_index(const App& app, const std::string& path) {
+    for (int i = 0; i < int(app.scan_trio.size()); ++i)
+        if (app.scan_trio[std::size_t(i)] == path) return i;
+    return -1;
 }
 
 void initialize_scan_slots(App& app) {
@@ -2217,6 +2246,23 @@ void render_game(App& app) {
     app.text.draw(11, back_panel.x + 10.0f, back_panel.y + 6.0f, "Задняя обложка", kMuted);
     draw_small_disc(app, Rect{34.0f, 518.0f, 134.0f, 134.0f}, disc_path, game.title);
     draw_small_disc(app, Rect{196.0f, 518.0f, 134.0f, 134.0f}, game.back, game.title, false);
+    // Clicking any of the three scans opens it enlarged in the viewer; the
+    // trio list (cover -> selected disc scan -> back cover) is what the
+    // viewer pages through.
+    app.scan_trio.clear();
+    app.scan_trio_captions.clear();
+    for (const ScanViewItem& item : main_scan_items(game, disc_path)) {
+        app.scan_trio.push_back(item.path);
+        app.scan_trio_captions.push_back(item.caption);
+    }
+    {
+        const int cover_i = scan_trio_index(app, game.cover);
+        if (cover_i >= 0) add_hotspot(app, Rect{36.0f, 80.0f, 292.0f, 394.0f}, "scan_open", cover_i);
+        const int disc_i = scan_trio_index(app, disc_path);
+        if (disc_i >= 0) add_hotspot(app, Rect{34.0f, 518.0f, 134.0f, 134.0f}, "scan_open", disc_i);
+        const int back_i = scan_trio_index(app, game.back);
+        if (back_i >= 0) add_hotspot(app, Rect{196.0f, 518.0f, 134.0f, 134.0f}, "scan_open", back_i);
+    }
 
     // Middle column: title, metadata, description, media.
     float title_y = 74.0f;
@@ -2778,30 +2824,24 @@ void render_gallery_overlay(App& app) {
         app.gallery_overlay = false;
         return;
     }
-    if (app.selected_game < 0 || app.selected_game >= int(app.library.games.size())) {
+    if (app.gallery_list.empty()) {
         app.gallery_overlay = false;
         return;
     }
-    const GameRecord& game = app.library.games[std::size_t(app.selected_game)];
-    if (game.gallery.empty()) {
-        app.gallery_overlay = false;
-        return;
-    }
-    app.gallery_index = std::clamp(app.gallery_index, 0, int(game.gallery.size()) - 1);
+    app.gallery_index = std::clamp(app.gallery_index, 0, int(app.gallery_list.size()) - 1);
     const Rect panel{90.0f, 34.0f, 1100.0f, 652.0f};
     fill_panel(app.renderer, Rect{0.0f, 0.0f, kWidth, kHeight}, 0.0f,
                with_alpha(gTheme.background_bottom, 210), with_alpha(gTheme.background_bottom, 210), false);
     add_hotspot(app, Rect{0.0f, 0.0f, kWidth, kHeight}, "gallery_close");
     fill_panel(app.renderer, panel, 0.0f, kPanel, kAccentDark, true);
     add_hotspot(app, panel, "noop");
-    const std::string title = game.title + " — дополнительные сканы";
-    app.text.draw_clipped(18, panel.x + 20.0f, panel.y + 14.0f, title, kText, panel.w - 100.0f, true);
+    app.text.draw_clipped(18, panel.x + 20.0f, panel.y + 14.0f, app.gallery_title, kText, panel.w - 100.0f, true);
     draw_button(app, Rect{panel.x + panel.w - 50.0f, panel.y + 10.0f, 36.0f, 34.0f}, "×", 2, false,
                 "gallery_close");
     const Rect image_box{panel.x + 20.0f, panel.y + 56.0f, panel.w - 40.0f, panel.h - 156.0f};
     fill_panel(app.renderer, image_box, 0.0f, SDL_Color{6, 10, 18, 255}, kBorder, false);
     add_hotspot(app, image_box, "noop");
-    const std::string& relative = game.gallery[std::size_t(app.gallery_index)];
+    const std::string& relative = app.gallery_list[std::size_t(app.gallery_index)];
     SDL_Texture* texture = texture_for(app, relative);
     if (texture) {
         auto it = app.textures.find(relative);
@@ -2813,14 +2853,20 @@ void render_gallery_overlay(App& app) {
                                "Не удалось открыть скан", kMuted);
     }
     const float control_y = panel.y + panel.h - 84.0f;
-    draw_button(app, Rect{panel.x + 20.0f, control_y, 150.0f, 38.0f}, "‹ Назад", 0, false, "gallery_prev");
-    draw_button(app, Rect{panel.x + panel.w - 170.0f, control_y, 150.0f, 38.0f}, "Вперёд ›", 0, false,
-                "gallery_next");
-    app.text.draw_centered(14, panel.x + panel.w * 0.5f, control_y + 8.0f,
-                           std::to_string(app.gallery_index + 1) + " / " + std::to_string(game.gallery.size()),
-                           kText, true);
+    const bool multi = app.gallery_list.size() > 1;
+    if (multi) {
+        draw_button(app, Rect{panel.x + 20.0f, control_y, 150.0f, 38.0f}, "‹ Назад", 0, false, "gallery_prev");
+        draw_button(app, Rect{panel.x + panel.w - 170.0f, control_y, 150.0f, 38.0f}, "Вперёд ›", 0, false,
+                    "gallery_next");
+    }
+    std::string counter = std::to_string(app.gallery_index + 1) + " / " + std::to_string(app.gallery_list.size());
+    if (app.gallery_index < int(app.gallery_captions.size()) && !app.gallery_captions[std::size_t(app.gallery_index)].empty())
+        counter = app.gallery_captions[std::size_t(app.gallery_index)] + " · " + counter;
+    app.text.draw_centered(14, panel.x + panel.w * 0.5f, control_y + 8.0f, counter, kText, true);
     app.text.draw_centered(11, panel.x + panel.w * 0.5f, panel.y + panel.h - 28.0f,
-                           "Стрелки влево/вправо или колесо мыши — листать, Esc — закрыть", kFaint);
+                           multi ? "Стрелки влево/вправо или колесо мыши — листать, Esc — закрыть"
+                                 : "Esc — закрыть",
+                           kFaint);
 }
 
 void render_theme_overlay(App& app) {
@@ -3109,6 +3155,11 @@ void dispatch_action(App& app, const std::string& action, int index) {
         app.screen = Screen::Library;
     } else if (action == "gallery_open") {
         open_gallery(app, index);
+    } else if (action == "scan_open") {
+        if (app.selected_game >= 0 && app.selected_game < int(app.library.games.size())) {
+            const GameRecord& game = app.library.games[std::size_t(app.selected_game)];
+            open_scan_viewer(app, app.scan_trio, app.scan_trio_captions, game.title, index);
+        }
     } else if (action == "gallery_close") {
         app.gallery_overlay = false;
     } else if (action == "gallery_prev") {

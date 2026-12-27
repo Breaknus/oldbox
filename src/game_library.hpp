@@ -72,6 +72,19 @@ struct Library {
     std::vector<GameRecord> games;
 };
 
+// One entry of the game-card scan viewer (cover, current disc scan, back
+// cover).  `caption` is shown next to the page counter in the viewer.
+struct ScanViewItem {
+    std::string path;
+    std::string caption;
+};
+
+// The main artwork of a game in viewing order: cover, the currently selected
+// disc scan (pass the resolved path; for multi-disc games this is
+// discs[disc_scan_index].path, otherwise game.disc), back cover.  Empty and
+// duplicate paths are skipped, so the viewer only ever shows real images.
+std::vector<ScanViewItem> main_scan_items(const GameRecord& game, const std::string& disc_path);
+
 bool load_library(const std::string& path, Library& out, std::string& error);
 bool save_library(const std::string& path, const Library& library, std::string& error);
 std::string now_iso8601();
