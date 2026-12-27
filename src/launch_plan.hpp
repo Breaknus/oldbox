@@ -41,4 +41,28 @@ struct Compatibility {
 };
 Compatibility evaluate_hdd_for_game(const GameRecord& game, const DiskAsset* hdd, bool boot_floppy_selected);
 
+// Slider range of the launcher's "create empty HDD" dialog.  The upper bound
+// stays under the classic Award BIOS CHS autodetect barrier (16383 cylinders
+// x 16 heads x 63 sectors ~= 8.4 GB), and attach_drive loads the whole image
+// into RAM, so anything larger would be pointless.
+constexpr int kHddSliderMinMb = 16;
+constexpr int kHddSliderMaxMb = 8192;
+constexpr int kHddSliderStepMb = 16;
+constexpr int kHddSliderSteps = (kHddSliderMaxMb - kHddSliderMinMb) / kHddSliderStepMb;
+
+// Normalised slider position [0, 1] -> size in MB, snapped to kHddSliderStepMb.
+int hdd_size_from_slider(float t);
+// Size in MB -> normalised slider position [0, 1], clamped to the range.
+float hdd_slider_from_size(int size_mb);
+// Canonical name for a fresh image: "oldbox-hdd-<size>mb.img", matching the
+// tools/make_hdd.py convention.
+std::string hdd_default_name(int size_mb);
+// Reduces user input to a safe file name: strips directories, keeps
+// [A-Za-z0-9._-], trims trailing dots/spaces, forces an .img/.raw extension.
+// Returns an empty string when nothing usable is left.
+std::string sanitize_hdd_file_name(const std::string& name);
+// Returns desired_name, or "stem-2.ext", "stem-3.ext", ... when the file
+// already exists in directory.  Empty when no free name is found.
+std::string unique_hdd_file_name(const std::string& directory, const std::string& desired_name);
+
 } // namespace oldbox

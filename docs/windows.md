@@ -45,6 +45,18 @@ build\vs2026\Release\oldbox_tests.exe
 build\vs2026\Release\oldbox_scans.exe
 ```
 
+### Самовосстановление после обновления Visual Studio
+
+Скрипты (`build-windows.bat` и `build-windows.ps1`) запоминают окружение
+toolchain — путь VS, версию MSVC, версию Windows SDK и версию CMake — в
+файле `build\<preset>\.oldbox-vsenv.txt`. Обновление Visual Studio удаляет
+старые версии MSVC/SDK, и настроенная ими сборка (`build\vs2026`) начинает
+падать с непонятными ошибками MSBuild (MSB8020, MSB8036). Скрипт замечает
+смену окружения по отпечатку и сам пересоздаёт конфигурацию через
+`cmake --fresh --preset` — кэш CMake и сгенерированные `.vcxproj`
+перевыполняются заново, а скачанный SDL3 в `build\vs2026\_deps`
+сохраняется, так что повторная загрузка не нужна.
+
 ## Вручную через CMake presets
 
 ```bat
@@ -173,6 +185,7 @@ build\vs2026\Release\oldbox.exe ^
 
 | Симптом | Решение |
 |---|---|
+| Сборка сломалась после обновления Visual Studio (MSB8020/MSB8036, «could not find toolset/SDK») | Запустите `build-windows.bat` ещё раз — скрипт заметит смену toolchain и пересоздаст конфигурацию с `--fresh`. Вручную: `cmake --fresh --preset windows-vs2026` или удалите `build\vs2026`. |
 | `Could not find generator "Visual Studio 18 2026"` | Обновите CMake до 4.2+ или используйте `windows-vs2022`. |
 | Ошибка скачивания SDL3 | Проверьте сеть/прокси; задайте `FETCHCONTENT_SOURCE_DIR_SDL3` или `OLDBOX_FETCH_SDL=OFF` с установленным SDL3. |
 | `oldbox_tests` не находит `assets/...` | Запускайте `ctest --preset ...` из корня репозитория: тест-пресет выставляет рабочую директорию на корень. |

@@ -1,6 +1,7 @@
 // Storage tests: ATA PIO/IDENTIFY/sector round-trip, ATAPI ISO reads and the
 // 82077AA floppy controller with ISA DMA channel 2.
 #include "storage.hpp"
+#include "disk_inspect.hpp"
 #include "dma.hpp"
 #include "tests/test.hpp"
 #include <algorithm>
@@ -1043,4 +1044,30 @@ TEST(cue_multiple_files_are_contiguous) {
     drop(cue_path);
     drop(data_path);
     drop(audio_path);
+}
+
+TEST(create_blank_hdd) {
+    std::string error;
+    const std::string path = unique_path("blank_hdd");
+
+    // A fresh image is exactly the requested number of bytes and is a valid
+    // empty disk for the ATA layer (sectors = size / 512, 16x63 CHS): it is
+    // deliberately unpartitioned, the guest is expected to run FDISK/FORMAT.
+    constexpr std::uint64_t kBytes = 8u * 1024 * 1024;
+    CHECK(create_blank_hdd(path, kBytes, error));
+    std::error_code ec;
+    const std::uintmax_t written = std::filesystem::file_size(path, ec);
+    CHECK(!ec);
+    CHECK_EQ(written, kBytes);
+    const DiskAsset asset = inspect_disk_image(path, DiskAsset::Kind::Hdd);
+    CHECK(!asset.recognized);
+    CHECK(asset.os.empty());
+    CHECK_EQ(asset.size_bytes, kBytes);
+
+    // The size must cover at least one sector and stay sector-aligned; a
+    // failed or rejected request must not leave a partial file behind.
+    CHECK(!create_blank_hdd(path, 0, error));
+    CHECK(!create_blank_hdd(path, 1000, error));
+    CHECK(!std::filesystem::exists(path, ec) || std::filesystem::file_size(path, ec) == kBytes);
+    drop(path);
 }

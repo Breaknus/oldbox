@@ -225,4 +225,70 @@ LaunchPlan make_launch_plan(const LaunchContext& context) {
     return plan;
 }
 
+int hdd_size_from_slider(float t) {
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    const long step = std::lround(static_cast<double>(t) * kHddSliderSteps);
+    return kHddSliderMinMb + static_cast<int>(step) * kHddSliderStepMb;
+}
+
+float hdd_slider_from_size(int size_mb) {
+    if (size_mb < kHddSliderMinMb) size_mb = kHddSliderMinMb;
+    if (size_mb > kHddSliderMaxMb) size_mb = kHddSliderMaxMb;
+    return static_cast<float>(size_mb - kHddSliderMinMb) /
+           static_cast<float>(kHddSliderMaxMb - kHddSliderMinMb);
+}
+
+std::string hdd_default_name(int size_mb) {
+    return "oldbox-hdd-" + std::to_string(size_mb) + "mb.img";
+}
+
+std::string sanitize_hdd_file_name(const std::string& name) {
+    // Keep only the final path component; do this by hand for both separator
+    // kinds so the result does not depend on the host path syntax.
+    std::string base = name;
+    const std::size_t slash = base.find_last_of("/\\");
+    if (slash != std::string::npos) base = base.substr(slash + 1);
+    std::string clean;
+    for (const char c : base) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (std::isalnum(u) || c == '.' || c == '_' || c == '-') clean.push_back(c);
+    }
+    // Trailing dots are not allowed in Windows file names; cut them like
+    // Explorer does when a name is typed without an extension.
+    std::size_t end = clean.size();
+    while (end > 0 && clean[end - 1] == '.') --end;
+    clean.resize(end);
+    if (clean.empty()) return {};
+    const std::size_t dot = clean.rfind('.');
+    std::string ext = dot == std::string::npos ? std::string() : clean.substr(dot);
+    for (char& c : ext) c = char(std::tolower(static_cast<unsigned char>(c)));
+    if (ext == ".img" || ext == ".raw") {
+        if (dot != std::string::npos && ext != clean.substr(dot)) clean = clean.substr(0, dot) + ext;
+    } else {
+        // A wrong extension is replaced rather than suffixed, like Explorer
+        // renames a file when the user retypes the extension.
+        if (dot != std::string::npos) clean = clean.substr(0, dot);
+        clean += ".img";
+    }
+    return clean;
+}
+
+std::string unique_hdd_file_name(const std::string& directory, const std::string& desired_name) {
+    const std::filesystem::path dir(directory);
+    if (!std::filesystem::exists(dir / desired_name)) return desired_name;
+    std::string stem = desired_name;
+    std::string ext;
+    const std::size_t dot = desired_name.rfind('.');
+    if (dot != std::string::npos) {
+        stem = desired_name.substr(0, dot);
+        ext = desired_name.substr(dot);
+    }
+    for (int n = 2; n < 1000; ++n) {
+        const std::string candidate = stem + "-" + std::to_string(n) + ext;
+        if (!std::filesystem::exists(dir / candidate)) return candidate;
+    }
+    return {};
+}
+
 } // namespace oldbox

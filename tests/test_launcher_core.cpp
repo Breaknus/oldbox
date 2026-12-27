@@ -681,3 +681,52 @@ TEST(launch_plan_hdd_and_media) {
     big_game.install_mb = 1000;
     CHECK(evaluate_hdd_for_game(big_game, &hdd, false).verdict == TargetVerdict::Error);
 }
+
+TEST(hdd_create_dialog_helpers) {
+    // Slider mapping: clamped, snapped to 16 MB steps, endpoints exact.
+    CHECK_EQ(hdd_size_from_slider(-0.5f), kHddSliderMinMb);
+    CHECK_EQ(hdd_size_from_slider(0.0f), kHddSliderMinMb);
+    CHECK_EQ(hdd_size_from_slider(1.0f), kHddSliderMaxMb);
+    CHECK_EQ(hdd_size_from_slider(1.5f), kHddSliderMaxMb);
+    CHECK_EQ(hdd_size_from_slider(0.0f), 16);
+    CHECK_EQ(hdd_size_from_slider(0.5f), 16 + 256 * kHddSliderStepMb); // lround(511/2) = 256 steps
+    CHECK_EQ(kHddSliderMinMb + kHddSliderSteps * kHddSliderStepMb, kHddSliderMaxMb);
+    float previous = -1.0f;
+    for (int i = 0; i <= 100; ++i) {
+        const float t = float(i) / 100.0f;
+        const int mb = hdd_size_from_slider(t);
+        CHECK(mb >= previous);          // monotonic
+        CHECK(mb % kHddSliderStepMb == 0); // snapped
+        CHECK(mb >= kHddSliderMinMb && mb <= kHddSliderMaxMb);
+        // Roundtrip: the knob derived from the snapped size stays within half
+        // a step of the requested position.
+        const float back = hdd_slider_from_size(mb);
+        CHECK(std::fabs(back - t) <= 0.5f / float(kHddSliderSteps) + 1e-6f);
+        previous = float(mb);
+    }
+    CHECK_EQ(hdd_slider_from_size(0), 0.0f);
+    CHECK_EQ(hdd_slider_from_size(999999), 1.0f);
+    CHECK_EQ(hdd_slider_from_size(512), 496.0f / float(kHddSliderMaxMb - kHddSliderMinMb));
+
+    // Default naming follows the tools/make_hdd.py convention.
+    CHECK_EQ(hdd_default_name(512), std::string("oldbox-hdd-512mb.img"));
+
+    // Sanitizing: directories are dropped (both separator kinds), junk
+    // characters are filtered, an .img/.raw extension is ensured, and a
+    // wrong extension is replaced rather than suffixed.
+    CHECK_EQ(sanitize_hdd_file_name(R"(C:\games\my disk)"), std::string("mydisk.img"));
+    CHECK_EQ(sanitize_hdd_file_name("../x/win95.raw"), std::string("win95.raw"));
+    CHECK_EQ(sanitize_hdd_file_name("DISK.BMP"), std::string("DISK.img"));
+    CHECK_EQ(sanitize_hdd_file_name("old image.IMG"), std::string("oldimage.img"));
+    CHECK_EQ(sanitize_hdd_file_name("data_"), std::string("data_.img"));
+    CHECK(sanitize_hdd_file_name("..").empty());
+    CHECK(sanitize_hdd_file_name("///").empty());
+
+    // Collision handling: free names pass through, taken names get -2, -3...
+    const TempDir dir("hdd_names");
+    write_file(dir.path / "a.img", "x");
+    CHECK_EQ(unique_hdd_file_name(dir.path.string(), "b.img"), "b.img");
+    CHECK_EQ(unique_hdd_file_name(dir.path.string(), "a.img"), "a-2.img");
+    write_file(dir.path / "a-2.img", "x");
+    CHECK_EQ(unique_hdd_file_name(dir.path.string(), "a.img"), "a-3.img");
+}

@@ -54,6 +54,12 @@ struct DiskAsset {
 DiskAsset inspect_disk_image(const std::string& path, DiskAsset::Kind kind);
 DiskAsset inspect_cd_image(const std::string& path);
 
+// Creates a zero-filled raw HDD image of exactly `bytes` bytes (a multiple of
+// 512, at least one sector).  The image is deliberately unpartitioned: the
+// guest OS is expected to run FDISK/FORMAT on it, exactly like the images
+// made by tools/make_hdd.py.
+bool create_blank_hdd(const std::string& path, std::uint64_t bytes, std::string& error);
+
 std::vector<DiskAsset> discover_hdd_assets(const std::string& assets_dir);
 std::vector<DiskAsset> discover_floppy_assets(const std::string& assets_dir);
 

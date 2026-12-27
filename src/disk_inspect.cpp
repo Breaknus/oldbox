@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -571,6 +572,52 @@ DiskAsset inspect_disk_image(const std::string& path, DiskAsset::Kind kind) {
         if (asset.bootable) asset.os = "Bootable raw image";
     }
     return asset;
+}
+
+bool create_blank_hdd(const std::string& path, std::uint64_t bytes, std::string& error) {
+    if (bytes < 512) {
+        error = "image must be at least one sector";
+        return false;
+    }
+    if (bytes % 512 != 0) {
+        error = "image size must be a multiple of 512 bytes";
+        return false;
+    }
+    const fs::path file_path(path);
+    if (file_path.has_parent_path()) {
+        std::error_code ec;
+        fs::create_directories(file_path.parent_path(), ec); // ok when it already exists
+    }
+    std::FILE* file = std::fopen(path.c_str(), "wb");
+    if (!file) {
+        error = "cannot open '" + path + "' for writing";
+        return false;
+    }
+    // Seek one byte short of the target size and write a single zero: the
+    // rest of the file becomes implicit zeros (sparse on NTFS/ext4), the
+    // same truncate tools/make_hdd.py performs.  Plain fseek is limited to
+    // a 32-bit long on some hosts, hence the 64-bit variants below.
+    bool ok;
+#ifdef _WIN32
+    ok = _fseeki64(file, static_cast<__int64>(bytes - 1), SEEK_SET) == 0;
+#else
+    ok = fseeko(file, static_cast<off_t>(bytes - 1), SEEK_SET) == 0;
+#endif
+    if (ok && std::fputc(0, file) == EOF) ok = false;
+    if (std::fclose(file) != 0) ok = false;
+    if (!ok) {
+        error = "cannot write '" + path + "'";
+        std::remove(path.c_str());
+        return false;
+    }
+    std::error_code ec;
+    const std::uintmax_t written = fs::file_size(file_path, ec);
+    if (ec || written != bytes) {
+        error = "short write on '" + path + "'";
+        std::remove(path.c_str());
+        return false;
+    }
+    return true;
 }
 
 DiskAsset inspect_cd_image(const std::string& path) {

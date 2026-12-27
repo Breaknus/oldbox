@@ -110,6 +110,7 @@ enum FieldId {
     FIELD_DESCRIPTION,
     FIELD_SEARCH,
     FIELD_FB_PATH,
+    FIELD_HDD_NAME,
 };
 
 enum class BrowseMode { Image, Dumps, Folder };
@@ -231,6 +232,14 @@ struct App {
     bool gallery_overlay = false;
     int gallery_index = 0;
     bool theme_overlay = false;
+    // "Create empty HDD" dialog state: chosen size in MB, file-name field and
+    // the slider geometry while it is drawn (a press on the track jumps there
+    // and holding the button drags the knob, like the file-browser scrollbar).
+    bool hdd_create_overlay = false;
+    int hdd_create_mb = 512;
+    std::string hdd_create_name;
+    Rect hdd_slider_track;
+    bool hdd_slider_drag = false;
     // Hover highlights belong to the topmost layer of the frame: while the
     // file browser modal or an overlay covers the screen, widgets below must
     // not react to the pointer (the modal blocker already swallows clicks).
@@ -731,6 +740,7 @@ std::string* field_text(App& app, int field) {
         case FIELD_DESCRIPTION: return &app.form.description;
         case FIELD_SEARCH: return &app.search;
         case FIELD_FB_PATH: return &app.fb.path_edit;
+        case FIELD_HDD_NAME: return &app.hdd_create_name;
         default: return nullptr;
     }
 }
@@ -1569,6 +1579,25 @@ void draw_chip(App& app, Rect r, const std::string& label, bool on, const std::s
     add_hotspot(app, r, action, index);
 }
 
+// Horizontal slider: thin track, accent fill up to the knob, round knob.  A
+// press on the track jumps to that position and holding the button drags the
+// knob — the caller keeps the interaction state, like the file-browser
+// scrollbar does.  `t` is the normalised position [0, 1].
+void draw_slider(App& app, Rect track, float t, const std::string& action) {
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    constexpr float knob_r = 10.0f;
+    const float knob_x = track.x + t * (track.w - 2.0f * knob_r) + knob_r;
+    const float cy = track.y + track.h * 0.5f;
+    fill_rounded(app.renderer, Rect{track.x, cy - 3.0f, track.w, 6.0f}, 3.0f, kBorder, kBorder);
+    fill_rounded(app.renderer, Rect{track.x, cy - 3.0f, knob_x - track.x, 6.0f}, 3.0f, kAccent, kAccent);
+    const bool hovered = app.ui_hover && track.contains(app.mouse_x, app.mouse_y);
+    fill_circle(app.renderer, knob_x, cy, knob_r, hovered ? kAccentDark : kBorder);
+    fill_circle(app.renderer, knob_x, cy, knob_r - 2.0f, kAccent);
+    const Rect hit{track.x - knob_r, cy - knob_r, track.w + 2.0f * knob_r, 2.0f * knob_r};
+    add_hotspot(app, hit, action);
+}
+
 void draw_checkbox_toggle(App& app, Rect r, const std::string& label, bool on, const std::string& action) {
     const bool hovered = app.ui_hover && r.contains(app.mouse_x, app.mouse_y);
     constexpr float box = 18.0f;
@@ -1991,7 +2020,7 @@ void render_library(App& app) {
     SDL_RenderLine(app.renderer, 0, 120, kWidth, 120);
     draw_logo(app, 28.0f, 20.0f, 1.0f);
     app.text.draw(26, 88.0f, 15.0f, "OldBox", kAccent, true);
-    app.text.draw(12, 90.0f, 55.0f, "Библиотека игр", kMuted);
+    app.text.draw(12, 90.0f, 48.0f, "Библиотека игр", kMuted);
 
     const Rect search_rect{330.0f, 22.0f, 360.0f, 40.0f};
     const bool search_focused = app.active.text == &app.search;
@@ -2329,6 +2358,8 @@ void render_game(App& app) {
     fill_panel(app.renderer, right_panel, 12.0f, kPanel, kBorder, true);
     const float inner_x = 858.0f, inner_w = 380.0f;
     app.text.draw(13, inner_x, 84.0f, "Системный диск (HDD)", kMuted, true);
+    draw_button(app, Rect{inner_x + inner_w - 118.0f, 79.0f, 118.0f, 22.0f}, "+ Создать", 2, false,
+                "hdd_create_open");
     const int nslots = std::min(5, 1 + int(app.hdds.size()));
     const float hdd_gap = 4.0f;
     const float card_h = std::min(52.0f, (214.0f - hdd_gap * float(nslots - 1)) / float(std::max(1, nslots)));
@@ -2842,6 +2873,51 @@ void render_theme_overlay(App& app) {
                            "Клик — применить · стрелки или колесо — листать · Esc — закрыть", kFaint);
 }
 
+void render_hdd_create_overlay(App& app) {
+    if (!app.hdd_create_overlay) return;
+    const Rect panel{440.0f, 192.0f, 400.0f, 336.0f};
+    fill_panel(app.renderer, Rect{0.0f, 0.0f, kWidth, kHeight}, 0.0f,
+               with_alpha(gTheme.background_bottom, 210), with_alpha(gTheme.background_bottom, 210), false);
+    add_hotspot(app, Rect{0.0f, 0.0f, kWidth, kHeight}, "hdd_create_close");
+    fill_panel(app.renderer, panel, 0.0f, kPanel, kAccentDark, true);
+    add_hotspot(app, panel, "noop");
+    app.text.draw(17, panel.x + 24.0f, panel.y + 14.0f, "Новый пустой жёсткий диск", kAccent, true);
+    draw_button(app, Rect{panel.x + panel.w - 52.0f, panel.y + 12.0f, 36.0f, 34.0f}, "×", 2, false,
+                "hdd_create_close");
+
+    const float row_x = panel.x + 24.0f;
+    const float row_w = panel.w - 48.0f;
+    float y = panel.y + 66.0f;
+    app.text.draw(15, row_x, y, "Размер образа: " + format_mb(std::uint64_t(app.hdd_create_mb)), kText, true);
+    y += 30.0f;
+    const Rect track{row_x, y, row_w, 20.0f};
+    app.hdd_slider_track = track;
+    draw_slider(app, track, hdd_slider_from_size(app.hdd_create_mb), "hdd_slider");
+    y += 26.0f;
+    app.text.draw(10, row_x, y, "16 МБ", kFaint);
+    app.text.draw_right(10, row_x + row_w, y, "8 ГБ", kFaint);
+    y += 20.0f;
+    // Same translation the ATA layer and the Award BIOS autodetect use:
+    // 16 heads, 63 sectors per track, cylinders = ceil(sectors / 1008),
+    // capped at 16383 cylinders — the classic BIOS CHS barrier.
+    const std::uint64_t sectors = std::uint64_t(app.hdd_create_mb) * 2048;
+    const std::uint64_t cylinders = std::min<std::uint64_t>(16383, (sectors + 1007) / 1008);
+    app.text.draw(11, row_x, y,
+                  "BIOS определит: CHS " + std::to_string(cylinders) + "×16×63 (LBA)", kMuted);
+    y += 26.0f;
+    draw_edit_field(app, Rect{row_x, y, row_w, 46.0f}, "Имя файла", FIELD_HDD_NAME, "oldbox-hdd-512mb");
+    y += 60.0f;
+    draw_wrapped_text(app,
+                      "Образ будет пустым: разметьте и отформатируйте диск в гостевой ОС "
+                      "(FDISK, FORMAT C:). Файл сохраняется в assets\\hdd и сразу "
+                      "появляется в списке выше.",
+                      10, row_x, y, row_w, kMuted, panel.y + panel.h - 66.0f);
+    draw_button(app, Rect{row_x, panel.y + panel.h - 58.0f, 170.0f, 38.0f}, "Создать", 1, false,
+                "hdd_create_confirm");
+    draw_button(app, Rect{row_x + row_w - 170.0f, panel.y + panel.h - 58.0f, 170.0f, 38.0f}, "Отмена", 0,
+                false, "hdd_create_close");
+}
+
 void render_frame(App& app) {
     app.hotspots.clear();
     SDL_SetRenderDrawBlendMode(app.renderer, SDL_BLENDMODE_BLEND);
@@ -2852,7 +2928,7 @@ void render_frame(App& app) {
     // Only the topmost layer follows the pointer: with a modal or an overlay
     // open, the covered screen must freeze its hover highlights (its clicks
     // are swallowed by the overlay blocker anyway).
-    app.ui_hover = !app.fb.open && !app.gallery_overlay && !app.theme_overlay;
+    app.ui_hover = !app.fb.open && !app.gallery_overlay && !app.theme_overlay && !app.hdd_create_overlay;
     if (app.screen == Screen::Library) render_library(app);
     else if (app.screen == Screen::Game) render_game(app);
     else render_import(app);
@@ -2867,6 +2943,10 @@ void render_frame(App& app) {
     if (app.theme_overlay) {
         app.ui_hover = true;
         render_theme_overlay(app);
+    }
+    if (app.hdd_create_overlay) {
+        app.ui_hover = true;
+        render_hdd_create_overlay(app);
     }
     app.ui_hover = true;
     render_toast(app);
@@ -2962,6 +3042,62 @@ void fb_scroll_jump(App& app, float pointer_y) {
                                                 int(app.fb.entries.size()), visible, pointer_y);
 }
 
+// Applies a new size in the "create empty HDD" dialog.  While the name field
+// still holds the auto-generated name for the previous size (or nothing), it
+// follows the size; a name typed by the user is left alone.
+void set_hdd_size(App& app, int size_mb) {
+    if (size_mb < kHddSliderMinMb) size_mb = kHddSliderMinMb;
+    if (size_mb > kHddSliderMaxMb) size_mb = kHddSliderMaxMb;
+    if (size_mb == app.hdd_create_mb) return;
+    const std::string previous_default = hdd_default_name(app.hdd_create_mb);
+    app.hdd_create_mb = size_mb;
+    if (app.hdd_create_name.empty() || app.hdd_create_name == previous_default)
+        app.hdd_create_name = hdd_default_name(size_mb);
+}
+
+// Same mapping the slider widget uses to place its knob, so a click or a
+// drag lands the knob exactly under the pointer.
+void set_hdd_size_from_pointer(App& app) {
+    const Rect& track = app.hdd_slider_track;
+    constexpr float knob_r = 10.0f;
+    const float usable = track.w - 2.0f * knob_r;
+    const float t = usable <= 1.0f ? 0.0f : (app.mouse_x - track.x - knob_r) / usable;
+    set_hdd_size(app, hdd_size_from_slider(t));
+}
+
+// Re-scans assets\hdd, keeping the current choice valid.
+void refresh_hdds(App& app) {
+    app.hdds = discover_hdd_assets(app.assets_dir);
+    if (app.hdd_choice >= int(app.hdds.size())) app.hdd_choice = int(app.hdds.size()) - 1;
+}
+
+void confirm_hdd_create(App& app) {
+    std::string name = sanitize_hdd_file_name(app.hdd_create_name);
+    if (name.empty()) name = hdd_default_name(app.hdd_create_mb);
+    const std::string hdd_dir = (fs::path(app.assets_dir) / "hdd").string();
+    const std::string final_name = unique_hdd_file_name(hdd_dir, name);
+    if (final_name.empty()) {
+        set_toast(app, "Не удалось подобрать имя файла в " + hdd_dir, true);
+        return;
+    }
+    const std::string path = (fs::path(hdd_dir) / final_name).string();
+    std::string error;
+    if (!create_blank_hdd(path, std::uint64_t(app.hdd_create_mb) * 1024 * 1024, error)) {
+        set_toast(app, error.empty() ? "Не удалось создать образ " + final_name : error, true);
+        return;
+    }
+    app.hdd_create_overlay = false;
+    clear_active(app);
+    refresh_hdds(app);
+    for (int i = 0; i < int(app.hdds.size()); ++i) {
+        if (app.hdds[std::size_t(i)].path == path) {
+            app.hdd_choice = i;
+            break;
+        }
+    }
+    set_toast(app, "Создан " + final_name + " (" + format_mb(app.hdd_create_mb) + ")");
+}
+
 void dispatch_action(App& app, const std::string& action, int index) {
     if (action == "open_game") {
         open_game(app, index);
@@ -2969,6 +3105,7 @@ void dispatch_action(App& app, const std::string& action, int index) {
         clear_active(app);
         app.gallery_overlay = false;
         app.theme_overlay = false;
+        app.hdd_create_overlay = false;
         app.screen = Screen::Library;
     } else if (action == "gallery_open") {
         open_gallery(app, index);
@@ -2986,6 +3123,22 @@ void dispatch_action(App& app, const std::string& action, int index) {
         app.theme_overlay = false;
     } else if (action == "theme_select") {
         select_theme(app, index);
+    } else if (action == "hdd_create_open") {
+        clear_active(app);
+        app.gallery_overlay = false;
+        app.theme_overlay = false;
+        if (app.hdd_create_name.empty()) app.hdd_create_name = hdd_default_name(app.hdd_create_mb);
+        app.hdd_create_overlay = true;
+    } else if (action == "hdd_create_close") {
+        app.hdd_create_overlay = false;
+        clear_active(app);
+    } else if (action == "hdd_create_confirm") {
+        confirm_hdd_create(app);
+    } else if (action == "hdd_slider") {
+        // Jump to the pressed position and remember the grab; motion events
+        // keep moving the knob until the button is released.
+        set_hdd_size_from_pointer(app);
+        app.hdd_slider_drag = true;
     } else if (action == "toggle_cd_only") {
         app.cd_only = !app.cd_only;
         app.settings.cd_only = app.cd_only;
@@ -3077,6 +3230,13 @@ void handle_mouse_click(App& app, float x, float y) {
 }
 
 void handle_mouse_wheel(App& app, float wheel_y, bool ctrl) {
+    if (app.hdd_create_overlay) {
+        // Over the slider the wheel fine-tunes the size in 16 MB steps,
+        // matching the slider snap.
+        if (app.hdd_slider_track.contains(app.mouse_x, app.mouse_y))
+            set_hdd_size(app, app.hdd_create_mb + (wheel_y > 0.0f ? -kHddSliderStepMb : kHddSliderStepMb));
+        return;
+    }
     if (app.theme_overlay) {
         theme_step(app, wheel_y > 0.0f ? -1 : 1);
         return;
@@ -3148,6 +3308,20 @@ void handle_text_input(App& app, const char* text) {
 
 void handle_key_down(App& app, const SDL_KeyboardEvent& key) {
     const bool ctrl = (key.mod & SDL_KMOD_CTRL) != 0;
+    if (app.hdd_create_overlay && !app.active.text) {
+        // Only when the name field is not focused: while it is, the keys go
+        // into the field and Esc first returns the focus from the field.
+        if (key.key == SDLK_ESCAPE) {
+            app.hdd_create_overlay = false;
+        } else if (key.key == SDLK_RETURN || key.key == SDLK_KP_ENTER) {
+            confirm_hdd_create(app);
+        } else if (key.key == SDLK_LEFT) {
+            set_hdd_size(app, app.hdd_create_mb - kHddSliderStepMb);
+        } else if (key.key == SDLK_RIGHT) {
+            set_hdd_size(app, app.hdd_create_mb + kHddSliderStepMb);
+        }
+        return;
+    }
     if (app.theme_overlay) {
         if (key.key == SDLK_ESCAPE) app.theme_overlay = false;
         else if (key.key == SDLK_UP || key.key == SDLK_LEFT) theme_step(app, -1);
@@ -3319,6 +3493,7 @@ void handle_event(App& app, SDL_Event& event) {
             app.mouse_x = event.motion.x;
             app.mouse_y = event.motion.y;
             if (app.fb.open && app.fb.scroll_drag) fb_scroll_jump(app, app.mouse_y);
+            if (app.hdd_create_overlay && app.hdd_slider_drag) set_hdd_size_from_pointer(app);
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             if (event.button.button != SDL_BUTTON_LEFT) break;
@@ -3330,6 +3505,7 @@ void handle_event(App& app, SDL_Event& event) {
         case SDL_EVENT_MOUSE_BUTTON_UP:
             if (event.button.button != SDL_BUTTON_LEFT) break;
             app.fb.scroll_drag = false;
+            app.hdd_slider_drag = false;
             break;
         case SDL_EVENT_MOUSE_WHEEL:
             handle_mouse_wheel(app, event.wheel.y, (SDL_GetModState() & SDL_KMOD_CTRL) != 0);
@@ -3420,7 +3596,13 @@ void execute_script_command(App& app, const std::string& raw) {
         app.script_wait = std::atoi(command.c_str() + 5);
     } else if (command.rfind("click ", 0) == 0) {
         float x = 0, y = 0;
-        if (std::sscanf(command.c_str() + 6, "%f %f", &x, &y) == 2) handle_mouse_click(app, x, y);
+        if (std::sscanf(command.c_str() + 6, "%f %f", &x, &y) == 2) {
+            // Like a real button-down event: actions read the pointer
+            // position from the app (slider drags, scrollbar jumps).
+            app.mouse_x = x;
+            app.mouse_y = y;
+            handle_mouse_click(app, x, y);
+        }
     } else if (command.rfind("key ", 0) == 0) {
         SDL_KeyboardEvent event{};
         event.key = keycode_from_name(trim_text(command.substr(4)));
@@ -3529,7 +3711,7 @@ int run_launcher(int argc, char** argv) {
         app.grid_zoom = std::clamp(app.settings.tile_zoom, kLibraryZoomMin, kLibraryZoomMax);
         app.settings.tile_zoom = app.grid_zoom;
         app.cd_only = app.settings.cd_only;
-        app.hdds = discover_hdd_assets(app.assets_dir);
+        refresh_hdds(app);
         app.floppies = discover_floppy_assets(app.assets_dir);
         app.bios_path = find_first_existing({(fs::path(app.assets_dir) / "bios" / "bios.bin").string(),
                                              (fs::path(app.assets_dir) / "bios" / "BXC09716.BIN").string(),
