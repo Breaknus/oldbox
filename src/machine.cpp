@@ -673,18 +673,14 @@ void Machine::run_slice(double seconds) {
 }
 
 void Machine::run_instructions(u64 count) {
-    const u64 end = cpu_.instruction_count() + count;
+    u64 end = cpu_.instruction_count() + count;
     while (running_ && cpu_.instruction_count() < end) {
         cpu_.step();
-        // Service the latched INIT#/RESET# pins at a safe point.
-        if (cpu_.state().reset_pending) {
-            cpu_.state().reset_pending = false;
-            hard_reset();
-            continue;
-        }
-        if (cpu_.state().init_pending) {
-            cpu_.state().init_pending = false;
-            init();
+        if (cpu_.state().reset_pending || cpu_.state().init_pending) {
+            // Both resets clear the instruction counter and consume the pins.
+            end -= cpu_.instruction_count();
+            if (cpu_.state().reset_pending) hard_reset();
+            else init();
             continue;
         }
         if (cpu_.state().shutdown) break;
@@ -745,20 +741,19 @@ void Machine::run_to(u64 target_cycles) {
             std::min(target_cycles - cpu_.state().cycles, 512 - (cpu_.state().cycles - last_tick));
         if (!cpu_.try_jit_block(deadline, cfg_.max_instructions))
             cpu_.step();
-        // Service the latched INIT#/RESET# pins at a safe point.
-        if (cpu_.state().reset_pending) {
-            cpu_.state().reset_pending = false;
-            hard_reset();
-            last_tick = cpu_.state().cycles;
-            continue;
-        }
-        if (cpu_.state().init_pending) {
-            cpu_.state().init_pending = false;
-            init();
-            last_tick = cpu_.state().cycles;
-            continue;
-        }
         const u64 now = cpu_.state().cycles;
+        if (cpu_.state().reset_pending || cpu_.state().init_pending) {
+            // Finish the old device interval before PCIRST# can reset devices.
+            // The triggering instruction may have crossed the cycle deadline.
+            perf().end_cpu_phase();
+            if (now != last_tick) tick_devices(now - last_tick);
+            perf().begin_cpu_phase();
+            target_cycles = now < target_cycles ? target_cycles - now : 0;
+            if (cpu_.state().reset_pending) hard_reset();
+            else init();
+            last_tick = cpu_.state().cycles;
+            continue;
+        }
         if (now - last_tick >= 512) {
             const u64 d = now - last_tick;
             last_tick = now;
