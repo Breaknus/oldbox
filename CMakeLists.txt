@@ -41,6 +41,7 @@ add_library(oldbox_core STATIC
     src/pci.cpp
     src/cpu.cpp
     src/cpu_jit.cpp
+    src/cpu_jit_memory.cpp
     src/cpu_0f.cpp
     src/cpu_x87.cpp
     src/cpu_system.cpp
@@ -82,6 +83,10 @@ target_include_directories(oldbox_core SYSTEM PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann)
 target_link_libraries(oldbox_core PRIVATE Threads::Threads)
+if(WIN32)
+    # Dynamic unwind table registration for generated native JIT code.
+    target_link_libraries(oldbox_core PRIVATE ntdll)
+endif()
 target_compile_definitions(oldbox_core PUBLIC OLDBOX_VERSION="${PROJECT_VERSION}")
 oldbox_warnings(oldbox_core)
 if(OLDBOX_VOODOO_SCALAR)

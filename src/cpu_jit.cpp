@@ -1,14 +1,14 @@
 #include "cpu.hpp"
+#include "cpu_jit_host.hpp"
 
-#if defined(__APPLE__) && defined(__aarch64__) && !defined(__arm64e__)
+#if defined(OLDBOX_NATIVE_JIT)
+#include "cpu_jit_emit.hpp"
+#include "cpu_jit_memory.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstring>
-#include <libkern/OSCacheControl.h>
 #include <new>
-#include <pthread.h>
-#include <sys/mman.h>
 #endif
 
 namespace oldbox {
@@ -78,81 +78,21 @@ void Cpu::decode_ram_modrm(const u8* code, DecodedInstruction& decoded) {
 }
 
 
-#if defined(__APPLE__) && defined(__aarch64__) && !defined(__arm64e__)
+#if defined(OLDBOX_NATIVE_JIT)
 namespace {
 
 constexpr unsigned max_instructions = 16;
 constexpr u32 x86_max_bytes = 15;
-constexpr size_t arena_bytes = 32 * 1024 * 1024;
-
-// Emit A64 instructions with fixed registers and a bounded instruction
-// buffer. Guest bytes can select only the understood operations, constants,
-// and registers below.
-struct A64 {
-    enum Reg : u32 { x0, x1, x2, x3, x4, x9 = 9, x16 = 16, x19 = 19, x20 };
-    static constexpr u32 add = 0x0b000000, sub = 0x4b000000;
-    static constexpr u32 and_ = 0x0a000000, or_ = 0x2a000000, xor_ = 0x4a000000;
-
-    std::array<u32, 48 * max_instructions + 16> words{};
-    unsigned count = 0;
-
-    void emit(u32 word) { words[count++] = word; }
-    void alu(u32 op, Reg dst, Reg lhs, Reg rhs, unsigned shift = 0) {
-        emit(op | (rhs << 16) | (shift << 10) | (lhs << 5) | dst);
-    }
-    void imm(Reg dst, u64 value, bool wide = false) {
-        const u32 sf = wide ? 0x80000000 : 0;
-        emit(sf | 0x52800000 | (u32(value & 0xffff) << 5) | dst); // MOVZ
-        for (unsigned i = 1; (value >>= 16) != 0; ++i) {
-            if (value & 0xffff) emit(sf | 0x72800000 | (i << 21) | (u32(value & 0xffff) << 5) | dst); // MOVK
-        }
-    }
-    void move(Reg dst, Reg src) { emit(0xaa0003e0 | (src << 16) | dst); }
-    void load(Reg dst, Reg base, u32 offset, u32 bytes = 4) {
-        access(0x00400000, dst, base, offset, bytes);
-    }
-    void store(Reg src, Reg base, u32 offset, u32 bytes = 4) {
-        access(0, src, base, offset, bytes);
-    }
-    void access(u32 read, Reg data, Reg base, u32 offset, u32 bytes) {
-        const u32 size = bytes == 8 ? 3 : bytes == 4 ? 2 : 0;
-        emit(0x39000000 | (size << 30) | read | ((offset >> size) << 10) | (base << 5) | data);
-    }
-    template<class F>
-    void call(F function) {
-        imm(x16, reinterpret_cast<std::uintptr_t>(function), true);
-        emit(0xd63f0200); // BLR x16
-    }
-};
-
-struct JitWrite {
-    void* destination;
-    const u32* source;
-    size_t bytes;
-};
-
-int write_code(void* opaque) noexcept {
-    const auto& write = *static_cast<const JitWrite*>(opaque);
-    std::memcpy(write.destination, write.source, write.bytes);
-    return 0;
-}
-PTHREAD_JIT_WRITE_ALLOW_CALLBACKS_NP(write_code);
+using jit::Emitter;
+using jit::Reg;
+using jit::Alu;
+using jit::Success;
 
 } // namespace
 
 class CpuJit {
 public:
-    CpuJit() {
-        if (__builtin_available(macOS 11.4, *)) {
-            if (!pthread_jit_write_protect_supported_np()) return;
-            void* region = mmap(nullptr, arena_bytes, PROT_READ | PROT_WRITE | PROT_EXEC,
-                                MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-            if (region != MAP_FAILED) arena_ = static_cast<u8*>(region);
-        }
-    }
-
-    ~CpuJit() { if (arena_) munmap(arena_, arena_bytes); }
-    bool available() const { return arena_ != nullptr; }
+    bool available() const { return arena_.available(); }
     bool run(Cpu& cpu, u64 deadline, u64 instruction_limit);
 
 private:
@@ -197,24 +137,24 @@ private:
     // larger block data on demand at compilation and reuse it on eviction.
     std::array<Set, set_count> sets_{};
     std::array<std::array<std::unique_ptr<Block>, way_count>, set_count> blocks_{};
-    u8* arena_ = nullptr;
-    size_t used_ = 0;
+    jit::ExecutableArena arena_;
 
     static Instruction decode(const u8* code);
     Native compile(Block& block, const u8* code, u32 available, u32 ip, Set& set, unsigned way);
     static u8* ram_address(Context* ctx, u32 offset, u32 access) noexcept;
     static bool push_stack(Context* ctx, u32 value) noexcept;
     static u8* stack_read_address(Context* ctx) noexcept;
-    static void emit_instruction(A64& a, const Instruction& ins, u32 ip, unsigned completed,
+    static void emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsigned completed,
                                  std::array<unsigned, 2 * max_instructions>& exits, unsigned& exit_count);
-    static void emit_alu(A64& a, const Instruction& ins);
-    static void emit_offset(A64& a, const Cpu::DecodedInstruction& decoded);
-    static void emit_exit(A64& a, u32 condition, unsigned completed,
+    static void emit_alu(Emitter& a, const Instruction& ins);
+    static void emit_offset(Emitter& a, const Cpu::DecodedInstruction& decoded);
+    static void emit_exit(Emitter& a, Success condition, unsigned completed,
                           std::array<unsigned, 2 * max_instructions>& exits, unsigned& exit_count) {
-        a.emit(condition);
-        a.imm(A64::x0, completed);
-        exits[exit_count++] = a.count;
-        a.emit(0x14000000); // B to epilogue, patched after emission
+        const unsigned success = a.branch_success(condition);
+        a.imm(Reg::result, completed);
+        if (exit_count == exits.size()) { a.valid = false; return; }
+        exits[exit_count++] = a.jump();
+        a.patch(success, true);
     }
     static u32 branch(Cpu* cpu, u32 condition, u32 taken, u32 sequential) noexcept {
         return cpu->cond(int(condition)) ? taken : sequential;
@@ -392,133 +332,133 @@ u8* CpuJit::stack_read_address(Context* ctx) noexcept {
     return ram_address(ctx, cpu.state_.gpr[4], 4 | (u32(SegReg::ss) << 4));
 }
 
-void CpuJit::emit_offset(A64& a, const Cpu::DecodedInstruction& d) {
-    using enum A64::Reg;
-    a.imm(x1, d.literal);
+void CpuJit::emit_offset(Emitter& a, const Cpu::DecodedInstruction& d) {
+    using enum Reg;
+    a.imm(arg1, d.literal);
     if (d.base < 8) {
-        a.load(x9, x20, 4 * d.base);
-        a.alu(A64::add, x1, x1, x9);
+        a.load(scratch, state, 4 * d.base);
+        a.alu(Alu::add, arg1, arg1, scratch);
     }
     if (d.index != 4) {
-        a.load(x9, x20, 4 * d.index);
-        a.alu(A64::add, x1, x1, x9, d.scale);
+        a.load(scratch, state, 4 * d.index);
+        a.alu(Alu::add, arg1, arg1, scratch, d.scale);
     }
 }
 
-void CpuJit::emit_alu(A64& a, const Instruction& ins) {
-    using enum A64::Reg;
+void CpuJit::emit_alu(Emitter& a, const Instruction& ins) {
+    using enum Reg;
     const auto& d = ins.decoded;
     const bool memory = d.mod != 3;
     const u32 reg = 4 * d.reg;
     const u32 rm = 4 * d.rm;
-    if (ins.rm_dest && memory) a.load(x1, x4, 0);
-    else a.load(x1, x20, ins.rm_dest ? rm : reg);
+    if (ins.rm_dest && memory) a.load(arg1, ram, 0);
+    else a.load(arg1, state, ins.rm_dest ? rm : reg);
 
-    if (ins.rhs_imm) a.imm(x2, ins.immediate);
-    else if (!ins.rm_dest && memory) a.load(x2, x4, 0);
-    else a.load(x2, x20, ins.rm_dest ? reg : rm);
+    if (ins.rhs_imm) a.imm(arg2, ins.immediate);
+    else if (!ins.rm_dest && memory) a.load(arg2, ram, 0);
+    else a.load(arg2, state, ins.rm_dest ? reg : rm);
 
-    constexpr u32 alu_ops[]{A64::add, A64::or_, 0, 0, A64::and_, A64::sub, A64::xor_, A64::sub};
-    a.alu(alu_ops[ins.kind], x3, x1, x2);
+    constexpr Alu alu_ops[]{Alu::add, Alu::or_, Alu::add, Alu::sub, Alu::and_, Alu::sub, Alu::xor_, Alu::sub};
+    a.alu(alu_ops[ins.kind], arg3, arg1, arg2);
     if (ins.write) {
-        if (ins.rm_dest && memory) a.store(x3, x4, 0);
-        else a.store(x3, x20, ins.rm_dest ? rm : reg);
+        if (ins.rm_dest && memory) a.store(arg3, ram, 0);
+        else a.store(arg3, state, ins.rm_dest ? rm : reg);
     }
-    a.load(x0, x19, offsetof(Context, cpu), 8);
+    a.load(arg0, context, offsetof(Context, cpu), 8);
     if (ins.kind == 0) a.call(flags<0>);
     else if (ins.kind == 5 || ins.kind == 7) a.call(flags<5>);
     else a.call(flags<4>);
 }
 
-void CpuJit::emit_instruction(A64& a, const Instruction& ins, u32 ip, unsigned completed,
+void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsigned completed,
                               std::array<unsigned, 2 * max_instructions>& exits, unsigned& exit_count) {
-    using enum A64::Reg;
+    using enum Reg;
     const auto& d = ins.decoded;
     const bool memory = d.mod != 3;
     if (memory && (ins.op == Op::copy || ins.op == Op::alu || ins.op == Op::x87 || ins.op == Op::push)) {
         emit_offset(a, d);
-        a.move(x0, x19);
-        a.imm(x2, u32(ins.width) | (u32(d.segment) << 4) |
+        a.move(arg0, context);
+        a.imm(arg2, u32(ins.width) | (u32(d.segment) << 4) |
                     (ins.write && (ins.op != Op::alu || ins.rm_dest) ? 0x80u : 0));
         a.call(ram_address);
-        emit_exit(a, 0xb5000060, completed, exits, exit_count); // CBNZ x0, +12
-        a.move(x4, x0);
+        emit_exit(a, Success::pointer, completed, exits, exit_count);
+        a.move(ram, result);
     }
     switch (ins.op) {
     case Op::immediate:
-        a.imm(x1, ins.immediate);
-        a.store(x1, x20, 4 * ins.reg);
+        a.imm(arg1, ins.immediate);
+        a.store(arg1, state, 4 * ins.reg);
         break;
     case Op::copy:
-        if (ins.rhs_imm) a.imm(x1, ins.immediate);
-        else if (memory && !ins.rm_dest) a.load(x1, x4, 0);
-        else a.load(x1, x20, 4 * (ins.rm_dest ? ins.reg : d.rm));
-        if (memory && ins.rm_dest) a.store(x1, x4, 0);
-        else a.store(x1, x20, 4 * (ins.rm_dest ? d.rm : ins.reg));
+        if (ins.rhs_imm) a.imm(arg1, ins.immediate);
+        else if (memory && !ins.rm_dest) a.load(arg1, ram, 0);
+        else a.load(arg1, state, 4 * (ins.rm_dest ? ins.reg : d.rm));
+        if (memory && ins.rm_dest) a.store(arg1, ram, 0);
+        else a.store(arg1, state, 4 * (ins.rm_dest ? d.rm : ins.reg));
         break;
     case Op::lea:
         emit_offset(a, d);
-        a.store(x1, x20, 4 * d.reg);
+        a.store(arg1, state, 4 * d.reg);
         break;
     case Op::alu: emit_alu(a, ins); break;
     case Op::incdec:
-        a.load(x1, x20, 4 * ins.reg);
-        a.imm(x2, 1);
-        a.alu(ins.kind == 8 ? A64::add : A64::sub, x3, x1, x2);
-        a.store(x3, x20, 4 * ins.reg);
-        a.load(x0, x19, offsetof(Context, cpu), 8);
+        a.load(arg1, state, 4 * ins.reg);
+        a.imm(arg2, 1);
+        a.alu(ins.kind == 8 ? Alu::add : Alu::sub, arg3, arg1, arg2);
+        a.store(arg3, state, 4 * ins.reg);
+        a.load(arg0, context, offsetof(Context, cpu), 8);
         if (ins.kind == 8) a.call(flags<8>);
         else a.call(flags<9>);
         break;
     case Op::branch:
-        a.load(x0, x19, offsetof(Context, cpu), 8);
-        a.imm(x1, d.opcode & 15);
-        a.imm(x2, ip + d.length + d.literal);
-        a.imm(x3, ip + d.length);
+        a.load(arg0, context, offsetof(Context, cpu), 8);
+        a.imm(arg1, d.opcode & 15);
+        a.imm(arg2, ip + d.length + d.literal);
+        a.imm(arg3, ip + d.length);
         a.call(branch);
-        a.store(x0, x19, offsetof(Context, next_eip));
+        a.store(result, context, offsetof(Context, next_eip));
         break;
     case Op::jump:
-        a.imm(x0, ip + d.length + d.literal);
-        a.store(x0, x19, offsetof(Context, next_eip));
+        a.imm(arg0, ip + d.length + d.literal);
+        a.store(arg0, context, offsetof(Context, next_eip));
         break;
     case Op::push:
     case Op::call:
         // In particular PUSH ESP and PUSH [ESP+disp] consume the old ESP.
-        if (ins.op == Op::call) a.imm(x1, ip + d.length);
-        else if (ins.rhs_imm) a.imm(x1, ins.immediate);
-        else if (memory) a.load(x1, x4, 0);
-        else a.load(x1, x20, 4 * ins.reg);
-        a.move(x0, x19);
+        if (ins.op == Op::call) a.imm(arg1, ip + d.length);
+        else if (ins.rhs_imm) a.imm(arg1, ins.immediate);
+        else if (memory) a.load(arg1, ram, 0);
+        else a.load(arg1, state, 4 * ins.reg);
+        a.move(arg0, context);
         a.call(push_stack);
-        emit_exit(a, 0x37000060, completed, exits, exit_count); // TBNZ x0, #0, +12
+        emit_exit(a, Success::boolean, completed, exits, exit_count);
         if (ins.op == Op::call) {
-            a.imm(x0, ip + d.length + d.literal);
-            a.store(x0, x19, offsetof(Context, next_eip));
+            a.imm(arg0, ip + d.length + d.literal);
+            a.store(arg0, context, offsetof(Context, next_eip));
         }
         break;
     case Op::pop:
     case Op::ret:
-        a.move(x0, x19);
+        a.move(arg0, context);
         a.call(stack_read_address);
-        emit_exit(a, 0xb5000060, completed, exits, exit_count); // CBNZ x0, +12
-        a.load(x1, x0, 0);
-        a.load(x2, x20, 4 * 4);
-        a.imm(x3, 4 + ins.immediate);
-        a.alu(A64::add, x2, x2, x3);
-        a.store(x2, x20, 4 * 4);
+        emit_exit(a, Success::pointer, completed, exits, exit_count);
+        a.load(arg1, result, 0);
+        a.load(arg2, state, 4 * 4);
+        a.imm(arg3, 4 + ins.immediate);
+        a.alu(Alu::add, arg2, arg2, arg3);
+        a.store(arg2, state, 4 * 4);
         // POP ESP replaces the incremented pointer with the popped value.
-        if (ins.op == Op::pop) a.store(x1, x20, 4 * ins.reg);
-        else a.store(x1, x19, offsetof(Context, next_eip));
+        if (ins.op == Op::pop) a.store(arg1, state, 4 * ins.reg);
+        else a.store(arg1, context, offsetof(Context, next_eip));
         break;
     case Op::x87:
-        a.load(x0, x19, offsetof(Context, cpu), 8);
-        a.imm(x1, ip);
-        a.imm(x2, ins.immediate);
-        if (memory) a.move(x3, x4);
-        else a.imm(x3, 0);
+        a.load(arg0, context, offsetof(Context, cpu), 8);
+        a.imm(arg1, ip);
+        a.imm(arg2, ins.immediate);
+        if (memory) a.move(arg3, ram);
+        else a.imm(arg3, 0);
         a.call(ins.fpu);
-        emit_exit(a, 0x37000060, completed, exits, exit_count); // TBNZ x0, #0, +12
+        emit_exit(a, Success::boolean, completed, exits, exit_count);
         break;
     default: break;
     }
@@ -549,13 +489,8 @@ CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available, u32 
     }
 
     static_assert(offsetof(CpuState, gpr) == 0);
-    A64 a;
-    using enum A64::Reg;
-    a.emit(0xa9be7bfd); // STP x29, x30, [sp, #-32]!
-    a.emit(0x910003fd); // MOV x29, sp
-    a.emit(0xa90153f3); // STP x19, x20, [sp, #16]
-    a.move(x19, x0);
-    a.move(x20, x1);
+    Emitter a;
+    a.prologue();
     std::array<unsigned, 2 * max_instructions> exits;
     unsigned exit_count = 0;
     u8 fpu_count = 0;
@@ -567,35 +502,39 @@ CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available, u32 
         fpu_count += u8(ins.op == Op::x87);
         block.fpu_counts[i] = fpu_count;
     }
-    a.imm(x0, count);
-    const unsigned epilogue = a.count;
-    for (unsigned i = 0; i < exit_count; ++i) a.words[exits[i]] |= epilogue - exits[i];
-    a.emit(0xa94153f3); // LDP x19, x20, [sp, #16]
-    a.emit(0xa8c27bfd); // LDP x29, x30, [sp], #32
-    a.emit(0xd65f03c0); // RET
-
-    const size_t code_size = a.count * sizeof(u32);
-    if (code_size > arena_bytes - used_) {
-        // No native frame is active here. Invalidate all code references
-        // before recycling the bounded executable area.
-        for (auto& entry : sets_) entry.valid = 0;
-        set.valid = u8(1u << way);
-        used_ = 0;
-    }
-    if (__builtin_available(macOS 11.4, *)) {
-        u8* destination = arena_ + used_;
-        JitWrite write{destination, a.words.data(), code_size};
-        if (pthread_jit_write_with_callback_np(write_code, &write) != 0) return nullptr;
-        sys_icache_invalidate(destination, code_size);
-
-        used_ += code_size;
+    a.imm(Reg::result, count);
+    for (unsigned i = 0; i < exit_count; ++i) a.patch(exits[i], false);
+    a.epilogue();
+    if (!a.valid) {
+        // The bounded buffer rejected this translation. Cache the failure
+        // against the original guest bytes and leave retirement to step().
+        block.count = 0;
         block.length = length;
-        block.count = count;
-        block.uses_fpu = uses_fpu;
         std::memcpy(block.bytes.data(), code, length);
-        return reinterpret_cast<Native>(destination);
+        return nullptr;
     }
-    return nullptr;
+
+    const auto unwind = a.unwind_info();
+    if (arena_.needs_recycle(a.size, unwind)) {
+        // No native frame is active here. Invalidate all code references
+        // before recycling the bounded executable area or its unwind table.
+        for (auto& entry : sets_) entry.valid = 0;
+        if (!arena_.rewind()) return nullptr;
+        set.valid = u8(1u << way);
+    }
+    u8* destination = arena_.publish({a.bytes.data(), a.size}, unwind);
+    if (!destination) {
+        // A publish may have left a shared code page writable or failed
+        // unwind registration. Never keep a reachable native reference.
+        for (auto& entry : sets_) entry.valid = 0;
+        arena_.release();
+        return nullptr;
+    }
+    block.length = length;
+    block.count = count;
+    block.uses_fpu = uses_fpu;
+    std::memcpy(block.bytes.data(), code, length);
+    return reinterpret_cast<Native>(destination);
 }
 
 bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
@@ -665,7 +604,13 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
         }
     }
     auto& block = *slot;
-    if (!block.length) block.native = compile(block, code, span, ip, set, way);
+    if (!block.length) {
+        block.native = compile(block, code, span, ip, set, way);
+        if (!arena_.available()) {
+            cpu.jit_enabled_ = false;
+            return false;
+        }
+    }
     if (!block.length || block.length > span ||
         std::memcmp(code, block.bytes.data(), block.length) != 0) {
         block.length = 0;
@@ -724,7 +669,14 @@ bool Cpu::try_jit_block(u64 deadline, u64 instruction_limit) {
             return false;
         }
     }
-    return jit_->run(*this, deadline, instruction_limit);
+    const bool retired = jit_->run(*this, deadline, instruction_limit);
+    if (!jit_->available()) {
+        // Reclaim the unusable cache. An explicit later re-enable will
+        // attempt to construct a fresh arena, never reuse failed pages.
+        jit_.reset();
+        jit_enabled_ = false;
+    }
+    return retired;
 }
 
 #else
