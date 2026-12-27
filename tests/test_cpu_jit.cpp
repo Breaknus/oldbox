@@ -885,6 +885,322 @@ TEST(cpu_jit_stack_call_and_returns_end_blocks) {
     if (!trace.empty()) CHECK(trace.front().starts_with("CALL "));
 }
 
+TEST(cpu_jit_near_indirect_targets_are_live_and_end_blocks) {
+    struct Operand {
+        u8 modrm; // excluding the group-5 extension
+        std::initializer_list<u8> tail;
+        i32 source_disp;
+    };
+    const Operand forms[] = {
+        {0xc4, {}, 0},           // ESP
+        {0xc7, {}, 0},           // EDI
+        {0x04, {0x24}, 0},       // [ESP]
+        {0x44, {0x24, 0xfc}, -4}, // [ESP-4], overlaps the return address
+        {0x44, {0x8c, 0xf8}, 4}, // [ESP+ECX*4-8], ECX=3
+    };
+    for (bool call : {true, false}) {
+        for (const auto& form : forms) {
+            CpuHarness native, interp;
+            interp.cpu.set_jit_enabled(false);
+            const u32 return_ip = 0x1003 + u32(form.tail.size());
+            for (auto* h : {&native, &interp}) {
+                auto& ss = h->state().seg[unsigned(SegReg::ss)];
+                ss.base = 0x2000;
+                if (!call) ss.flags &= ~0x40u; // JMP does not require stack32
+                h->state().eflags |= CF | PF | AF | ZF | SF | OF;
+                h->set_r(1, 3);
+                h->bytes({0x90, 0xff, u8(form.modrm | (call ? 0x10 : 0x20))});
+                h->bytes(form.tail);
+                h->bytes({0x43, 0x90}); // must never enter the block
+            }
+            CHECK(!native.cpu.try_jit_block(64)); // cache the first visit
+            for (u32 visit = 0; visit < 2; ++visit) {
+                const u32 sp = 0x6100 + 0x100 * visit;
+                const u32 stack = 0x2000 + sp - 4;
+                const u32 source = 0x2000 + sp + form.source_disp;
+                const u32 target = form.modrm == 0xc4 ? sp : 0x1100 + 0x100 * visit;
+                const u32 old_stack = source == stack ? target : 0xabcdef01;
+                for (auto* h : {&native, &interp}) {
+                    h->state().eip = 0x1000;
+                    h->set_r(4, sp);
+                    h->set_r(7, target);
+                    h->mem().write32(stack, old_stack);
+                    h->mem().write32(source, target);
+                }
+                const u64 cycles = native.state().cycles;
+                const u64 instructions = native.state().instructions;
+                const u32 flags = native.eflags();
+                CHECK(!native.cpu.try_jit_block(cycles + 3));
+                CHECK(!native.cpu.try_jit_block(cycles + 4, instructions + 1));
+                check_cpu(native, interp);
+                check_native_steps(native, interp, 2);
+                CHECK_EQ(native.eip(), target);
+                CHECK_EQ(native.r(4), call ? sp - 4 : sp);
+                CHECK_EQ(native.mem().read32(stack), call ? return_ip : old_stack);
+                CHECK_EQ(native.mem().read32(stack), interp.mem().read32(stack));
+                CHECK_EQ(native.r(3), 0u);
+                CHECK_EQ(native.eflags(), flags);
+                CHECK_EQ(native.cpu.last_opcode(), 0xffu);
+                CHECK_EQ(native.cpu.current_instruction_ip(), 0x1001u);
+            }
+        }
+    }
+}
+
+TEST(cpu_jit_near_indirect_call_checks_target_and_stack_tlb) {
+    for (bool target_fault : {true, false}) {
+        CpuHarness native, interp;
+        interp.cpu.set_jit_enabled(false);
+        for (auto* h : {&native, &interp}) {
+            h->state().cr0 |= 0x80010000u;
+            h->state().cr3 = 0x8000;
+            h->mem().write32(0x8000, 0x9003);
+            h->mem().write32(0x9000, 0x0003); // GDT, IDT
+            h->mem().write32(0x9004, 0x1003); // code
+            h->mem().write32(0x900c, 0x3003); // target operand
+            h->mem().write32(0x9010, 0x4003); // stack
+            install_gate(*h, 14);
+            h->set_r(7, 0x3000);
+            h->mem().write32(0x3000, 0x1200);
+            h->bytes({0x40, 0xff, 0x17, 0xeb, 0xfb}); // inc eax; call [edi]; jmp 1000h
+            h->mem().write8(0x1200, 0xc3); // ret
+            run_to(*h, 96);
+            CHECK_EQ(h->eip(), 0x1000u);
+            h->mem().write32(0x4ffc, 0x12345678);
+            if (target_fault) {
+                h->mem().write32(0x900c, 0);
+                h->cpu.invalidate_tlb_page(0x3000);
+            } else {
+                h->mem().write32(0x9010, 0x4003);
+                h->cpu.invalidate_tlb_page(0x4000);
+                CHECK_EQ(h->physical(0x4ffc), 0x4ffcu);
+                CHECK(!(h->mem().read32(0x9010) & 0x40));
+            }
+        }
+        check_native_steps(native, interp, 1);
+        CHECK_EQ(native.eip(), 0x1001u);
+        CHECK_EQ(native.r(4), 0x5000u);
+        CHECK_EQ(native.mem().read32(0x4ffc), 0x12345678u);
+        for (auto* h : {&native, &interp}) {
+            h->cpu.step();
+            if (target_fault) {
+                CHECK_EQ(h->cpu.last_exception_vector(), 14);
+                CHECK_EQ(h->state().cr2, 0x3000u);
+                CHECK_EQ(h->eip(), 0x1100u);
+                CHECK_EQ(h->mem().read32(h->r(4) + 4), 0x1001u);
+            } else {
+                CHECK_EQ(h->eip(), 0x1200u);
+                CHECK_EQ(h->r(4), 0x4ffcu);
+                CHECK_EQ(h->mem().read32(0x4ffc), 0x1003u);
+                CHECK(h->mem().read32(0x9010) & 0x40);
+            }
+        }
+        check_cpu(native, interp);
+    }
+}
+
+TEST(cpu_jit_near_indirect_rejects_page_crossing_and_segment_limit) {
+    for (bool call : {true, false}) {
+        for (bool target_fault : {true, false}) {
+            CpuHarness native, interp;
+            interp.cpu.set_jit_enabled(false);
+            const u32 source = target_fault ? 0x3000 : 0x3ffe;
+            for (auto* h : {&native, &interp}) {
+                install_gate(*h, 13);
+                h->set_r(7, source);
+                h->mem().write32(source, 0x1200);
+                h->mem().write32(0x4ffc, 0x12345678);
+                if (target_fault) h->state().seg[unsigned(SegReg::ds)].limit = 0x3002;
+                h->bytes({0x40, 0xff, u8(call ? 0x17 : 0x27), 0x90});
+            }
+            CHECK(!native.cpu.try_jit_block(64));
+            check_native_steps(native, interp, 1);
+            CHECK_EQ(native.eip(), 0x1001u);
+            CHECK_EQ(native.r(4), 0x5000u);
+            CHECK_EQ(native.mem().read32(0x4ffc), 0x12345678u);
+            for (auto* h : {&native, &interp}) {
+                h->cpu.step();
+                if (target_fault) {
+                    CHECK_EQ(h->cpu.last_exception_vector(), 13);
+                    CHECK_EQ(h->eip(), 0x1100u);
+                    CHECK_EQ(h->mem().read32(h->r(4) + 4), 0x1001u);
+                } else {
+                    CHECK_EQ(h->eip(), 0x1200u);
+                    CHECK_EQ(h->r(4), call ? 0x4ffcu : 0x5000u);
+                    CHECK_EQ(h->mem().read32(0x4ffc), call ? 0x1003u : 0x12345678u);
+                }
+            }
+            check_cpu(native, interp);
+        }
+    }
+}
+
+TEST(cpu_jit_near_indirect_call_rejects_stack_crossing_and_a20_code_alias) {
+    for (bool alias : {false, true}) {
+        CpuHarness native, interp;
+        interp.cpu.set_jit_enabled(false);
+        const u32 sp = alias ? 0x101005 : 0x5002;
+        const u32 destination = alias ? 0x1001 : sp - 4;
+        for (auto* h : {&native, &interp}) {
+            h->cpu.drive_a20m(alias);
+            h->set_r(4, sp);
+            h->set_r(7, 0x3000);
+            h->mem().write32(0x3000, 0x1200);
+            h->bytes({0x40, 0xff, 0x17, 0x90, 0x90}); // inc eax; call [edi]; nop; nop
+            if (!alias) h->mem().write32(destination, 0x12345678);
+        }
+        const u32 unchanged = native.mem().read32(destination);
+        CHECK(!native.cpu.try_jit_block(64));
+        check_native_steps(native, interp, 1);
+        CHECK_EQ(native.eip(), 0x1001u);
+        CHECK_EQ(native.r(4), sp);
+        CHECK_EQ(native.mem().read32(destination), unchanged);
+        for (auto* h : {&native, &interp}) {
+            h->cpu.step();
+            CHECK_EQ(h->eip(), 0x1200u);
+            CHECK_EQ(h->r(4), sp - 4);
+            CHECK_EQ(h->mem().read32(destination), 0x1003u);
+        }
+        check_cpu(native, interp);
+    }
+}
+
+TEST(cpu_jit_near_indirect_call_rejects_stack_permissions_and_narrow_stack) {
+    for (bool narrow : {true, false}) {
+        CpuHarness native, interp;
+        interp.cpu.set_jit_enabled(false);
+        const u32 sp = narrow ? 0x39006000 : 0x6000;
+        for (auto* h : {&native, &interp}) {
+            auto& ss = h->state().seg[unsigned(SegReg::ss)];
+            if (narrow) {
+                ss.flags &= ~0x40u;
+                ss.limit = 0xffff;
+            } else {
+                ss.access &= ~2u; // non-writable segment
+            }
+            h->set_r(4, sp);
+            h->set_r(7, 0x1200);
+            h->mem().write32(0x5ffc, 0x12345678);
+            h->bytes({0x40, 0xff, 0xd7, 0x90}); // inc eax; call edi; nop
+        }
+        CHECK(!native.cpu.try_jit_block(64));
+        check_native_steps(native, interp, 1);
+        CHECK_EQ(native.eip(), 0x1001u);
+        CHECK_EQ(native.r(4), sp);
+        CHECK_EQ(native.mem().read32(0x5ffc), 0x12345678u);
+        for (auto* h : {&native, &interp}) {
+            // Repair the access right before retry, avoiding an exception on
+            // the same non-writable stack.
+            h->state().seg[unsigned(SegReg::ss)].access |= 2u;
+            h->cpu.step();
+            CHECK_EQ(h->eip(), 0x1200u);
+            CHECK_EQ(h->r(4), sp - 4);
+            CHECK_EQ(h->mem().read32(0x5ffc), 0x1003u);
+        }
+        check_cpu(native, interp);
+    }
+}
+
+TEST(cpu_jit_near_indirect_mmio_reads_and_writes_fall_back_once) {
+    struct Device : MemoryDevice {
+        u32 value = 0x1100;
+        unsigned reads = 0, writes = 0;
+        u8 read8(u32) override { CHECK(false); return 0; }
+        void write8(u32, u8) override { CHECK(false); }
+        u32 read32(u32) override { ++reads; return value; }
+        void write32(u32, u32 v) override { ++writes; value = v; }
+    };
+    for (bool call : {true, false}) {
+        for (bool mmio_target : {true, false}) {
+            Device targets[2], stacks[2];
+            CpuHarness native, interp;
+            interp.cpu.set_jit_enabled(false);
+            unsigned index = 0;
+            for (auto* h : {&native, &interp}) {
+                h->set_r(4, 0x26004);
+                h->set_r(7, 0x16000);
+                h->mem().write32(0x16000, 0x1200);
+                h->bytes({0x40, 0xff, u8(call ? 0x17 : 0x27), 0x90});
+                if (mmio_target) h->bus.map_mmio(0x16000, 4, &targets[index], "indirect target");
+                h->bus.map_mmio(0x26000, 4, &stacks[index++], "return stack");
+            }
+            CHECK(!native.cpu.try_jit_block(64));
+            const bool fallback = mmio_target || call;
+            check_native_steps(native, interp, fallback ? 1 : 2);
+            CHECK_EQ(native.r(4), 0x26004u);
+            CHECK_EQ(targets[0].reads, 0u);
+            CHECK_EQ(stacks[0].writes, 0u);
+            if (fallback) {
+                CHECK_EQ(native.eip(), 0x1001u);
+                CHECK_EQ(stacks[0].reads, 0u);
+                for (auto* h : {&native, &interp}) h->cpu.step();
+            }
+            check_cpu(native, interp);
+            CHECK_EQ(native.eip(), mmio_target ? 0x1100u : 0x1200u);
+            CHECK_EQ(native.r(4), call ? 0x26000u : 0x26004u);
+            for (unsigned i = 0; i < 2; ++i) {
+                CHECK_EQ(targets[i].reads, mmio_target ? 1u : 0u);
+                CHECK_EQ(targets[i].writes, 0u);
+                CHECK_EQ(stacks[i].reads, 0u);
+                CHECK_EQ(stacks[i].writes, call ? 1u : 0u);
+                if (call) CHECK_EQ(stacks[i].value, 0x1003u);
+            }
+        }
+    }
+}
+
+TEST(cpu_jit_near_indirect_far_and_prefixed_forms_remain_interpreted) {
+    const std::initializer_list<u8> forms[] = {
+        {0xff, 0x1f},       // far CALL [EDI]
+        {0xff, 0x2f},       // far JMP [EDI]
+        {0x66, 0xff, 0xd4}, // CALL SP
+        {0x66, 0xff, 0xe4}, // JMP SP
+        {0x67, 0xff, 0x17}, // CALL [BX] in 32-bit code
+        {0x67, 0xff, 0x27}, // JMP [BX] in 32-bit code
+    };
+    for (auto form : forms) {
+        CpuHarness native, interp;
+        interp.cpu.set_jit_enabled(false);
+        for (auto* h : {&native, &interp}) {
+            h->set_r(3, 0x3000);
+            h->set_r(4, 0x6000);
+            h->set_r(7, 0x3000);
+            h->mem().write32(0x3000, 0x1200);
+            h->mem().write16(0x3004, 0x08);
+            h->nop();
+            h->bytes(form);
+            h->halt();
+        }
+        CHECK(!native.cpu.try_jit_block(64));
+        CHECK(!native.cpu.try_jit_block(64));
+        for (auto* h : {&native, &interp}) {
+            h->cpu.step();
+            h->cpu.step();
+        }
+        check_cpu(native, interp);
+        CHECK_EQ(native.cpu.jit_stats().instructions, 0u);
+    }
+    for (bool call : {true, false}) {
+        CpuHarness single;
+        single.bytes({0xff, u8(call ? 0xd4 : 0xe4), 0x90});
+        CHECK(!single.cpu.try_jit_block(64));
+        CHECK(!single.cpu.try_jit_block(64));
+        CHECK_EQ(single.cpu.jit_stats().instructions, 0u);
+
+        CpuHarness h;
+        h.state().seg[unsigned(SegReg::cs)].flags &= ~0x40u;
+        h.set_r(4, 0x6000);
+        h.bytes({0x90, 0xff, u8(call ? 0xd4 : 0xe4)});
+        CHECK(!h.cpu.try_jit_block(64));
+        CHECK(!h.cpu.try_jit_block(64));
+        h.cpu.step();
+        h.cpu.step();
+        CHECK_EQ(h.eip(), 0x6000u);
+        CHECK_EQ(h.r(4), call ? 0x5ffeu : 0x6000u);
+        CHECK_EQ(h.cpu.jit_stats().instructions, 0u);
+    }
+}
+
 TEST(cpu_jit_stack_write_exits_on_16bit_stack_and_page_crossing) {
     for (bool narrow_stack : {true, false}) {
         CpuHarness native, interp;
