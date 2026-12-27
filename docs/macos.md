@@ -43,6 +43,9 @@ cmake --build --preset macos-release --parallel
 ./build/macos/oldbox
 ```
 
+Пресет включает full LTO для AppleClang в конфигурации Release. Чтобы собрать
+без LTO, передайте при конфигурации `-DOLDBOX_MACOS_FULL_LTO=OFF`.
+
 Команда без параметров открывает библиотеку игр. Для прямой загрузки с
 дискеты запустите `./build/macos/oldbox --floppy /path/to/boot.img`.
 

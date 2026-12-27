@@ -2567,25 +2567,17 @@ void Cpu::execute_grp5(u8 opcode) {
 }
 
 void Cpu::fpu_push(long double v) {
-    state_.fpu_top = (state_.fpu_top - 1) & 7;
-    state_.fpu[state_.fpu_top].value = v;
-    state_.fpu[state_.fpu_top].empty = false;
+    fpu_push_without_tag(v);
     fpu_update_tag();
 }
 long double Cpu::fpu_pop(bool& empty) {
-    auto& r = state_.fpu[state_.fpu_top];
-    empty = r.empty;
-    const long double v = r.value;
-    r.empty = true;
-    state_.fpu_top = (state_.fpu_top + 1) & 7;
+    const long double v = fpu_pop_without_tag(empty);
     fpu_update_tag();
     return v;
 }
 long double Cpu::fpu_st(int i) const { return state_.fpu[(state_.fpu_top + i) & 7].value; }
 void Cpu::fpu_set_st(int i, long double v) {
-    auto& r = state_.fpu[(state_.fpu_top + i) & 7];
-    r.value = v;
-    r.empty = false;
+    fpu_set_st_without_tag(i, v);
     fpu_update_tag();
 }
 void Cpu::fpu_update_tag() {

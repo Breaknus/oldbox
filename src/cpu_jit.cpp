@@ -2,6 +2,7 @@
 
 #if defined(__APPLE__) && defined(__aarch64__) && !defined(__arm64e__)
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstring>
 #include <libkern/OSCacheControl.h>
@@ -155,7 +156,8 @@ public:
     bool run(Cpu& cpu, u64 deadline, u64 instruction_limit);
 
 private:
-    enum class Op : u8 { invalid, nop, copy, immediate, lea, alu, incdec, branch, jump, x87 };
+    enum class Op : u8 { invalid, nop, copy, immediate, lea, alu, incdec, branch, jump,
+                         push, pop, call, ret, x87 };
     struct Instruction {
         Cpu::DecodedInstruction decoded;
         Op op = Op::invalid;
@@ -176,24 +178,33 @@ private:
         u32 next_eip;
     };
     using Native = unsigned (*)(Context*, CpuState*) noexcept;
+    static constexpr unsigned set_count = 16384, way_count = 4;
+    struct Set {
+        std::array<u64, way_count> tags{}; // full linear address and EIP
+        std::array<u8, way_count> negative_visits{};
+        u8 valid = 0;
+        u8 next = 0; // round-robin victim when every way is valid
+    };
     struct Block {
-        u32 ip = 0;
         unsigned length = 0;
         unsigned count = 0;
-        bool seen = false;
         bool uses_fpu = false;
-        u8 negative_visits = 0;
         Native native = nullptr;
         std::array<u8, max_instructions * x86_max_bytes> bytes;
         std::array<u8, max_instructions> offsets, opcodes, fpu_counts;
     };
-    std::array<Block, 16384> blocks_{};
+    // Negative-cache lookups only touch the compact index. Allocate the
+    // larger block data on demand at compilation and reuse it on eviction.
+    std::array<Set, set_count> sets_{};
+    std::array<std::array<std::unique_ptr<Block>, way_count>, set_count> blocks_{};
     u8* arena_ = nullptr;
     size_t used_ = 0;
 
     static Instruction decode(const u8* code);
-    Native compile(Block& block, const u8* code, u32 available);
+    Native compile(Block& block, const u8* code, u32 available, u32 ip, Set& set, unsigned way);
     static u8* ram_address(Context* ctx, u32 offset, u32 access) noexcept;
+    static bool push_stack(Context* ctx, u32 value) noexcept;
+    static u8* stack_read_address(Context* ctx) noexcept;
     static void emit_instruction(A64& a, const Instruction& ins, u32 ip, unsigned completed,
                                  std::array<unsigned, 2 * max_instructions>& exits, unsigned& exit_count);
     static void emit_alu(A64& a, const Instruction& ins);
@@ -263,7 +274,30 @@ CpuJit::Instruction CpuJit::decode(const u8* code) {
         break;
     case Decoded::ordinary:
         if (op == 0x90) ins.op = Op::nop;
-        else if (op == 0xeb || op == 0xe9) {
+        else if (op >= 0x50 && op <= 0x5f) {
+            ins.op = op < 0x58 ? Op::push : Op::pop;
+            ins.reg = op & 7;
+        } else if (op == 0x68 || op == 0x6a) {
+            ins.op = Op::push;
+            ins.rhs_imm = true;
+            ins.immediate = op == 0x6a ? u32(i32(i8(code[1]))) : le32(code + 1);
+            d.length = op == 0x6a ? 2 : 5;
+        } else if (op == 0xff) {
+            Cpu::decode_ram_modrm(code, d);
+            if (d.reg == 6) {
+                ins.op = Op::push;
+                ins.reg = d.rm;
+                ins.width = 4;
+            }
+        } else if (op == 0xe8) {
+            ins.op = Op::call;
+            d.length = 5;
+            d.literal = le32(code + 1);
+        } else if (op == 0xc3 || op == 0xc2) {
+            ins.op = Op::ret;
+            d.length = op == 0xc2 ? 3 : 1;
+            ins.immediate = op == 0xc2 ? le16(code + 1) : 0;
+        } else if (op == 0xeb || op == 0xe9) {
             ins.op = Op::jump;
             d.length = op == 0xeb ? 2 : 5;
             d.literal = op == 0xeb ? u32(i32(i8(code[1]))) : le32(code + 1);
@@ -339,6 +373,25 @@ u8* CpuJit::ram_address(Context* ctx, u32 offset, u32 access) noexcept {
     return bus.plain_ram_span(masked, width);
 }
 
+bool CpuJit::push_stack(Context* ctx, u32 value) noexcept {
+    auto& cpu = *ctx->cpu;
+    if (!cpu.stack32()) return false;
+    const u32 sp = cpu.state_.gpr[4] - 4;
+    const u32 access = 4 | (u32(SegReg::ss) << 4) | 0x80u;
+    auto* ram = ram_address(ctx, sp, access);
+    if (!ram) return false;
+    // Commit ESP only once the write can no longer fault or modify this block.
+    put_le32(ram, value);
+    cpu.state_.gpr[4] = sp;
+    return true;
+}
+
+u8* CpuJit::stack_read_address(Context* ctx) noexcept {
+    auto& cpu = *ctx->cpu;
+    if (!cpu.stack32()) return nullptr;
+    return ram_address(ctx, cpu.state_.gpr[4], 4 | (u32(SegReg::ss) << 4));
+}
+
 void CpuJit::emit_offset(A64& a, const Cpu::DecodedInstruction& d) {
     using enum A64::Reg;
     a.imm(x1, d.literal);
@@ -382,7 +435,7 @@ void CpuJit::emit_instruction(A64& a, const Instruction& ins, u32 ip, unsigned c
     using enum A64::Reg;
     const auto& d = ins.decoded;
     const bool memory = d.mod != 3;
-    if (memory && (ins.op == Op::copy || ins.op == Op::alu || ins.op == Op::x87)) {
+    if (memory && (ins.op == Op::copy || ins.op == Op::alu || ins.op == Op::x87 || ins.op == Op::push)) {
         emit_offset(a, d);
         a.move(x0, x19);
         a.imm(x2, u32(ins.width) | (u32(d.segment) << 4) |
@@ -429,6 +482,35 @@ void CpuJit::emit_instruction(A64& a, const Instruction& ins, u32 ip, unsigned c
         a.imm(x0, ip + d.length + d.literal);
         a.store(x0, x19, offsetof(Context, next_eip));
         break;
+    case Op::push:
+    case Op::call:
+        // In particular PUSH ESP and PUSH [ESP+disp] consume the old ESP.
+        if (ins.op == Op::call) a.imm(x1, ip + d.length);
+        else if (ins.rhs_imm) a.imm(x1, ins.immediate);
+        else if (memory) a.load(x1, x4, 0);
+        else a.load(x1, x20, 4 * ins.reg);
+        a.move(x0, x19);
+        a.call(push_stack);
+        emit_exit(a, 0x37000060, completed, exits, exit_count); // TBNZ x0, #0, +12
+        if (ins.op == Op::call) {
+            a.imm(x0, ip + d.length + d.literal);
+            a.store(x0, x19, offsetof(Context, next_eip));
+        }
+        break;
+    case Op::pop:
+    case Op::ret:
+        a.move(x0, x19);
+        a.call(stack_read_address);
+        emit_exit(a, 0xb5000060, completed, exits, exit_count); // CBNZ x0, +12
+        a.load(x1, x0, 0);
+        a.load(x2, x20, 4 * 4);
+        a.imm(x3, 4 + ins.immediate);
+        a.alu(A64::add, x2, x2, x3);
+        a.store(x2, x20, 4 * 4);
+        // POP ESP replaces the incremented pointer with the popped value.
+        if (ins.op == Op::pop) a.store(x1, x20, 4 * ins.reg);
+        else a.store(x1, x19, offsetof(Context, next_eip));
+        break;
     case Op::x87:
         a.load(x0, x19, offsetof(Context, cpu), 8);
         a.imm(x1, ip);
@@ -442,7 +524,7 @@ void CpuJit::emit_instruction(A64& a, const Instruction& ins, u32 ip, unsigned c
     }
 }
 
-CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available) {
+CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available, u32 ip, Set& set, unsigned way) {
     std::array<Instruction, max_instructions> instructions;
     u32 length = 0;
     unsigned count = 0;
@@ -454,14 +536,13 @@ CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available) {
         instructions[count++] = ins;
         length += ins.decoded.length;
         uses_fpu |= ins.op == Op::x87;
-        if (ins.op == Op::branch || ins.op == Op::jump) break;
+        if (ins.op == Op::branch || ins.op == Op::jump || ins.op == Op::call || ins.op == Op::ret) break;
     }
 
     if (count < 2) {
         // Cache a negative result for this exact input. Changes in adjacent
         // bytes may make a previously short block worthwhile.
         block.count = 0;
-        block.negative_visits = 127;
         block.length = std::min(available, 2 * x86_max_bytes);
         std::memcpy(block.bytes.data(), code, block.length);
         return nullptr;
@@ -480,7 +561,7 @@ CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available) {
     u8 fpu_count = 0;
     for (unsigned i = 0; i < count; ++i) {
         const auto& ins = instructions[i];
-        emit_instruction(a, ins, block.ip + ins.ip_offset, i, exits, exit_count);
+        emit_instruction(a, ins, ip + ins.ip_offset, i, exits, exit_count);
         block.offsets[i] = ins.ip_offset;
         block.opcodes[i] = ins.decoded.opcode;
         fpu_count += u8(ins.op == Op::x87);
@@ -497,9 +578,8 @@ CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available) {
     if (code_size > arena_bytes - used_) {
         // No native frame is active here. Invalidate all code references
         // before recycling the bounded executable area.
-        for (auto& entry : blocks_) {
-            if (&entry != &block) entry.seen = false;
-        }
+        for (auto& entry : sets_) entry.valid = 0;
+        set.valid = u8(1u << way);
         used_ = 0;
     }
     if (__builtin_available(macOS 11.4, *)) {
@@ -523,11 +603,16 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
     const auto& cs = state.seg[unsigned(SegReg::cs)];
     const u32 ip = state.eip;
     const u32 linear = cs.base + ip;
-    const u32 index = (linear ^ (linear >> 12) ^ (linear >> 19)) & (blocks_.size() - 1);
-    auto& block = blocks_[index];
-    const bool hit = block.seen && block.ip == ip;
-    if (hit && block.negative_visits) {
-        --block.negative_visits;
+    const u32 index = (linear ^ (linear >> 12) ^ (linear >> 19)) & (set_count - 1);
+    auto& set = sets_[index];
+    const u64 tag = (u64(linear) << 32) | ip;
+    unsigned way = 0;
+    for (; way < way_count; ++way) {
+        if (set.tags[way] == tag && (set.valid & (1u << way))) break;
+    }
+    const bool hit = way < way_count;
+    if (hit && set.negative_visits[way]) {
+        --set.negative_visits[way];
         return false;
     }
 
@@ -554,14 +639,33 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
     if (!code) return false;
 
     if (!hit) {
-        block.seen = true;
-        block.ip = ip;
-        block.negative_visits = 0;
-        block.length = 0;
-        block.native = nullptr;
+        if (set.valid != (1u << way_count) - 1) {
+            way = std::countr_zero(~unsigned(set.valid));
+        } else {
+            way = set.next;
+            set.next = (set.next + 1) % way_count;
+        }
+        // A recycled or evicted slot may still contain old native metadata.
+        // Reset it before making the new tag visible to the next visit.
+        if (auto& block = blocks_[index][way]) {
+            block->length = 0;
+            block->native = nullptr;
+        }
+        set.tags[way] = tag;
+        set.negative_visits[way] = 0;
+        set.valid |= u8(1u << way);
         return false;
     }
-    if (!block.length) block.native = compile(block, code, span);
+    auto& slot = blocks_[index][way];
+    if (!slot) {
+        slot.reset(new (std::nothrow) Block);
+        if (!slot) {
+            cpu.jit_enabled_ = false;
+            return false;
+        }
+    }
+    auto& block = *slot;
+    if (!block.length) block.native = compile(block, code, span, ip, set, way);
     if (!block.length || block.length > span ||
         std::memcmp(code, block.bytes.data(), block.length) != 0) {
         block.length = 0;
@@ -569,7 +673,7 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
         return false;
     }
     if (!block.native) {
-        block.negative_visits = 127;
+        set.negative_visits[way] = 127;
         return false;
     }
     if ((block.uses_fpu && (state.cr0 & 0x0cu)) ||
@@ -579,6 +683,10 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
     Context ctx{&cpu, phys, block.length, ip + block.length};
     const unsigned retired = block.native(&ctx, &state);
     if (!retired) return false;
+    // No native instruction consumes the tag word. Refresh it only if an
+    // x87 instruction actually retired, including on a partial block exit.
+    const auto retired_x87 = block.fpu_counts[retired - 1];
+    if (retired_x87) cpu.fpu_update_tag();
     state.eip = retired == block.count ? ctx.next_eip : ip + block.offsets[retired];
     const u32 ring_cs = u32(cs.selector) << 16;
     for (unsigned i = 0; i < retired; ++i)
@@ -598,7 +706,7 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
     cpu.advance_tsc(2 * retired);
     ++cpu.jit_stats_.blocks;
     cpu.jit_stats_.instructions += retired;
-    cpu.jit_stats_.x87 += block.fpu_counts[retired - 1];
+    cpu.jit_stats_.x87 += retired_x87;
     return true;
 }
 

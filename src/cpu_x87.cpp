@@ -606,7 +606,7 @@ bool Cpu::run_native_x87(Cpu* cpu, u32 ip, u32 opcode, u8* ram) noexcept {
     };
     auto pop = [&] {
         bool empty;
-        cpu->fpu_pop(empty);
+        cpu->fpu_pop_without_tag(empty);
         if (empty) invalid();
     };
     auto read_real = [&]() -> long double {
@@ -620,7 +620,7 @@ bool Cpu::run_native_x87(Cpu* cpu, u32 ip, u32 opcode, u8* ram) noexcept {
     if constexpr (Memory && (Opcode == 0xd9 || Opcode == 0xdd)) {
         record();
         if constexpr (Kind == 0) {
-            cpu->fpu_push(read_real());
+            cpu->fpu_push_without_tag(read_real());
         } else {
             const auto value = cpu->fpu_st(0);
             if constexpr (Opcode == 0xd9) {
@@ -634,19 +634,19 @@ bool Cpu::run_native_x87(Cpu* cpu, u32 ip, u32 opcode, u8* ram) noexcept {
         }
     } else if constexpr (Opcode == 0xd9) {
         record();
-        if constexpr (Kind == 0xc0) cpu->fpu_push(cpu->fpu_st(i));
+        if constexpr (Kind == 0xc0) cpu->fpu_push_without_tag(cpu->fpu_st(i));
         if constexpr (Kind == 0xc8) {
             const long double first = cpu->fpu_st(0);
-            cpu->fpu_set_st(0, cpu->fpu_st(i));
-            cpu->fpu_set_st(i, first);
+            cpu->fpu_set_st_without_tag(0, cpu->fpu_st(i));
+            cpu->fpu_set_st_without_tag(i, first);
         }
-        if constexpr (Kind == 0xe0) cpu->fpu_set_st(0, -cpu->fpu_st(0));
-        if constexpr (Kind == 0xe1) cpu->fpu_set_st(0, std::fabs(cpu->fpu_st(0)));
-        if constexpr (Kind == 0xe8) cpu->fpu_push(1.0L);
-        if constexpr (Kind == 0xee) cpu->fpu_push(0.0L);
+        if constexpr (Kind == 0xe0) cpu->fpu_set_st_without_tag(0, -cpu->fpu_st(0));
+        if constexpr (Kind == 0xe1) cpu->fpu_set_st_without_tag(0, std::fabs(cpu->fpu_st(0)));
+        if constexpr (Kind == 0xe8) cpu->fpu_push_without_tag(1.0L);
+        if constexpr (Kind == 0xee) cpu->fpu_push_without_tag(0.0L);
     } else if constexpr (Opcode == 0xdd) {
         record();
-        cpu->fpu_set_st(i, cpu->fpu_st(0));
+        cpu->fpu_set_st_without_tag(i, cpu->fpu_st(0));
         if constexpr (Kind == 3) pop();
     } else {
         constexpr bool dst_st0 = Memory || Opcode == 0xd8;
@@ -671,12 +671,11 @@ bool Cpu::run_native_x87(Cpu* cpu, u32 ip, u32 opcode, u8* ram) noexcept {
             }
             result = num / den;
         }
-        cpu->fpu_set_st(dst_st0 ? 0 : i, result);
+        cpu->fpu_set_st_without_tag(dst_st0 ? 0 : i, result);
         if constexpr (Opcode == 0xde) pop();
     }
     auto& fs = cpu->state_.fpu_status;
     if ((fs & 0x003fu) & ~(cpu->state_.fpu_control & 0x003fu)) fs |= 0x0080u;
-    cpu->fpu_update_tag();
     return true;
 }
 

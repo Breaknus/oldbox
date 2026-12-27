@@ -117,6 +117,12 @@ void setup_texture(Gpu& g, u32 texture_mode) {
     g.voodoo.write_reg(0x104, (1u << 27) | 1u);  // texture enable, RGB from TREX
 }
 
+u32 scanout_rgb565(u16 value) {
+    const u32 r = value >> 11, g = (value >> 5) & 63u, b = value & 31u;
+    return 0xff000000u | (((r << 3) | (r >> 2)) << 16) |
+           (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2));
+}
+
 } // namespace
 
 TEST(voodoo_pci_identity_and_bar) {
@@ -765,6 +771,58 @@ TEST(voodoo_lfb_writes_and_reads) {
     g.voodoo.write32(0x400000u + (10u * 640u + 10u) * 4u, 0xff00ff00u);
     g.swap();
     CHECK_EQ(g.pixel(10, 10), 0x0000ff00u);
+}
+
+TEST(voodoo_scanout_rgb565_all_values_and_refresh) {
+    Gpu g;
+    constexpr u32 width = 257, height = 257;
+    constexpr u32 count = width * height;
+    constexpr u32 lfb = 0x400000u;
+    g.voodoo.write_reg(0x20c, (height << 16) | width);
+    g.voodoo.write_reg(0x114, 0x50); // Read/write back buffer.
+    for (u32 i = 0; i < count; ++i) g.voodoo.write16(lfb + i * 2, u16(i));
+    g.swap();
+
+    const VideoFrame f = g.voodoo.frame();
+    CHECK(f.valid());
+    CHECK_EQ(f.width, width);
+    CHECK_EQ(f.height, height);
+    CHECK_EQ(f.stride, width);
+    for (u32 i = 0; i < count; ++i) {
+        CHECK_EQ(f.pixels[i], scanout_rgb565(u16(i)));
+    }
+
+    g.voodoo.write_reg(0x114, 0); // Front writes are visible on refresh.
+    g.voodoo.write16(lfb + (count - 1) * 2, 0xa32fu);
+    g.voodoo.tick(4'000'000);
+    const VideoFrame refreshed = g.voodoo.frame();
+    CHECK_EQ(refreshed.serial, f.serial + 1);
+    CHECK_EQ(refreshed.pixels[count - 1], scanout_rgb565(0xa32fu));
+    CHECK_EQ(refreshed.pixels[count - 2], scanout_rgb565(u16(count - 2)));
+}
+
+TEST(voodoo_scanout_plane_spacing_and_short_vram) {
+    constexpr u32 width = 67, height = 37;
+    constexpr u32 count = width * height;
+    for (u32 pages : {1u, 511u}) {
+        Gpu g(Voodoo::TextureLodLayout::Sst1, 2);
+        g.voodoo.write_reg(0x20c, (height << 16) | width);
+        g.voodoo.write_reg(0x218, pages << 11);
+        g.voodoo.write_reg(0x114, 0x50);
+        for (u32 i = 0; i < count; ++i) {
+            g.voodoo.write16(0x400000u + i * 2, u16(0x8001u | (i * 7u)));
+        }
+        g.swap();
+
+        const VideoFrame f = g.voodoo.frame();
+        CHECK_EQ(f.width, width);
+        CHECK_EQ(f.height, height);
+        const u32 available = std::min(count, (2u * 1024u * 1024u - pages * 4096u) / 2u);
+        for (u32 i = 0; i < count; ++i) {
+            const u16 value = i < available ? u16(0x8001u | (i * 7u)) : 0;
+            CHECK_EQ(f.pixels[i], scanout_rgb565(value));
+        }
+    }
 }
 
 TEST(voodoo_relative_buffers_route_lfb_reads_and_writes_after_swap) {
@@ -1507,6 +1565,198 @@ void check_same_counters(const Voodoo& reference, const Voodoo& parallel) {
 
 } // namespace
 
+TEST(voodoo_direct_texture_matches_generic_pipeline) {
+    Gpu reference(Voodoo::TextureLodLayout::Sst1, 4, 1);
+    Gpu direct(Voodoo::TextureLodLayout::Sst1, 4, 1);
+    Gpu parallel(Voodoo::TextureLodLayout::Sst1, 4, 4);
+    constexpr u32 depth_rgb = (1u << 14) | (1u << 10) | (1u << 9) | (1u << 4);
+    constexpr u32 less = 1u << 5;
+    constexpr u32 lfb = 0x400000u;
+    for (Gpu* g : {&reference, &direct, &parallel}) {
+        g->clear_depth();
+        g->set_clip(0, 100, 0, 100);
+        g->fbz(0x4200u);
+        g->voodoo.write_reg(0x148, 0x00658bd5u);
+        g->voodoo.write_reg(0x124, 0);
+        setup_texture(*g, (12u << 8) | (1u << 2) | 1u);
+        g->voodoo.write32(Gpu::texture_load16(0, 0), 0x492eu);
+        g->set_st(0.25f, 0.25f, 0.5f);
+        // CCU passes texture RGB through. ACU has independent, nontrivial
+        // control bits and selects texture alpha.
+        g->voodoo.write_reg(0x104, (1u << 27) | (1u << 26) | (1u << 25) | (1u << 7) | 5u);
+        // Constant fog with zero fogColor is an identity operation that
+        // still executes the general pipeline, including alpha computation.
+        g->voodoo.write_reg(0x12c, 0);
+        g->voodoo.write_reg(0x108, g == &reference ? 0x21u : 0u);
+
+        const auto draw = [&](int x, int y, u32 z) {
+            g->triangle(float(x), float(y), float(x + 12), float(y),
+                        float(x), float(y + 12), 0x7139c5, 79, z);
+        };
+        // Every RGB blend selector independent of alpha, plus the disabled
+        // blender. Texture and destination channels are unequal and nonzero.
+        constexpr unsigned factors[] = {0, 2, 4, 6};
+        unsigned tile = 0;
+        for (unsigned sf : factors) {
+            for (unsigned df : factors) {
+                const int x = int(tile % 4) * 16;
+                const int y = int(tile / 4) * 16;
+                g->voodoo.write_reg(0x10c, (1u << 4) | (sf << 8) | (df << 12));
+                g->fbz(depth_rgb | less | ((tile & 1) ? (1u << 8) : (1u << 11) | (1u << 8)));
+                draw(x, y, 100); // Pass depth; blend over the fill color.
+                draw(x, y, 200); // Same pixels fail depth.
+                ++tile;
+            }
+        }
+        g->voodoo.write_reg(0x10c, 0);
+        g->fbz(depth_rgb | less);
+        draw(64, 0, 77);
+
+        // Z and W comparisons, biased stored Z, and a constant comparison
+        // operand distinct from the value stored in the depth buffer.
+        g->voodoo.write_reg(0x130, 13u);
+        g->fbz(depth_rgb | less | (1u << 3) | (1u << 16));
+        draw(64, 16, 10);
+        draw(64, 16, 20); // Same W: must fail less-than after bias.
+        g->voodoo.write_reg(0x130, 41u);
+        g->fbz(depth_rgb | less | (1u << 16) | (1u << 20));
+        draw(64, 32, 99);
+        g->voodoo.write_reg(0x130, 141u);
+        draw(64, 32, 11); // Constant compare fails against saved 140.
+
+        // RGB mask and both stipple modes remain part of the pixel pipeline.
+        g->fbz((depth_rgb & ~(1u << 9)) | less | (1u << 2) | (1u << 12));
+        g->voodoo.write_reg(0x140, 0xa55a3cc3u);
+        draw(64, 48, 91);
+        g->fbz(depth_rgb | less | (1u << 2));
+        g->voodoo.write_reg(0x140, 0xa7c39015u);
+        draw(80, 0, 58);
+
+        // All interpolants still participate in the finite check, including
+        // RGBA when RGB passes directly through from TREX.
+        const u32 prior_in = g->voodoo.read_reg(0x14c);
+        const u32 prior_stipple = g->voodoo.read_reg(0x140);
+        for (u32 reg = 0x0a0u; reg <= 0x0bcu; reg += 4) {
+            g->set_vertices(80, 16, 92, 16, 80, 28);
+            g->set_color(0x7139c5, 79);
+            g->set_st(0.25f, 0.25f, 0.5f);
+            g->set_z(1);
+            g->voodoo.write_reg(reg, std::bit_cast<u32>(std::numeric_limits<float>::quiet_NaN()));
+            g->voodoo.write_reg(0x100, 0);
+        }
+        CHECK_EQ(g->voodoo.read_reg(0x14c), prior_in);
+        CHECK_EQ(g->voodoo.read_reg(0x140), prior_stipple);
+        g->set_st(0.25f, 0.25f, 0.5f);
+        g->fbz(depth_rgb | less);
+        // A finite input gradient can also overflow during interpolation.
+        g->set_vertices(80, 32, 92, 32, 80, 44);
+        g->set_color(0x7139c5, 79);
+        g->set_z(15);
+        g->voodoo.write_reg(0x0c0, std::bit_cast<u32>(std::numeric_limits<float>::max()));
+        g->voodoo.write_reg(0x100, 0);
+
+        CHECK(g->voodoo.read_reg(0x154) > 0);
+        CHECK(g->voodoo.read_reg(0x15c) > 0);
+        CHECK_EQ(g->voodoo.read_reg(0x150), 0u);
+        CHECK_EQ(g->voodoo.read_reg(0x158), 0u);
+        g->voodoo.write_reg(0x114, 2u << 6); // LFB depth read.
+        const auto depth = [&](int x, int y) { return g->voodoo.read16(lfb + 2u * (640u * y + x)); };
+        CHECK_EQ(depth(65, 1), 77u);
+        CHECK_EQ(depth(65, 17), 32781u);
+        CHECK_EQ(depth(65, 33), 140u);
+        CHECK_EQ(depth(85, 20), 65535u);
+        CHECK_EQ(depth(85, 35), 65535u); // Overflowed interpolant.
+        g->swap();
+    }
+    for (Gpu* g : {&direct, &parallel}) {
+        check_same_frame(reference.voodoo, g->voodoo);
+        check_same_counters(reference.voodoo, g->voodoo);
+        CHECK_EQ(reference.voodoo.read_reg(0x140), g->voodoo.read_reg(0x140));
+        for (unsigned y = 0; y < 64; ++y) {
+            for (unsigned x = 0; x < 96; ++x) {
+                const u32 address = lfb + 2u * (640u * y + x);
+                CHECK_EQ(reference.voodoo.read16(address), g->voodoo.read16(address));
+            }
+        }
+    }
+    CHECK(parallel.voodoo.raster_stats().worker_pixels > 0);
+
+    // Small programmed stride aliases the physical planes across rows.
+    // Modulation must observe the same color and depth writes in guest order.
+    for (Gpu* g : {&reference, &direct, &parallel}) {
+        g->voodoo.write_reg(0x218, 1u << 11);
+        g->voodoo.write_reg(0x10c, (1u << 4) | (2u << 12));
+        g->fbz(depth_rgb | (7u << 5));
+        g->triangle(0, 0, 50, 0, 0, 50, 0x111111, 0, 0x6a5);
+        g->swap();
+    }
+    for (Gpu* g : {&direct, &parallel}) {
+        check_same_frame(reference.voodoo, g->voodoo);
+        check_same_counters(reference.voodoo, g->voodoo);
+        for (unsigned y = 0; y < 55; ++y) {
+            for (unsigned x = 0; x < 55; ++x) {
+                const u32 address = lfb + 2u * (640u * y + x);
+                CHECK_EQ(reference.voodoo.read16(address), g->voodoo.read16(address));
+            }
+        }
+    }
+    CHECK(parallel.voodoo.raster_stats().serial_fallbacks > 0);
+}
+
+TEST(voodoo_direct_texture_keeps_rejection_priority_and_alpha_consumers) {
+    Gpu g(Voodoo::TextureLodLayout::Sst1, 4, 1);
+    g.clear_depth(5);
+    setup_texture(g, 12u << 8);
+    constexpr u32 tex_path = (1u << 27) | 5u;
+    g.voodoo.write_reg(0x104, tex_path);
+    g.voodoo.write32(0x800000u, 0x0f000f00u); // Red, alpha zero.
+    g.set_st(0.5f, 0.5f);
+    g.set_z(100);
+    g.voodoo.write_reg(0x134, 0xff0000u);
+    g.voodoo.write_reg(0x10c, 1u | (4u << 1)); // Alpha greater than zero.
+    constexpr u32 depth_less = 0x4630u;
+    const auto reject = [&](u32 fbz, u32 counter) {
+        g.voodoo.write_reg(0x120, 1u); // Reset the hardware pixel counters.
+        g.fbz(fbz);
+        textured_triangle(g);
+        const u32 in = g.voodoo.read_reg(0x14c);
+        CHECK(in > 0);
+        for (u32 reg = 0x150; reg <= 0x15c; reg += 4)
+            CHECK_EQ(g.voodoo.read_reg(reg), reg == counter ? in : 0u);
+    };
+    reject(depth_less | (1u << 1) | (1u << 13), 0x150); // Chroma before alpha and Z.
+    reject(depth_less | (1u << 13), 0x158); // Alpha mask before Z.
+    reject(depth_less, 0x158); // Alpha test before Z.
+    g.voodoo.write_reg(0x10c, 0);
+    reject(depth_less | (1u << 13), 0x158); // Mask independently of the alpha test.
+    reject(depth_less, 0x154); // Both disabled: depth fails instead.
+
+    g.fbz(0x4200u);
+    g.voodoo.write_reg(0x148, 0x000000ffu);
+    g.voodoo.write_reg(0x124, 0); // Blue back buffer.
+    g.voodoo.write32(0x800000u, 0x4f004f00u); // Red, alpha 68.
+    g.voodoo.write_reg(0x10c, (1u << 4) | (1u << 8) | (5u << 12));
+    textured_triangle(g); // Source alpha and one minus source alpha.
+    g.voodoo.write_reg(0x10c, 0);
+    g.voodoo.write_reg(0x104, tex_path | (1u << 8)); // CCU zero_other.
+    g.set_vertices(20, 0, 40, 0, 20, 20);
+    g.voodoo.write_reg(0x080, 0);
+    g.voodoo.write_reg(0x104, tex_path);
+    g.voodoo.write_reg(0x108, 0x21u);
+    g.voodoo.write_reg(0x12c, 0x0000ff00u); // Add green in constant fog mode.
+    g.set_vertices(40, 0, 60, 0, 40, 20);
+    g.voodoo.write_reg(0x080, 0);
+    g.voodoo.write_reg(0x108, 0);
+    g.voodoo.write_reg(0x104, tex_path & ~(1u << 27)); // Texture lookup disabled.
+    g.set_vertices(60, 0, 80, 0, 60, 20);
+    g.voodoo.write_reg(0x080, 0);
+    g.swap();
+    CHECK_EQ(g.pixel(5, 5), scanout_rgb565(0x4017u) & 0xffffffu);
+    CHECK_EQ(g.pixel(25, 5), 0u);
+    CHECK_EQ(g.pixel(45, 5), 0xffff00u);
+    CHECK_EQ(g.pixel(65, 5), 0xffffffu);
+}
+
 TEST(voodoo_parallel_preserves_draw_upload_and_lfb_order) {
     Gpu reference(Voodoo::TextureLodLayout::Sst1, 2, 1);
     Gpu parallel(Voodoo::TextureLodLayout::Sst1, 2);
@@ -1602,6 +1852,101 @@ TEST(voodoo_parallel_bounded_batches_and_order_sensitive_fallbacks) {
     check_same_counters(reference.voodoo, parallel.voodoo);
 }
 
+TEST(voodoo_async_batches_order_uploads_and_drain_active_work) {
+    Gpu reference(Voodoo::TextureLodLayout::Sst1, 2, 1);
+    Gpu parallel(Voodoo::TextureLodLayout::Sst1, 2, 4);
+    constexpr u32 texture = 0x800000u;
+    constexpr u32 lfb = 0x400000u;
+    for (Gpu* g : {&reference, &parallel}) {
+        setup_texture(*g, 10u << 8);
+        g->set_st(0.5f, 0.5f);
+        g->voodoo.write_reg(0x114, 1u << 6); // Read back buffer.
+        g->voodoo.write32(texture, 0xf800f800u);
+        for (unsigned n = 0; n < 128; ++n)
+            g->triangle(0, 0, 32, 0, 0, 32, 0xffffff);
+
+        // The pending vector is empty after handoff, but the workers still
+        // own their texture copies. The upload must follow the red batch.
+        g->voodoo.write32(texture, 0x001f001fu);
+        CHECK_EQ(g->voodoo.read32(texture), 0x001f001fu);
+        for (unsigned n = 0; n < 127; ++n)
+            g->triangle(64, 0, 96, 0, 64, 32, 0xffffff);
+    }
+    CHECK_EQ(parallel.voodoo.raster_stats().batches, 1u);
+    // Both complete batches must be counted, including lane zero's pixels.
+    check_same_counters(reference.voodoo, parallel.voodoo);
+    CHECK_EQ(parallel.voodoo.raster_stats().batches, 2u);
+    CHECK_EQ(parallel.voodoo.raster_stats().worker_pixels, u64(reference.voodoo.read_reg(0x14c)));
+    for (Gpu* g : {&reference, &parallel}) {
+        CHECK_EQ(g->voodoo.read16(lfb + 2 * (4 * 640 + 4)), 0xf800u);
+        CHECK_EQ(g->voodoo.read16(lfb + 2 * (4 * 640 + 68)), 0x001fu);
+
+        g->voodoo.write32(texture, 0x07e007e0u);
+        for (unsigned n = 0; n < 128; ++n)
+            g->triangle(128, 0, 160, 0, 128, 32, 0xffffff);
+        // The LFB read is itself the first barrier for this active batch.
+        CHECK_EQ(g->voodoo.read16(lfb + 2 * (4 * 640 + 132)), 0x07e0u);
+        g->swap();
+    }
+    CHECK_EQ(parallel.voodoo.raster_stats().batches, 3u);
+    check_same_counters(reference.voodoo, parallel.voodoo);
+    check_same_frame(reference.voodoo, parallel.voodoo);
+}
+
+TEST(voodoo_async_batches_drain_on_physical_init2_writes) {
+    Gpu reference(Voodoo::TextureLodLayout::Sst1, 4, 1);
+    Gpu parallel(Voodoo::TextureLodLayout::Sst1, 4, 4);
+    for (Gpu* g : {&reference, &parallel}) {
+        for (unsigned n = 0; n < 128; ++n)
+            g->triangle(0, 0, 40, 0, 0, 40, 0xff0000);
+        // A write to a non-stride bit still touches the register read by
+        // in-flight workers. It must commit the preceding batch.
+        g->voodoo.write_reg(0x218, 1u);
+    }
+    CHECK_EQ(parallel.voodoo.raster_stats().batches, 1u);
+    for (Gpu* g : {&reference, &parallel}) {
+        for (unsigned n = 0; n < 129; ++n)
+            g->triangle(0, 0, 40, 0, 0, 40, 0x00ff00);
+        // Forced writes can reach the same physical register by alias.
+        // Draws on both sides of this write use different plane offsets.
+        g->voodoo.write_reg(0x618, 151u << 11);
+        CHECK_EQ(g->voodoo.read_reg(0x218), 151u << 11);
+        g->triangle(0, 0, 16, 0, 0, 16, 0x0000ff);
+        g->swap();
+    }
+    CHECK_EQ(parallel.voodoo.raster_stats().batches, 4u);
+    check_same_counters(reference.voodoo, parallel.voodoo);
+    check_same_frame(reference.voodoo, parallel.voodoo);
+}
+
+TEST(voodoo_async_batches_reset_and_shutdown_with_work_in_flight) {
+    for (unsigned threads = 2; threads <= Voodoo::max_raster_threads; ++threads) {
+        Gpu g(Voodoo::TextureLodLayout::Sst1, 2, threads);
+        const auto queue_draws = [&] {
+            setup_texture(g, 10u << 8);
+            g.set_st(0.5f, 0.5f);
+            g.voodoo.write32(0x800000u, 0xf800f800u);
+            for (unsigned n = 0; n < 129; ++n)
+                g.triangle(0, 0, 64, 0, 0, 64, 0xffffff);
+        };
+        queue_draws(); // Active batch and a pending draw.
+        g.reset_state();
+        CHECK_EQ(g.voodoo.raster_stats().batches, 0u);
+        CHECK_EQ(g.voodoo.raster_stats().worker_pixels, 0u);
+        CHECK_EQ(g.voodoo.read_reg(0x14c), 0u);
+        g.swap();
+        CHECK_EQ(g.pixel(4, 4), 0u);
+        CHECK_EQ(g.voodoo.read32(0x800000u), 0u);
+
+        setup_texture(g, 10u << 8);
+        g.set_st(0.5f, 0.5f);
+        g.triangle(0, 0, 16, 0, 0, 16, 0xffffff);
+        g.swap();
+        CHECK_EQ(g.pixel(4, 4), 0u); // Refreshed lanes cannot retain red TMU bytes.
+        queue_draws(); // Destroy the device before draining again.
+    }
+}
+
 TEST(voodoo_parallel_rotating_stipple_on_disjoint_buffers) {
     Gpu reference(Voodoo::TextureLodLayout::Sst1, 4, 1);
     Gpu parallel(Voodoo::TextureLodLayout::Sst1, 4, 4);
@@ -1653,7 +1998,7 @@ TEST(voodoo_parallel_save_and_load_pending_commands) {
     v.write_reg(0x034, Gpu::fixed18(0.5f));
     v.write_reg(0x038, Gpu::fixed18(0.5f));
     v.write32(0x800000, 0x07e007e0u);
-    v.write_reg(0x080, 0);
+    for (unsigned n = 0; n < 129; ++n) v.write_reg(0x080, 0);
     v.write32(0x800000, 0xf800f800u);
 
     // Save without a read, swap, or tick to make the preceding draws visible.
@@ -1665,14 +2010,14 @@ TEST(voodoo_parallel_save_and_load_pending_commands) {
     // Worker copies now differ from the saved red TMU and green framebuffer.
     // Queue another draw to exercise the load barrier as well.
     v.write32(0x800000, 0x001f001fu);
-    v.write_reg(0x080, 0);
+    for (unsigned n = 0; n < 129; ++n) v.write_reg(0x080, 0);
     CHECK_EQ(v.read32(0x800000), 0x001f001fu);
     source.load_state(snapshot);
     CHECK_EQ(v.frames(), 0u);
     CHECK_EQ(v.display_swap_generation(), live_swap_generation);
     CHECK_EQ(v.read32(0x800000), 0xf800f800u);
     CHECK_EQ(v.read32(0x400000u + 2 * (10 * 640 + 10)), 0x07e007e0u);
-    CHECK_EQ(v.triangles(), 1u);
+    CHECK_EQ(v.triangles(), 129u);
     CHECK(v.read_reg(0x15c) > 0);
     CHECK_EQ(v.raster_stats().worker_pixels, 0u);
     v.write_reg(0x080, 0); // The restored texture must reach the workers.

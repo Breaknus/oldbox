@@ -63,7 +63,8 @@
         "CMAKE_BUILD_TYPE": "Release",
         "OLDBOX_WITH_SDL": "ON",
         "OLDBOX_FETCH_SDL": "OFF",
-        "OLDBOX_BUILD_TESTS": "ON"
+        "OLDBOX_BUILD_TESTS": "ON",
+        "OLDBOX_MACOS_FULL_LTO": "ON"
       }
     }
   ],
