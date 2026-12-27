@@ -4,6 +4,7 @@
 #include "pci.hpp"
 #include "s3_trio64.hpp"
 
+#include <cstdlib>
 #include <vector>
 
 using namespace oldbox;
@@ -1028,6 +1029,141 @@ TEST(s3_linear_modes_8_15_16_24_32) {
     CHECK_EQ(f.s3.read_vram8(a32), 0x56);
     CHECK_EQ(f.s3.read_vram8(a32 + 1), 0x34);
     CHECK_EQ(f.s3.read_vram8(a32 + 2), 0x12);
+}
+
+TEST(s3_high_color_vbe_scanout_and_timing) {
+    // The Trio64 option ROM programs these horizontal timings and pitches
+    // for VBE modes 110h/111h and 113h/114h respectively. The vertical totals
+    // and PLL frequencies are representative of the observed refresh rates.
+    struct Timing {
+        int width, height, htotal, vtotal;
+        u8 cr0, cr1, cr6, cr7, cr13, cr17, cr50, cr5d, sr12, sr13;
+    };
+    constexpr Timing timings[] = {
+        {640, 480, 199, 525, 0xC2, 0x9F, 0x0B, 0x3E, 0xA0, 0xAB, 0x50, 0x00, 0x20, 5},
+        {800, 600, 264, 628, 0x03, 0xC7, 0x72, 0x70, 0xC8, 0xA3, 0x92, 0x01, 0x0E, 43},
+    };
+    for (const auto& t : timings) {
+        for (int bpp : {15, 16}) {
+            Fix f;
+            f.linear_mode(bpp, t.cr1, t.height - 1, t.cr7);
+            f.crtc(0x00, t.cr0);
+            f.crtc(0x06, t.cr6);
+            f.crtc(0x09, 0x40);
+            f.crtc(0x13, t.cr13);
+            f.crtc(0x17, t.cr17);
+            f.crtc(0x18, 0xFF);
+            f.crtc(0x50, t.cr50);
+            f.crtc(0x5D, t.cr5d);
+            f.seq(0x08, 0x06);
+            f.seq(0x12, t.sr12);
+            f.seq(0x13, t.sr13);
+            f.w(0x3C2, 0x0F); // DCLK PLL
+
+            const double expected_hz = f.s3.dclk_hz() / (double(t.htotal) * 4.0 * t.vtotal);
+            CHECK(expected_hz > 59.0 && expected_hz < 61.0);
+            CHECK(std::abs(f.s3.refresh_hz() - expected_hz) < 0.001);
+            const double pacing_hz = std::getenv("OLDBOX_S3_CRTC_PACING") ? expected_hz : 60.0;
+            const u64 expected_cycles = u64(100.0e6 / pacing_hz);
+            CHECK_EQ(f.s3.frame_cycles(), expected_cycles);
+
+            // Each scanline uses CR13*8 bytes; the renderer must stop at its
+            // active display end instead of exposing the next row alongside it.
+            const int rows[] = {0, 1, t.height - 1, t.height};
+            const u16 native[] = {0x001F, u16(bpp == 15 ? 0x7C00 : 0xF800),
+                                  u16(bpp == 15 ? 0x03E0 : 0x07E0), 0x001F};
+            const u32 rgb[] = {0x0000FF, 0xFF0000, 0x00FF00};
+            const u32 pitch = u32(t.cr13) * 8;
+            for (int i = 0; i < 4; ++i) {
+                for (int x = 0; x < t.width; ++x) {
+                    const u32 addr = u32(rows[i]) * pitch + u32(x) * 2;
+                    f.s3.write_vram8(addr, u8(native[i]));
+                    f.s3.write_vram8(addr + 1, u8(native[i] >> 8));
+                }
+            }
+            const VideoFrame frame = f.s3.frame();
+            CHECK_EQ(f.s3.width(), t.width);
+            CHECK_EQ(frame.width, t.width);
+            CHECK_EQ(frame.height, t.height);
+            CHECK_EQ(frame.stride, t.width);
+            for (int i = 0; i < 3; ++i) {
+                if (rows[i] >= frame.height) continue;
+                const u32* row = frame.pixels + std::size_t(rows[i]) * frame.stride;
+                CHECK(std::all_of(row, row + frame.width, [&](u32 pixel) { return pixel == rgb[i]; }));
+            }
+
+            // Verify tick uses the same period as frame_cycles(), including
+            // when this test runs with register-derived CRTC pacing enabled.
+            const u64 before = f.s3.frames();
+            f.s3.tick(expected_cycles - 1);
+            CHECK_EQ(f.s3.frames(), before);
+            f.s3.tick(1);
+            CHECK_EQ(f.s3.frames(), before + 1);
+            CHECK_EQ(f.s3.frame().serial, before + 1);
+            f.s3.tick(2 * expected_cycles);
+            CHECK_EQ(f.s3.frames(), before + 3);
+        }
+    }
+}
+
+TEST(s3_high_color_timing_controls) {
+    Fix f;
+    f.linear_mode(16, 0x9F, 479, 0x3E);
+    f.crtc(0x00, 0xC2);
+    f.crtc(0x06, 0x0B);
+    f.crtc(0x50, 0x50);
+    const double high_color_hz = f.s3.dclk_hz() / (199.0 * 4 * 525);
+    CHECK_EQ(f.s3.width(), 640);
+    CHECK(std::abs(f.s3.refresh_hz() - high_color_hz) < 0.001);
+
+    // HCTR X2 independently doubles the horizontal timing and active width.
+    f.crtc(0x43, 0x80);
+    CHECK_EQ(f.s3.width(), 1280);
+    CHECK(std::abs(f.s3.refresh_hz() - high_color_hz / 2) < 0.001);
+    f.crtc(0x43, 0x00);
+
+    // An actual wide high-color mode can also use the ninth CRTC count bit.
+    f.crtc(0x00, 0x8B);
+    f.crtc(0x01, 0x3F);
+    f.crtc(0x5D, 0x03);
+    f.crtc(0x50, 0xD0); // graphics-engine width 1280, 2 bytes per pixel
+    f.crtc(0x13, 0x40);
+    f.crtc(0x51, 0x10); // pitch = 2560 bytes
+    CHECK_EQ(f.s3.width(), 1280);
+    CHECK(std::abs(f.s3.refresh_hz() - f.s3.dclk_hz() / (400.0 * 4 * 525)) < 0.001);
+    f.s3.write_vram8(2559, 0xF8);
+    f.s3.write_vram8(2560, 0x1F);
+    CHECK_EQ(f.s3.pixel(1279, 0), 0x00FF0000u);
+    CHECK_EQ(f.s3.pixel(0, 1), 0x000000FFu);
+
+    // Deliberately allow overlapping rows: pitch does not limit active width.
+    f.crtc(0x13, 0xA0);
+    f.crtc(0x51, 0x00);
+    f.s3.write_vram8(1280, 0x1F);
+    CHECK_EQ(f.s3.width(), 1280);
+    CHECK_EQ(f.s3.pixel(640, 0), 0x000000FFu);
+    CHECK_EQ(f.s3.pixel(0, 1), 0x000000FFu);
+
+    // CR67 alone is insufficient. Preserve the pre-existing interpretation
+    // of a synthetic 16-bit DAC mode whose CR50 specifies one-byte pixels.
+    f.crtc(0x00, 0xC2);
+    f.crtc(0x01, 0x9F);
+    f.crtc(0x5D, 0x00);
+    f.crtc(0x50, 0x40);
+    CHECK_EQ(f.s3.width(), 1280);
+    CHECK(std::abs(f.s3.refresh_hz() - high_color_hz / 2) < 0.001);
+
+    // Ordinary 8- and 32-bit enhanced modes retain eight dots per character.
+    f.crtc(0x00, 0x5F);
+    f.crtc(0x01, 0x4F);
+    const double normal_hz = f.s3.dclk_hz() / (100.0 * 8 * 525);
+    f.crtc(0x67, 0x00);
+    CHECK_EQ(f.s3.width(), 640);
+    CHECK(std::abs(f.s3.refresh_hz() - normal_hz) < 0.001);
+    f.crtc(0x50, 0x70);
+    f.crtc(0x67, 0xD0);
+    CHECK_EQ(f.s3.width(), 640);
+    CHECK(std::abs(f.s3.refresh_hz() - normal_hz) < 0.001);
 }
 
 TEST(s3_crtc_timing_derivation) {

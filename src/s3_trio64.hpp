@@ -285,6 +285,9 @@ private:
 
     // ---- clocks / timing / interrupts ----
     void update_clock() const;
+    [[nodiscard]] bool high_color_character_clock() const;
+    [[nodiscard]] double crtc_refresh_hz() const;
+    void update_frame_period() const;
     [[nodiscard]] u32 h_total_chars() const;
     [[nodiscard]] u32 v_total_lines() const;
     [[nodiscard]] bool raster_display_active() const;

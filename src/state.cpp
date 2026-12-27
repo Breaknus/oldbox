@@ -111,11 +111,11 @@ public:
         w.pod<u8>(0);
     }
 
-    static void load(Machine& m, StateReader& r) {
+    static void load(Machine& m, StateReader& r, u32 file_version) {
         const u32 ver = [&] { u32 v = 0; r.pod(v); return v; }();
         if (ver != 2 && ver != 3) throw Error("unsupported save-state section version");
-        load_machine(m, r);
-        load_cpu(m.cpu_, r);
+        load_machine_and_cpu_registers(m, r, file_version);
+        load_cpu_context(m.cpu_, r);
         load_bus(m.bus_, r);
         if (m.flash_) load_flash(*m.flash_, r);
         load_pci_bus(m.pci_, r);
@@ -172,18 +172,45 @@ private:
         w.deque(m.type_codes_);
         w.pod(m.post_log_);
     }
-    static void load_machine(Machine& m, StateReader& r) {
-        r.pod(m.running_);
-        r.pod(m.frames_);
-        r.pod(m.irq_count_);
-        r.pod(m.last_frame_cycles_);
-        r.pod(m.start_cycles_);
-        r.pod(m.total_instructions_);
-        r.pod(m.port80_last_);
-        r.str(m.post_text_);
-        r.pod(m.next_type_cycle_);
-        r.deque(m.type_codes_);
-        r.pod(m.post_log_);
+    static void load_machine_and_cpu_registers(Machine& m, StateReader& r, u32 file_version) {
+        // The machine fields precede the CPU records on disk. Stage them all
+        // so either x87 validation error leaves the running guest untouched.
+        bool running = false;
+        u64 frames = 0, irq_count = 0, last_frame_cycles = 0;
+        u64 start_cycles = 0, total_instructions = 0, next_type_cycle = 0;
+        u32 port80_last = 0;
+        std::string post_text;
+        std::deque<u8> type_codes;
+        bool post_log = false;
+        r.pod(running);
+        r.pod(frames);
+        r.pod(irq_count);
+        r.pod(last_frame_cycles);
+        r.pod(start_cycles);
+        r.pod(total_instructions);
+        r.pod(port80_last);
+        r.str(post_text);
+        r.pod(next_type_cycle);
+        r.deque(type_codes);
+        r.pod(post_log);
+
+        CpuState state{}, smm_saved{};
+        load_cpu_registers(state, r, file_version);
+        load_cpu_registers(smm_saved, r, file_version);
+
+        m.running_ = running;
+        m.frames_ = frames;
+        m.irq_count_ = irq_count;
+        m.last_frame_cycles_ = last_frame_cycles;
+        m.start_cycles_ = start_cycles;
+        m.total_instructions_ = total_instructions;
+        m.port80_last_ = port80_last;
+        m.post_text_ = std::move(post_text);
+        m.next_type_cycle_ = next_type_cycle;
+        m.type_codes_ = std::move(type_codes);
+        m.post_log_ = post_log;
+        std::memcpy(&m.cpu_.state_, &state, sizeof state);
+        std::memcpy(&m.cpu_.smm_saved_, &smm_saved, sizeof smm_saved);
     }
 
     static void save_cpu(const Cpu& c, StateWriter& w) {
@@ -212,9 +239,33 @@ private:
         if (c.seg_override_) w.pod(u8(*c.seg_override_));
     }
 
-    static void load_cpu(Cpu& c, StateReader& r) {
-        r.pod(c.state_);
-        r.pod(c.smm_saved_);
+    static void load_cpu_registers(CpuState& state, StateReader& r, u32 file_version) {
+        if (file_version == state_legacy_cpu_version) {
+            // v8 wrote the entire same-host CpuState object. Only the eight
+            // FpuReg layouts changed; read their old values separately so
+            // padding bytes cannot become valid exact register payloads.
+            struct LegacyFpuReg { long double value; bool empty; };
+            static_assert(std::is_standard_layout_v<CpuState>);
+            static_assert(alignof(LegacyFpuReg) == alignof(FpuReg));
+            static_assert(offsetof(CpuState, mmx) == offsetof(CpuState, fpu) + sizeof(FpuReg) * 8);
+            static_assert(((sizeof(FpuReg) - sizeof(LegacyFpuReg)) * 8) % alignof(CpuState) == 0);
+            r.bytes(&state, offsetof(CpuState, fpu));
+            for (auto& reg : state.fpu) {
+                LegacyFpuReg legacy{};
+                r.pod(legacy);
+                reg = {legacy.value, legacy.empty};
+            }
+            r.bytes(reinterpret_cast<u8*>(&state) + offsetof(CpuState, mmx),
+                    sizeof(CpuState) - offsetof(CpuState, mmx));
+        } else {
+            r.pod(state);
+        }
+        if (state.fpu_top < 0 || state.fpu_top > 7) throw Error("invalid save-state x87 stack pointer");
+        for (const auto& reg : state.fpu)
+            if (reg.ext80_valid > 1) throw Error("invalid save-state x87 payload marker");
+    }
+
+    static void load_cpu_context(Cpu& c, StateReader& r) {
         r.pod(c.smm_saved_ldt_base_); r.pod(c.smm_saved_ldt_limit_);
         r.pod(c.smm_saved_tr_base_); r.pod(c.smm_saved_tr_limit_);
         r.pod(c.smm_saved_tr_selector_); r.pod(c.smm_saved_tr_32bit_);
@@ -886,7 +937,7 @@ private:
 public:
     // Used by save_machine_state()/load_machine_state().
     static void save_machine_all(const Machine& m, StateWriter& w) { save(m, w); }
-    static void load_machine_all(Machine& m, StateReader& r) { load(m, r); }
+    static void load_machine_all(Machine& m, StateReader& r, u32 file_version) { load(m, r, file_version); }
 };
 
 void save_machine_state(const Machine& machine, const std::string& path) {
@@ -912,7 +963,7 @@ void load_machine_state(Machine& machine, const std::string& path) {
     std::memcpy(&h, file.data(), sizeof h);
     if (std::memcmp(h.magic, state_magic, sizeof h.magic) != 0)
         throw Error("not an OldBox save state");
-    if (h.version != state_version)
+    if (h.version != state_version && h.version != state_legacy_cpu_version)
         throw Error(std::format("unsupported save-state version {}", h.version));
     if (h.header_size != sizeof(StateHeader))
         throw Error("unsupported save-state header size");
@@ -923,7 +974,7 @@ void load_machine_state(Machine& machine, const std::string& path) {
     if (h.config_hash != StateCodec::config_hash(machine))
         throw Error("save state was created for a different machine/media configuration");
     StateReader reader(payload);
-    StateCodec::load_machine_all(machine, reader);
+    StateCodec::load_machine_all(machine, reader, h.version);
     if (!reader.ok() || reader.remaining() != 0)
         throw Error("save state has trailing or truncated data");
     logf(LogLevel::info, "state", "loaded {} ({})", path, format_bytes(file.size()));
