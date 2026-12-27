@@ -54,6 +54,11 @@ void check_cpu(CpuHarness& native, CpuHarness& interpreted) {
                                       ? 10 : sizeof(long double);
         CHECK(std::memcmp(&a.fpu[i].value, &b.fpu[i].value, value_bytes) == 0);
         CHECK_EQ(a.fpu[i].empty, b.fpu[i].empty);
+        CHECK_EQ(a.fpu[i].ext80_valid, b.fpu[i].ext80_valid);
+        if (a.fpu[i].ext80_valid) {
+            CHECK_EQ(a.fpu[i].ext80_sign_exp, b.fpu[i].ext80_sign_exp);
+            CHECK_EQ(a.fpu[i].ext80_significand, b.fpu[i].ext80_significand);
+        }
     }
     CHECK(native.cpu.recent_pcs() == interpreted.cpu.recent_pcs());
     CHECK_EQ(native.cpu.recent_pc_pos(), interpreted.cpu.recent_pc_pos());
@@ -1085,5 +1090,36 @@ TEST(cpu_jit_unsupported_host_uses_interpreter) {
     CHECK(!h.cpu.try_jit_block(64));
     CHECK_EQ(h.r(0), 1u);
     CHECK_EQ(h.cpu.jit_stats().instructions, 0u);
+}
+#endif
+
+#if defined(OLDBOX_NATIVE_JIT)
+TEST(cpu_jit_x87_exact_i64_mixed_execution) {
+    constexpr u64 value = 0x6b926b926b926b92ull;
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        h->bus.write64(0x3000, value);
+        h->bytes({0xdf, 0x2d}); h->emit32(0x3000); // interpreted FILD
+        h->bytes({0xd9, 0xc0, 0xd9, 0xe0, 0xd9, 0xc9, 0xd9, 0xe1, 0xdd, 0xd1});
+        // FLD ST0; FCHS; FXCH ST1; FABS; FST ST1
+        h->bytes({0xdf, 0x3d}); h->emit32(0x3010); // interpreted FISTP
+        h->bytes({0xd8, 0xe0, 0x90}); // native FSUB ST0,ST0; NOP
+        h->bytes({0xdf, 0x3d}); h->emit32(0x3020); // FISTP arithmetic result
+        h->cpu.step();
+    }
+    CHECK(!native.cpu.try_jit_block(native.state().cycles + 128));
+    check_native_steps(native, interp, 5);
+    CHECK_EQ(native.cpu.jit_stats().x87, 5u);
+    for (auto* h : {&native, &interp}) h->cpu.step();
+    CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+    check_native_steps(native, interp, 2);
+    for (auto* h : {&native, &interp}) {
+        h->cpu.step();
+        CHECK_EQ(h->bus.read64(0x3010), value);
+        CHECK_EQ(h->bus.read64(0x3020), 0u);
+        CHECK_EQ(h->state().fpu_tag, 0xffffu);
+    }
+    check_cpu(native, interp);
 }
 #endif

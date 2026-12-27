@@ -67,6 +67,22 @@ struct VoodooStateFiles {
     }
 };
 
+void rewrite_state(const std::string& path, std::vector<u8>& bytes, u32 version) {
+    StateHeader header;
+    std::memcpy(&header, bytes.data(), sizeof header);
+    u32 crc = 0xffffffffu;
+    for (const u8 byte : std::span(bytes).subspan(header.header_size)) {
+        crc ^= byte;
+        for (unsigned bit = 0; bit < 8; ++bit)
+            crc = (crc & 1u) ? (crc >> 1) ^ 0xedb88320u : crc >> 1;
+    }
+    header.payload_crc = crc ^ 0xffffffffu;
+    header.version = version;
+    header.payload_size = bytes.size() - header.header_size;
+    std::memcpy(bytes.data(), &header, sizeof header);
+    write_file(path, bytes);
+}
+
 void save_legacy_voodoo_mode(Machine& machine, const std::string& path, u32 tile_count) {
     auto& v = *machine.voodoo();
     v.write_reg(0x208, 0x00190026u);
@@ -82,17 +98,7 @@ void save_legacy_voodoo_mode(Machine& machine, const std::string& path, u32 tile
     const u32 init1 = regs[3] | (tile_count << 4);
     std::memcpy(&position[3 * sizeof(u32)], &init1, sizeof init1);
 
-    StateHeader header;
-    std::memcpy(&header, bytes.data(), sizeof header);
-    u32 crc = 0xffffffffu;
-    for (const u8 byte : std::span(bytes).subspan(header.header_size)) {
-        crc ^= byte;
-        for (unsigned bit = 0; bit < 8; ++bit)
-            crc = (crc & 1u) ? (crc >> 1) ^ 0xedb88320u : crc >> 1;
-    }
-    header.payload_crc = crc ^ 0xffffffffu;
-    std::memcpy(bytes.data(), &header, sizeof header);
-    write_file(path, bytes);
+    rewrite_state(path, bytes, state_version);
 }
 
 bool same_cpu(const CpuState& a, const CpuState& b) {
@@ -398,4 +404,136 @@ TEST(state_voodoo_keeps_legacy_pitch_when_depth_plane_is_partial) {
     v.write_reg(0x218, (192u << 11) | 2u); // Unrelated bits may change.
     CHECK_EQ(v.frame().width, 767);
     CHECK_EQ(v.read16(last_depth), 0x4321u);
+}
+
+namespace {
+struct X87StateFiles {
+    const std::filesystem::path dir = std::filesystem::path("temp") /
+        std::format("x87-state-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::string bios = (dir / "bios.bin").string();
+    const std::string snapshot = (dir / "state.obx").string();
+
+    X87StateFiles() {
+        std::filesystem::create_directories(dir);
+        write_file(bios, std::vector<u8>(0x10000, 0xff));
+    }
+    ~X87StateFiles() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+    SystemConfig config() const {
+        auto cfg = base_config(bios);
+        cfg.memory.size_mb = 16;
+        return cfg;
+    }
+};
+
+void load_i64_on_machine(Machine& machine, u64 value) {
+    auto& cpu = machine.cpu();
+    auto& s = cpu.state();
+    s.seg[unsigned(SegReg::cs)].base = 0;
+    s.seg[unsigned(SegReg::cs)].selector = 0;
+    s.eip = 0x1000;
+    machine.bus().write64(0x3000, value);
+    constexpr u8 code[] = {0xdf, 0x2e, 0x00, 0x30, 0xdf, 0x3e, 0x10, 0x30}; // FILD; FISTP
+    for (u32 i = 0; i < sizeof code; ++i) machine.bus().write8(0x1000 + i, code[i]);
+    cpu.step();
+    CHECK_EQ(cpu.state().eip, 0x1004u);
+}
+
+void enter_smm_and_negate(Machine& machine) {
+    auto& cpu = machine.cpu();
+    constexpr u8 code[] = {0xd9, 0xe0, 0x0f, 0xaa}; // FCHS; RSM
+    for (u32 i = 0; i < sizeof code; ++i) machine.bus().write8(0x38000 + i, code[i]);
+    cpu.enter_smm();
+    cpu.step();
+    CHECK(cpu.in_smm());
+    CHECK_EQ(cpu.state().eip, 0x8002u);
+}
+
+// The old snapshots wrote the two CPU records as native structs. Generate a
+// same-ABI fixture with the historical FpuReg (value, empty) layout. Fill its
+// padding with nonzero bytes to exercise the migration's metadata reset.
+std::vector<u8> legacy_x87_cpu_records(std::span<const u8> records) {
+    struct LegacyFpuReg { long double value; bool empty; };
+    StateWriter writer;
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto cpu = records.subspan(i * sizeof(CpuState), sizeof(CpuState));
+        writer.bytes(cpu.data(), offsetof(CpuState, fpu));
+        for (unsigned j = 0; j < 8; ++j) {
+            std::array<u8, sizeof(LegacyFpuReg)> old_reg;
+            old_reg.fill(0xa5);
+            const auto reg = cpu.subspan(offsetof(CpuState, fpu) + j * sizeof(FpuReg), sizeof(FpuReg));
+            std::memcpy(old_reg.data() + offsetof(LegacyFpuReg, value), reg.data() + offsetof(FpuReg, value), sizeof(long double));
+            std::memcpy(old_reg.data() + offsetof(LegacyFpuReg, empty), reg.data() + offsetof(FpuReg, empty), sizeof(bool));
+            writer.bytes(old_reg.data(), old_reg.size());
+        }
+        writer.bytes(cpu.data() + offsetof(CpuState, mmx), sizeof(CpuState) - offsetof(CpuState, mmx));
+    }
+    return std::move(writer.data());
+}
+} // namespace
+
+TEST(state_exact_i64_x87_roundtrip) {
+    const X87StateFiles files;
+    constexpr u64 value = 0x6b926b926b926b92ull;
+    const auto cfg = files.config();
+    for (bool smm : {false, true}) {
+        Machine source(cfg);
+        load_i64_on_machine(source, value);
+        if (smm) enter_smm_and_negate(source);
+        source.save_state(files.snapshot);
+        Machine target(cfg);
+        target.load_state(files.snapshot);
+        CHECK_EQ(target.cpu().in_smm(), smm);
+        if (smm) {
+            target.cpu().step(); // RSM preserves the active x87 registers
+            CHECK(!target.cpu().in_smm());
+        }
+        target.cpu().step();
+        CHECK_EQ(target.bus().read64(0x3010), smm ? 0ull - value : value);
+        CHECK_EQ(target.cpu().state().fpu_tag, 0xffffu);
+    }
+}
+
+TEST(state_exact_i64_x87_loads_v8_and_rejects_invalid_metadata) {
+    const X87StateFiles files;
+    const auto cfg = files.config();
+    Machine source(cfg);
+    constexpr u64 value = 12345; // Exactly representable in the v8 host value.
+    load_i64_on_machine(source, value);
+    source.cpu().state().gpr[0] = 0x12345678;
+    enter_smm_and_negate(source);
+    source.cpu().state().gpr[0] = 0xfedcba98;
+    source.save_state(files.snapshot);
+    const auto current = read_file(files.snapshot);
+    const auto* cpu_bytes = reinterpret_cast<const u8*>(&source.cpu().state());
+    auto position = std::search(current.begin(), current.end(), cpu_bytes, cpu_bytes + sizeof(CpuState));
+    CHECK(position != current.end());
+    if (position == current.end()) return;
+    const auto cpu_offset = std::size_t(position - current.begin());
+    constexpr auto records_size = 2 * sizeof(CpuState);
+    for (unsigned record : {0u, 1u}) {
+        auto invalid = current;
+        invalid[cpu_offset + record * sizeof(CpuState) + offsetof(CpuState, fpu) + offsetof(FpuReg, ext80_valid)] = 2;
+        rewrite_state(files.snapshot, invalid, state_version);
+        Machine target(cfg);
+        bool rejected = false;
+        try { target.load_state(files.snapshot); }
+        catch (const Error&) { rejected = true; }
+        CHECK(rejected);
+    }
+    auto legacy = current;
+    const auto old_regs = legacy_x87_cpu_records(std::span(current).subspan(cpu_offset, records_size));
+    legacy.erase(legacy.begin() + cpu_offset, legacy.begin() + cpu_offset + records_size);
+    legacy.insert(legacy.begin() + cpu_offset, old_regs.begin(), old_regs.end());
+    rewrite_state(files.snapshot, legacy, state_legacy_cpu_version);
+    Machine target(cfg);
+    target.load_state(files.snapshot);
+    CHECK(target.cpu().in_smm());
+    CHECK_EQ(target.cpu().state().gpr[0], 0xfedcba98u);
+    for (const auto& reg : target.cpu().state().fpu) CHECK_EQ(reg.ext80_valid, 0u);
+    target.cpu().step(); // RSM restores saved integer state, preserves FPU.
+    CHECK(!target.cpu().in_smm());
+    CHECK_EQ(target.cpu().state().gpr[0], 0x12345678u);
+    target.cpu().step();
+    CHECK_EQ(target.bus().read64(0x3010), 0ull - value);
+    CHECK_EQ(target.cpu().state().fpu_tag, 0xffffu);
 }
