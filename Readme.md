@@ -468,6 +468,10 @@ ATAPI-устройством и отвечает `NOT READY / 3Ah`, пока л�
   байт в 3C9h без единого 3C8h — попадает ровно в entries 000h–0FFh; см.
   [specs/s3-trio-implementation.md](specs/s3-trio-implementation.md)),
   S3 unlock, packed MMIO 2D engine (fill/blit/line).
+  В enhanced-режимах 15/16 bpp активная ширина и горизонтальный период
+  рассчитываются по четырём пикселям на character clock при согласованных
+  CR50/CR67 (#34). Регрессионные тесты VBE 640×480 и 800×600 проверяют
+  правильные границы и содержимое соседних строк.
 - Voodoo SST-1: PCI 121a:0001, 16 MiB BAR, регистровый файл, triangle setup,
   edge walking, Z/alpha/chroma/fog/stipple, перспективно-корректные текстуры,
   mip/bilinear, LFB и swapbuffer. FBI преобразует float-вершины в 12.4.
