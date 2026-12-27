@@ -1,13 +1,22 @@
 #pragma once
 #include "common.hpp"
+#include <algorithm>
 
 namespace oldbox {
 
 constexpr u64 sdl_frame_ns = 1'000'000'000ull / 60ull;
+constexpr u64 sdl_max_recoverable_lag_ns = 1'000'000'000ull;
+
+struct SdlFramePacing {
+    u64 next_frame = 0;
+    u64 carried_lag = 0; // Outstanding lag at the end of the previous iteration.
+};
 
 struct SdlGuestBatch {
     int frames_run = 0;
     int deferred_frames = 0;
+    u64 lag_before_render = 0;
+    bool paused = false;
 };
 
 enum class SdlGuestStep { S3, Voodoo, VoodooSwap };
@@ -16,10 +25,11 @@ enum class SdlGuestStep { S3, Voodoo, VoodooSwap };
 // the audio for that frame and reports the active video output after the step.
 template <typename ServiceEvents, typename Running, typename Paused,
           typename Step, typename Clock>
-SdlGuestBatch run_sdl_guest_frames(u64& next_frame, ServiceEvents service_events,
+SdlGuestBatch run_sdl_guest_frames(SdlFramePacing& pacing, ServiceEvents service_events,
                                    Running running, Paused paused, Step step, Clock clock) {
     constexpr int max_frames = 3;
     constexpr int max_s3_frames = 2;
+    auto& next_frame = pacing.next_frame;
     SdlGuestBatch batch;
     for (;;) {
         // Poll before the first frame and before each due catch-up frame.
@@ -28,6 +38,8 @@ SdlGuestBatch run_sdl_guest_frames(u64& next_frame, ServiceEvents service_events
         if (paused()) {
             // Paused time must not become guest-time backlog on resume.
             next_frame = clock();
+            pacing.carried_lag = 0;
+            batch.paused = true;
             return batch;
         }
         const auto display = step();
@@ -42,22 +54,49 @@ SdlGuestBatch run_sdl_guest_frames(u64& next_frame, ServiceEvents service_events
         if (!present_now && batch.frames_run < max_frames && now >= next_frame) continue;
 
         // A long stall (debugger, window drag) must not become a burst of
-        // hundreds of fast-forwarded frames.
-        if (now > next_frame + 500'000'000ull) {
+        // catch-up frames. Compare new lag with the debt already carried in
+        // from earlier iterations, so gradual overload can still recover.
+        const u64 lag = now > next_frame ? now - next_frame : 0;
+        if (lag > pacing.carried_lag + 500'000'000ull) {
             next_frame = now;
-        } else if (present_now && now >= next_frame) {
-            batch.deferred_frames = max_frames - batch.frames_run;
+            pacing.carried_lag = 0;
+        } else {
+            batch.lag_before_render = lag;
+            if (present_now && now >= next_frame) {
+                batch.deferred_frames = max_frames - batch.frames_run;
+            }
         }
         return batch;
     }
 }
 
-inline u64 pace_sdl_frame(u64& next_frame, u64 now, int deferred_frames) {
-    if (next_frame > now) return next_frame - now;
+inline u64 pace_sdl_frame(SdlFramePacing& pacing, u64 now, const SdlGuestBatch& batch) {
+    auto& next_frame = pacing.next_frame;
+    if (batch.paused) {
+        next_frame = now;
+        pacing.carried_lag = 0;
+        return 0;
+    }
+    if (next_frame > now) {
+        pacing.carried_lag = 0;
+        return next_frame - now;
+    }
     // An early presentation leaves the deadline behind by the unused steps
-    // in the catch-up batch. Allow for those steps before discarding lag.
-    const u64 lag_limit = 100'000'000ull + sdl_frame_ns * static_cast<u64>(deferred_frames);
-    if (now - next_frame > lag_limit) next_frame = now;
+    // in the catch-up batch. Allow for those steps before discarding sudden
+    // new lag. If the guest already recovered some debt, a long render must
+    // still be able to trigger the single-stall limit.
+    const u64 prior_lag = std::min(pacing.carried_lag, batch.lag_before_render);
+    const u64 lag_limit = 100'000'000ull + sdl_frame_ns * static_cast<u64>(batch.deferred_frames);
+    const u64 lag = now - next_frame;
+    if (lag > prior_lag + lag_limit) {
+        next_frame = now;
+        pacing.carried_lag = 0;
+    } else {
+        // Bound recovery to about 60 overdue steps during sustained overload,
+        // dropping only the excess instead of repeatedly discarding all debt.
+        pacing.carried_lag = std::min(lag, sdl_max_recoverable_lag_ns);
+        next_frame = now - pacing.carried_lag;
+    }
     return 0;
 }
 

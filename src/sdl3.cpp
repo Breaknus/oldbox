@@ -801,7 +801,7 @@ int run_sdl_frontend(Machine& machine) {
         while (running() && SDL_PollEvent(&e)) handle_event(st, machine, e);
         if (use_stdin_console && running()) drain_stdin(st, *feed);
     };
-    u64 next_frame = SDL_GetTicksNS();
+    SdlFramePacing pacing{SDL_GetTicksNS()};
     u64 title_timer = 0;
     while (running()) {
         // One profiler frame = one iteration of the frontend loop, so the
@@ -810,7 +810,7 @@ int run_sdl_frontend(Machine& machine) {
         const u64 cycles_before = machine.cpu().state().cycles;
         const u64 instr_before = machine.cpu().instruction_count();
         perf().begin_frame();
-        const auto batch = run_sdl_guest_frames(next_frame, service_events, running,
+        const auto batch = run_sdl_guest_frames(pacing, service_events, running,
             [&] { return console.paused(); },
             [&] {
                 const auto* voodoo = machine.voodoo();
@@ -849,7 +849,7 @@ int run_sdl_frontend(Machine& machine) {
             }
             const u64 now = SDL_GetTicksNS();
             PerfScope scope(PerfNode::Idle);
-            if (const u64 delay = pace_sdl_frame(next_frame, now, batch.deferred_frames))
+            if (const u64 delay = pace_sdl_frame(pacing, now, batch))
                 SDL_DelayNS(delay);
         }
         if (batch.frames_run > 0) {
