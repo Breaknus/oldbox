@@ -8,6 +8,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(OLDBOX_WITH_SDL "Build the SDL3 frontend" ON)
 option(OLDBOX_BUILD_TESTS "Build unit and integration tests" ON)
+option(OLDBOX_VOODOO_SCALAR "Use scalar Voodoo texture filtering for reference comparisons" OFF)
 option(OLDBOX_FETCH_SDL "Fetch SDL3 when no system package is found" ON)
 option(OLDBOX_MACOS_FULL_LTO "Enable full link-time optimization for supported macOS Release builds" OFF)
 
@@ -83,6 +84,9 @@ target_include_directories(oldbox_core SYSTEM PRIVATE
 target_link_libraries(oldbox_core PRIVATE Threads::Threads)
 target_compile_definitions(oldbox_core PUBLIC OLDBOX_VERSION="${PROJECT_VERSION}")
 oldbox_warnings(oldbox_core)
+if(OLDBOX_VOODOO_SCALAR)
+    set_source_files_properties(src/voodoo.cpp PROPERTIES COMPILE_DEFINITIONS OLDBOX_VOODOO_SCALAR=1)
+endif()
 
 if(OLDBOX_WITH_SDL)
     if(OLDBOX_FETCH_SDL)

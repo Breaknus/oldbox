@@ -2,6 +2,7 @@
 
 #include "machine.hpp"
 #include "voodoo.hpp"
+#include "voodoo_texture_filter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1159,23 +1160,29 @@ TEST(voodoo_texture_bilinear_tracks_layout_texels_and_palette_between_triangles)
 }
 
 TEST(voodoo_texture_bilinear_palette_blends_four_taps_and_reads_palette_updates) {
-    Gpu g;
-    setup_texture(g, (5u << 8) | (1u << 2));
-    g.voodoo.write32(0x800000, 0x0504);
-    g.voodoo.write32(0x800200, 0x0706);
-    g.voodoo.write_reg(0x334, 0x82ff0000u); // Index 4: red.
-    g.voodoo.write_reg(0x338, 0x8200ff00u); // Index 5: green.
-    g.voodoo.write_reg(0x334, 0x830000ffu); // Index 6: blue.
-    g.voodoo.write_reg(0x338, 0x83ffffffu); // Index 7: white.
-    g.set_st(0.75f, 1.25f); // Tap weights 3/16, 1/16, 9/16, and 3/16.
-    textured_triangle(g);
-    g.swap();
-    CHECK_EQ(g.pixel(5, 5), 0x006341bdu); // (96, 64, 191) before RGB565 writeback.
+    for (const u32 memory_mb : {3u, 4u}) {
+        Gpu g(Voodoo::TextureLodLayout::Sst1, memory_mb);
+        setup_texture(g, (5u << 8) | (1u << 2));
+        // The second row wraps across the end of texture RAM.
+        g.voodoo.write_reg(0x30c, u32((g.voodoo.texture_memory().size() - 8) / 8));
+        g.voodoo.write_reg(0x104, (1u << 27) | 5u); // Texture RGB and alpha.
+        g.voodoo.write_reg(0x10c, 0xff000005u); // Palette texels remain opaque.
+        g.voodoo.write32(0x800000, 0x0504);
+        g.voodoo.write32(0x800200, 0x0706);
+        g.voodoo.write_reg(0x334, 0x82ff0000u); // Index 4: red.
+        g.voodoo.write_reg(0x338, 0x8200ff00u); // Index 5: green.
+        g.voodoo.write_reg(0x334, 0x830000ffu); // Index 6: blue.
+        g.voodoo.write_reg(0x338, 0x83ffffffu); // Index 7: white.
+        g.set_st(0.75f, 1.25f); // Tap weights 3/16, 1/16, 9/16, and 3/16.
+        textured_triangle(g);
+        g.swap();
+        CHECK_EQ(g.pixel(5, 5), 0x006341bdu); // (96, 64, 191) before RGB565 writeback.
 
-    g.voodoo.write_reg(0x338, 0x83000000u); // Change the fourth tap to black.
-    textured_triangle(g);
-    g.swap();
-    CHECK_EQ(g.pixel(5, 5), 0x0031108cu);
+        g.voodoo.write_reg(0x338, 0x83000000u); // Change the fourth tap to black.
+        textured_triangle(g);
+        g.swap();
+        CHECK_EQ(g.pixel(5, 5), 0x0031108cu);
+    }
 }
 
 TEST(voodoo_texture_bilinear_wraps_coordinates_and_texture_memory) {
@@ -1183,6 +1190,8 @@ TEST(voodoo_texture_bilinear_wraps_coordinates_and_texture_memory) {
     for (const u32 memory_mb : {3u, 4u}) {
         Gpu g(Voodoo::TextureLodLayout::Sst1, memory_mb);
         setup_texture(g, bilinear_565);
+        g.voodoo.write_reg(0x104, (1u << 27) | 5u); // Texture RGB and alpha.
+        g.voodoo.write_reg(0x10c, 0xff000005u); // RGB565 texels remain opaque.
         const auto memory = g.voodoo.texture_memory();
         const std::size_t base = memory.size() - 8;
         g.voodoo.write_reg(0x30c, u32(base / 8));
@@ -1205,6 +1214,72 @@ TEST(voodoo_texture_bilinear_wraps_coordinates_and_texture_memory) {
         CHECK_EQ(g.pixel(5, 5), 0x00bdffbdu);
     }
 }
+
+#if defined(OLDBOX_VOODOO_NEON) || defined(OLDBOX_VOODOO_SSE2)
+TEST(voodoo_texture_simd_matches_scalar_channels) {
+    using namespace voodoo_texture_filter;
+    const auto reference = [](const std::array<u32, 4>& taps, float fu, float fv) {
+        u32 bgra = 0;
+        for (unsigned shift : {0u, 8u, 16u, 24u}) {
+            bgra |= u32(bilinear_scalar_channel(u8(taps[0] >> shift), u8(taps[1] >> shift),
+                                                u8(taps[2] >> shift), u8(taps[3] >> shift),
+                                                fu, fv)) << shift;
+        }
+        return bgra;
+    };
+    const auto rgb565 = [](u16 v) {
+        const u32 r = v >> 11, g = (v >> 5) & 63u, b = v & 31u;
+        return (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) |
+               ((b << 3) | (b >> 2)); // The sampler supplies opaque alpha.
+    };
+    const auto argb4444 = [](u16 v) {
+        const u32 a = v >> 12, r = (v >> 8) & 15u, g = (v >> 4) & 15u, b = v & 15u;
+        return (a * 17u << 24) | (r * 17u << 16) | (g * 17u << 8) | (b * 17u);
+    };
+    const auto check_packed = [&](const std::array<u16, 4>& packed, float fu, float fv) {
+        std::array<u32, 4> rgb{}, argb{};
+        std::transform(packed.begin(), packed.end(), rgb.begin(), rgb565);
+        std::transform(packed.begin(), packed.end(), argb.begin(), argb4444);
+        CHECK_EQ(bilinear_bgra(expand_rgb565_taps(packed), fu, fv), reference(rgb, fu, fv));
+        CHECK_EQ(bilinear_bgra(expand_argb4444_taps(packed), fu, fv), reference(argb, fu, fv));
+    };
+
+    // Every packed texel, and every tap position. The corner phases select
+    // each decoded tap directly, so errors cannot be hidden by interpolation.
+    for (unsigned v = 0; v < 65536; v += 4) {
+        const std::array<u16, 4> packed{u16(v), u16(v + 1), u16(v + 2), u16(v + 3)};
+        check_packed(packed, 0.0f, 0.0f);
+        check_packed(packed, 1.0f, 0.0f);
+        check_packed(packed, 0.0f, 1.0f);
+        check_packed(packed, 1.0f, 1.0f);
+    }
+
+    // In particular, adding 0.5f before truncation gives an incorrect
+    // result at the float immediately below 0.5f.
+    const std::array<u32, 4> half_taps{0, 0x01010101u, 0, 0x01010101u};
+    for (float fu : {std::nextafter(0.5f, 0.0f), 0.5f, std::nextafter(0.5f, 1.0f)}) {
+        CHECK_EQ(bilinear_bgra(load_bgra_taps(half_taps), fu, 0.5f), reference(half_taps, fu, 0.5f));
+    }
+
+    // Repeatable fractional phases and independent BGRA channels, including
+    // palette entries, with enough combinations to exercise roundoff ties.
+    u32 state = 0xc12b79e5u;
+    const auto next = [&]() {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        return state;
+    };
+    for (unsigned n = 0; n < 65536; ++n) {
+        const std::array<u32, 4> palette{next(), next(), next(), next()};
+        const std::array<u16, 4> packed{u16(next()), u16(next()), u16(next()), u16(next())};
+        const float fu = float(next() & 0x3ffffu) / 262144.0f;
+        const float fv = float(next() & 0x3ffffu) / 262144.0f;
+        CHECK_EQ(bilinear_bgra(load_bgra_taps(palette), fu, fv), reference(palette, fu, fv));
+        check_packed(packed, fu, fv);
+    }
+}
+#endif
 
 TEST(voodoo_texture_bilinear_matches_reference_at_subtexel_rounding_boundaries) {
     const auto sample_red = [](u32 memory_mb, unsigned format) {
