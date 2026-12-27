@@ -448,6 +448,25 @@ private:
     std::unique_ptr<CpuJit, JitDeleter> jit_;
     CpuJitStats jit_stats_;
     bool jit_enabled_ = true;
+    // Shared physical stack mutations. The public helpers refresh the tag
+    // immediately; native x87 blocks refresh it after their retired prefix.
+    void fpu_push_without_tag(long double v) {
+        state_.fpu_top = (state_.fpu_top - 1) & 7;
+        fpu_set_st_without_tag(0, v);
+    }
+    long double fpu_pop_without_tag(bool& empty) {
+        auto& r = state_.fpu[state_.fpu_top];
+        empty = r.empty;
+        const long double v = r.value;
+        r.empty = true;
+        state_.fpu_top = (state_.fpu_top + 1) & 7;
+        return v;
+    }
+    void fpu_set_st_without_tag(int i, long double v) {
+        auto& r = state_.fpu[(state_.fpu_top + i) & 7];
+        r.value = v;
+        r.empty = false;
+    }
     using NativeX87 = bool (*)(Cpu*, u32 ip, u32 opcode, u8* ram) noexcept;
     static NativeX87 native_x87(u8 opcode, u8 modrm);
     template<u8 Opcode, u8 Kind, bool Memory>

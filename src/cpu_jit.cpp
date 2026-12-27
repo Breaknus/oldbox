@@ -653,6 +653,10 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
     Context ctx{&cpu, phys, block.length, ip + block.length};
     const unsigned retired = block.native(&ctx, &state);
     if (!retired) return false;
+    // No native instruction consumes the tag word. Refresh it only if an
+    // x87 instruction actually retired, including on a partial block exit.
+    const auto retired_x87 = block.fpu_counts[retired - 1];
+    if (retired_x87) cpu.fpu_update_tag();
     state.eip = retired == block.count ? ctx.next_eip : ip + block.offsets[retired];
     const u32 ring_cs = u32(cs.selector) << 16;
     for (unsigned i = 0; i < retired; ++i)
@@ -672,7 +676,7 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
     cpu.advance_tsc(2 * retired);
     ++cpu.jit_stats_.blocks;
     cpu.jit_stats_.instructions += retired;
-    cpu.jit_stats_.x87 += block.fpu_counts[retired - 1];
+    cpu.jit_stats_.x87 += retired_x87;
     return true;
 }
 
