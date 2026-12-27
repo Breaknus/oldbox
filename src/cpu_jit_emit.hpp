@@ -46,8 +46,9 @@ class Emitter : public CodeBuffer {
         return registers[unsigned(reg)];
     }
     void access(u32 read, Reg data, Reg base, u32 offset, unsigned width) {
-        const unsigned scale = width == 8 ? 3 : 2;
-        if ((width != 4 && width != 8) || (offset & (width - 1)) || (offset >> scale) >= 4096) {
+        const unsigned scale = width == 8 ? 3 : width == 4 ? 2 : 0;
+        if ((width != 1 && width != 4 && width != 8) ||
+            (offset & (width - 1)) || (offset >> scale) >= 4096) {
             valid = false;
             return;
         }
@@ -137,9 +138,9 @@ class Emitter : public CodeBuffer {
 #else
     static constexpr u8 stack_adjust = 8;
 #endif
-    void rex(bool wide, unsigned field, unsigned rm) {
+    void rex(bool wide, unsigned field, unsigned rm, bool force = false) {
         const u8 prefix = u8(0x40 | (wide ? 8 : 0) | ((field >> 3) << 2) | (rm >> 3));
-        if (prefix != 0x40) byte(prefix);
+        if (force || prefix != 0x40) byte(prefix);
     }
     void reg_op(u8 opcode, unsigned dst, unsigned src, bool wide = false) {
         rex(wide, src, dst);
@@ -147,10 +148,15 @@ class Emitter : public CodeBuffer {
         byte(u8(0xc0 | ((src & 7) << 3) | (dst & 7)));
     }
     void access(u8 opcode, Reg data, Reg base, u32 offset, unsigned width) {
-        if (width != 4 && width != 8) { valid = false; return; }
+        if (width != 1 && width != 4 && width != 8) { valid = false; return; }
         const unsigned r = host_reg(data), b = host_reg(base);
-        rex(width == 8, r, b);
-        byte(opcode);
+        // Byte stores need REX for the low bytes of host registers 4..7.
+        rex(width == 8, r, b, width == 1 && opcode == 0x89);
+        if (width == 1 && opcode == 0x8b) {
+            byte(0x0f); byte(0xb6); // MOVZX r32, byte [base+disp32]
+        } else {
+            byte(width == 1 ? 0x88 : opcode);
+        }
         byte(u8(0x80 | ((r & 7) << 3) | (b & 7))); // disp32
         if ((b & 7) == 4) byte(0x24); // R12 base requires a SIB (no index)
         word(offset);
