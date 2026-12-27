@@ -493,9 +493,10 @@ private:
     u64 decode_cache_hits_ = 0;
     static void decode_ram_modrm(const u8* code, DecodedInstruction& decoded);
     static DecodedInstruction decode_ram_instruction(const u8* code);
-    void execute_instruction();
+    enum class InstructionResult : u8 { completed, invalid_opcode };
+    [[nodiscard]] InstructionResult execute_instruction();
     void execute_decoded(const DecodedInstruction& entry);
-    void execute_opcode(u8 op);
+    [[nodiscard]] InstructionResult execute_opcode(u8 op);
     [[nodiscard]] bool lookup_fetch_address(u32 linear, u32& phys) const;
     template<u32 Size>
     [[nodiscard]] const u8* lookup_code_ram(u32 off, u32 limit) const;
@@ -598,7 +599,7 @@ private:
     void v86_redirect_interrupt(u8 vector);
     [[nodiscard]] bool v86_redirect_bit(u8 vector);
     bool vme_policy_fault_ = false;
-    void execute_one();
+    [[nodiscard]] InstructionResult execute_one();
     void execute_0f();
     void execute_grp1(u8 modrm_byte);
     void execute_grp2(u8 modrm_byte);
