@@ -138,6 +138,15 @@ void to_ext80(const FpuReg& r, u8* p) {
     p[9] = u8(r.ext80_sign_exp >> 8);
 }
 
+// The cached host value may round 2^63 - 0.5 to 2^63. For a preserved
+// finite normalized operand the biased exponent decides the range exactly.
+[[nodiscard]] bool single_trig_out_of_range(const FpuReg& r) {
+    const int exp = r.ext80_sign_exp & 0x7fff;
+    if (r.ext80_valid && exp != 0x7fff && (r.ext80_significand >> 63))
+        return exp >= 16383 + 63;
+    return std::fabs(r.value) >= 9223372036854775808.0L;
+}
+
 }
 
 void Cpu::execute_x87(u8 opcode) {
@@ -481,8 +490,13 @@ void Cpu::execute_x87(u8 opcode) {
                 }
                 break;
             }
-            case 0xfe: if (std::fabs(st0()) >= 9223372036854775808.0L) { fs |= 0x0400u; break; } fpu_set_st(0, std::sin(st0())); break;
-            case 0xff: if (std::fabs(st0()) >= 9223372036854775808.0L) { fs |= 0x0400u; break; } fpu_set_st(0, std::cos(st0())); break;
+            case 0xfe: case 0xff: { // FSIN / FCOS
+                const auto& r = fpu_st_register(0);
+                if (single_trig_out_of_range(r)) { fs |= 0x0400u; break; }
+                if (std::isfinite(r.value)) fs = u16(fs & ~0x0400u);
+                fpu_set_st(0, m.raw == 0xfe ? std::sin(r.value) : std::cos(r.value));
+                break;
+            }
             default: invalid(); break;
             }
         }

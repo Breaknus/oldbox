@@ -527,6 +527,113 @@ TEST(fpu_fsincos_fptan_and_fxtract) {
     CHECK(std::fabs(read_double(x, 0x3018) - 3.0) < 1e-12);
 }
 
+static void check_single_trig_range(u8 modrm) {
+    struct Operand {
+        u64 bits;
+        u16 exponent;
+        bool extended;
+        bool outside;
+    };
+    const Operand operands[] = {
+        {0x8000000000000000ull, 0x403e, true, true},  // 2^63
+        {0x8000000000000001ull, 0x403e, true, true},  // 2^63 + 1
+        {0xffffffffffffffffull, 0x403d, true, false}, // 2^63 - 0.5
+        {0, 0, true, false},                         // extended zero
+        {0x43e0000000000000ull, 0, false, true},      // binary64 2^63
+        {0x43e0000000000001ull, 0, false, true},      // above 2^63
+        {0x43dfffffffffffffull, 0, false, false},     // immediately below 2^63
+        {std::bit_cast<u64>(1.570796012878418), 0, false, false},
+        {0, 0, false, false},                        // binary64 zero
+    };
+    constexpr u64 neighbor_mantissa = 0xabcdef0123456789ull;
+    for (bool negative : {false, true}) {
+        for (const auto& operand : operands) {
+            CpuHarness h;
+            h.cpu.set_jit_enabled(false);
+            const u16 status = u16(0x4300u | (negative ? 0x0005u : 0u));
+            h.state().fpu_status = status;
+            h.state().fpu_invalid = negative;
+            h.state().fpu_control = 0x077f;
+            h.bus.write64(0x3000, neighbor_mantissa);
+            h.bus.write16(0x3008, 0x4001);
+            h.bytes({0xdb, 0x2d}); h.emit32(0x3000); // FLD m80real, preserved ST(1)
+            h.run(1);
+
+            if (!operand.outside) {
+                // C2 must be cleared even after a previous range rejection.
+                h.bus.write64(0x3010, 0x8000000000000000ull);
+                h.bus.write16(0x3018, 0x403e);
+                h.bytes({0xdb, 0x2d}); h.emit32(0x3010);
+                h.bytes({0xd9, modrm, 0xdd, 0xd8}); // FSIN/FCOS; FSTP ST0
+                h.run(3);
+                CHECK_EQ(h.state().fpu_status, u16(status | 0x0400));
+            }
+
+            const u64 bits = operand.bits | (!operand.extended && negative ? (u64(1) << 63) : 0);
+            const u16 se = u16(operand.exponent | (negative ? 0x8000 : 0));
+            h.bus.write64(0x3020, bits);
+            h.bus.write16(0x3028, se);
+            h.bytes({u8(operand.extended ? 0xdb : 0xdd), u8(operand.extended ? 0x2d : 0x05)});
+            h.emit32(0x3020); // FLD m80real or m64real
+            h.run(1);
+            const auto source = h.state().fpu[6];
+            h.bytes({0xd9, modrm, 0xdf, 0xe0}); // FSIN/FCOS; FNSTSW AX
+            h.run(2);
+
+            const u16 expected_status = u16(status | (operand.outside ? 0x0400 : 0));
+            CHECK_EQ(h.state().fpu_status, expected_status);
+            CHECK_EQ(h.r16(0), u16(expected_status | 0x3000));
+            CHECK_EQ(h.state().fpu_top, 6u);
+            CHECK_EQ(h.state().fpu_tag, 0x0fffu);
+            CHECK_EQ(h.state().fpu_control, 0x077fu);
+            CHECK_EQ(h.state().fpu_invalid, negative);
+            const auto& neighbor = h.state().fpu[7];
+            CHECK(!neighbor.empty);
+            CHECK_EQ(neighbor.ext80_valid, 1u);
+            CHECK_EQ(neighbor.ext80_sign_exp, 0x4001u);
+            CHECK_EQ(neighbor.ext80_significand, neighbor_mantissa);
+            const auto& result = h.state().fpu[6];
+            CHECK(!result.empty);
+            if (operand.outside) {
+                CHECK_EQ(result.value, source.value);
+                CHECK_EQ(result.ext80_valid, source.ext80_valid);
+                if (operand.extended) {
+                    h.bytes({0xdb, 0x3d}); h.emit32(0x3030); // FSTP m80real
+                    h.run(1);
+                    CHECK_EQ(h.bus.read64(0x3030), bits);
+                    CHECK_EQ(h.bus.read16(0x3038), se);
+                } else {
+                    h.bytes({0xdd, 0x1d}); h.emit32(0x3030); // FSTP m64real
+                    h.run(1);
+                    CHECK_EQ(h.bus.read64(0x3030), bits);
+                }
+            } else {
+                CHECK_EQ(result.ext80_valid, 0u);
+                CHECK(std::fabs(result.value) <= 1.0L);
+                // Near 2^63, range acceptance is exact but arithmetic may
+                // use a rounded host operand. Check small arguments separately.
+                if (std::fabs(source.value) < 2.0L) {
+                    const double x = double(source.value);
+                    const double expected = modrm == 0xfe ? std::sin(x) : std::cos(x);
+                    CHECK(std::fabs(result.value - expected) < 1e-12L);
+                    if (x == 0.0) {
+                        CHECK_EQ(result.value, modrm == 0xfe ? 0.0L : 1.0L);
+                        CHECK_EQ(std::signbit(result.value), modrm == 0xfe && negative);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(fpu_fsin_range_status) {
+    check_single_trig_range(0xfe);
+}
+
+TEST(fpu_fcos_range_status) {
+    check_single_trig_range(0xff);
+}
+
 TEST(fpu_fcmovnb_uses_eflags_cf) {
     CpuHarness h;
     h.emit(0xd9); h.emit(0xe8); // 1

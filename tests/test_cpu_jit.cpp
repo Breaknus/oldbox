@@ -1094,6 +1094,42 @@ TEST(cpu_jit_unsupported_host_uses_interpreter) {
 #endif
 
 #if defined(OLDBOX_NATIVE_JIT)
+TEST(cpu_jit_x87_single_trig_fallback) {
+    for (u8 modrm : {0xfe, 0xff}) {
+        CpuHarness native, interp;
+        interp.cpu.set_jit_enabled(false);
+        for (auto* h : {&native, &interp}) {
+            h->bus.write64(0x3000, 0x8000000000000000ull);
+            h->bus.write16(0x3008, 0x403e); // 2^63
+            h->bus.write64(0x3010, 0xffffffffffffffffull);
+            h->bus.write16(0x3018, 0x403d); // 2^63 - 0.5
+            for (u32 addr : {0x3000u, 0x3010u}) {
+                h->bytes({0xdb, 0x2d}); h->emit32(addr); // interpreted FLD m80real
+                h->bytes({0xd9, 0xe0, 0x90, 0xd9, modrm}); // native FCHS; NOP; fallback FSIN/FCOS
+                h->bytes({0xdf, 0xe0, 0xdd, 0xd8}); // FNSTSW AX; FSTP ST0
+            }
+        }
+        for (bool outside : {true, false}) {
+            for (auto* h : {&native, &interp}) h->cpu.step();
+            CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+            check_native_steps(native, interp, 2); // FCHS and NOP, exact operand intact
+            CHECK_EQ(native.state().fpu[7].ext80_sign_exp, outside ? 0xc03eu : 0xc03du);
+            CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+            CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+            for (auto* h : {&native, &interp}) {
+                h->cpu.step(); // FSIN/FCOS must execute in the interpreter
+                h->cpu.step(); // FNSTSW AX
+                CHECK_EQ(h->r16(0), outside ? 0x3c00u : 0x3800u);
+                CHECK_EQ(h->state().fpu[7].ext80_valid, outside ? 1u : 0u);
+                h->cpu.step(); // FSTP ST0
+            }
+            check_cpu(native, interp);
+        }
+        CHECK_EQ(native.cpu.jit_stats().x87, 2u);
+        CHECK_EQ(interp.cpu.jit_stats().x87, 0u);
+    }
+}
+
 TEST(cpu_jit_x87_exact_i64_mixed_execution) {
     constexpr u64 value = 0x6b926b926b926b92ull;
     CpuHarness native, interp;
