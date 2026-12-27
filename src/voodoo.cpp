@@ -703,6 +703,8 @@ void Voodoo::reset() {
     }
     output_.assign(std::size_t(width_) * std::size_t(height_), 0xff000000u);
 
+    ++scanout_revision_;
+
     // Sensible reset state.  The specification leaves several of these
     // registers undefined at reset; enabling RGB writes and a full-screen
     // clip rectangle makes the card immediately usable while the register
@@ -832,7 +834,7 @@ void Voodoo::tick(u64 cpu_cycles) {
     while (tick_acc_ >= cycles_per_frame) {
         tick_acc_ -= cycles_per_frame;
         if (output_enabled_) {
-            update_output();
+            update_output(true);
             ++frames_;
         }
     }
@@ -1077,7 +1079,10 @@ void Voodoo::write_reg_internal(u32 index, u32 value, bool force) {
     case reg_fbi_init0:
         set_reg(index, value);
         passthrough_ = (value & 1u) != 0;
-        if (passthrough_) output_enabled_ = false;
+        if (passthrough_ && output_enabled_) {
+            output_enabled_ = false;
+            ++scanout_revision_;
+        }
         return;
     case reg_fbi_init3:
         set_reg(index, value & ~fbi_strap_mask);
@@ -1216,6 +1221,7 @@ void Voodoo::write_geometry_reg(u32 index, u32 value) {
     width_ = width;
     height_ = dimensions.height;
     output_.assign(std::size_t(width_) * std::size_t(height_), 0xff000000u);
+    ++scanout_revision_;
     if (write_dimensions) {
         set_reg(reg_clip_lr, u32(width_));
         set_reg(reg_clip_y, u32(height_));
@@ -1264,6 +1270,7 @@ void Voodoo::restore_frame_geometry(int width, int height, std::vector<u32> outp
     width_ = width;
     height_ = height;
     output_ = std::move(output);
+    ++scanout_revision_;
 }
 
 u32 Voodoo::color_bytes() const {
@@ -2473,15 +2480,21 @@ void Voodoo::swap_buffers() {
     }
     update_output();
     ++frames_;
+    if (!passthrough_ && output_enabled_ && display_consumer_)
+        (*display_consumer_)(frame(), scanout_revision_);
 }
 
-void Voodoo::update_output() {
+void Voodoo::update_output(bool refresh) {
     flush_raster();
     // 565 framebuffer -> host XRGB surface.  It runs from tick() once per
     // frame and from the guest's swapbuffer command; both are Voodoo work.
     PerfScope scope(PerfNode::Voodoo);
     const std::size_t n = std::size_t(width_) * std::size_t(height_);
-    if (output_.size() != n) output_.assign(n, 0xff000000u);
+    const bool resized = output_.size() != n;
+    if (resized) output_.assign(n, 0xff000000u);
+    // A refresh of the same plane may contain direct front-buffer writes.
+    // Compare all pixels, including small changes that a sample could miss.
+    u32 delta = 0;
 
     // Plane spacing locates the start of the displayed buffer; its pixels
     // are contiguous even if the programmed spacing overlaps another plane.
@@ -2493,11 +2506,18 @@ void Voodoo::update_output() {
         for (std::size_t i = 0; i < available; ++i) {
             const u16 v = u16(src[i * 2]) | (u16(src[i * 2 + 1]) << 8);
             const Rgba8 c = expand_565(v);
-            dst[i] = 0xff000000u | pack_rgb(c.r, c.g, c.b);
+            const u32 pixel = 0xff000000u | pack_rgb(c.r, c.g, c.b);
+            if (refresh) delta |= dst[i] ^ pixel;
+            dst[i] = pixel;
         }
     }
     // Unbacked pixels (including any incomplete last word) read as zero.
+    if (refresh) {
+        for (std::size_t i = available; i < n; ++i)
+            delta |= output_[i] ^ 0xff000000u;
+    }
     std::fill(output_.begin() + available, output_.end(), 0xff000000u);
+    if (!refresh || resized || delta != 0) ++scanout_revision_;
 }
 
 VideoFrame Voodoo::frame() const {

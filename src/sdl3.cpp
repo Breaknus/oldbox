@@ -615,43 +615,35 @@ bool guest_frame_changed(SdlState& st, const VideoFrame& f) {
     return changed >= 8;
 }
 
-void render_frame(SdlState& st, Machine& machine) {
-    // display_frame() may compose an S3 frame on demand; that work carries its
-    // own S3 scope, so it stays outside the video-out scope below.
-    const VideoFrame f = machine.display_frame();
-    if (!f.valid()) {
-        {
-            PerfScope scope(PerfNode::VideoOut);
-            SDL_RenderClear(st.renderer);
-            if (st.perf_open) render_perf_panel(st);
-            if (st.ui.open) render_console(st);
-        }
-        {
-            PerfScope scope(PerfNode::Present);
-            SDL_RenderPresent(st.renderer);
-        }
-        return;
-    }
-    if (guest_frame_changed(st, f)) perf().add_guest_frame();
-    st.frame_w = f.width;
-    st.frame_h = f.height;
-    if (!st.texture || f.width != st.tex_w || f.height != st.tex_h) rebuild_texture(st, f.width, f.height);
-    if (!st.texture) return;
+bool render_frame(SdlState& st, const VideoFrame& f) {
     {
         PerfScope scope(PerfNode::VideoOut);
-        SDL_UpdateTexture(st.texture, nullptr, f.pixels, f.stride * 4);
-        SDL_SetRenderLogicalPresentation(st.renderer, f.width, f.height, SDL_LOGICAL_PRESENTATION_INTEGER_SCALE);
-        SDL_SetRenderDrawColor(st.renderer, 0, 0, 0, 255);
-        SDL_RenderClear(st.renderer);
-        SDL_RenderTexture(st.renderer, st.texture, nullptr, nullptr);
+        if (f.valid()) {
+            st.frame_w = f.width;
+            st.frame_h = f.height;
+            if (!st.texture || f.width != st.tex_w || f.height != st.tex_h)
+                rebuild_texture(st, f.width, f.height);
+            if (!st.texture || !SDL_UpdateTexture(st.texture, nullptr, f.pixels, f.stride * 4) ||
+                !SDL_SetRenderLogicalPresentation(st.renderer, f.width, f.height, SDL_LOGICAL_PRESENTATION_INTEGER_SCALE) ||
+                !SDL_SetRenderDrawColor(st.renderer, 0, 0, 0, 255) || !SDL_RenderClear(st.renderer) ||
+                !SDL_RenderTexture(st.renderer, st.texture, nullptr, nullptr)) return false;
+            perf().add_event(PerfNode::VideoOut, u64(u32(f.width)) * u64(u32(f.height)));
+        } else if (!SDL_RenderClear(st.renderer)) {
+            return false;
+        }
         if (st.perf_open) render_perf_panel(st);
         if (st.ui.open) render_console(st);
-        perf().add_event(PerfNode::VideoOut, u64(u32(f.width)) * u64(u32(f.height)));
     }
     {
         PerfScope scope(PerfNode::Present);
-        SDL_RenderPresent(st.renderer);
+        if (!SDL_RenderPresent(st.renderer)) return false;
     }
+    // Count changes only in images actually submitted successfully to SDL.
+    {
+        PerfScope scope(PerfNode::VideoOut);
+        if (guest_frame_changed(st, f)) perf().add_guest_frame();
+    }
+    return true;
 }
 
 void push_audio(SdlState& st, Machine& machine) {
@@ -803,7 +795,9 @@ int run_sdl_frontend(Machine& machine) {
     };
     u64 next_frame = SDL_GetTicksNS();
     u64 title_timer = 0;
+    SdlVoodooPresentation presentation;
     while (running()) {
+        presentation.begin_iteration();
         // One profiler frame = one iteration of the frontend loop, so the
         // panel sees emulation, audio, texture upload, present and sleep
         // exactly as they are interleaved in the host.
@@ -813,9 +807,14 @@ int run_sdl_frontend(Machine& machine) {
         const auto batch = run_sdl_guest_frames(next_frame, service_events, running,
             [&] { return console.paused(); },
             [&] {
-                const auto* voodoo = machine.voodoo();
+                auto* voodoo = machine.voodoo();
                 const u64 swap_before = voodoo ? voodoo->display_swap_generation() : 0;
-                machine.run_frame();
+                {
+                    Voodoo::ScopedDisplayConsumer consumer(voodoo, [&](const VideoFrame& f, u64 revision) {
+                        presentation.swap(revision, [&] { return render_frame(st, f); });
+                    });
+                    machine.run_frame();
+                }
                 push_audio(st, machine);
                 if (voodoo && machine.active_video() == voodoo) {
                     return voodoo->display_swap_generation() != swap_before
@@ -823,8 +822,15 @@ int run_sdl_frontend(Machine& machine) {
                 }
                 return SdlGuestStep::S3;
             }, SDL_GetTicksNS);
+        auto* voodoo = machine.voodoo();
+        const std::optional<u64> revision = voodoo && machine.active_video() == voodoo
+            ? std::optional{voodoo->scanout_revision()} : std::nullopt;
+        presentation.finish(revision, running(), [&] {
+            // S3 may compose its image on demand. Keep its own profiler scope
+            // outside the host video-out scope.
+            return render_frame(st, machine.display_frame());
+        });
         if (running()) {
-            render_frame(st, machine);
             title_timer += sdl_frame_ns;
             if (title_timer >= 500'000'000ull) {
                 title_timer = 0;
@@ -863,6 +869,11 @@ int run_sdl_frontend(Machine& machine) {
             perf().cancel_frame();
         }
     }
+    const auto& swaps = presentation.stats();
+    if (swaps.swaps != 0)
+        std::fprintf(stderr, "oldbox: Voodoo swaps %llu, presented %llu, dropped %llu, failed render attempts %llu\n",
+                     static_cast<unsigned long long>(swaps.swaps), static_cast<unsigned long long>(swaps.presented),
+                     static_cast<unsigned long long>(swaps.dropped), static_cast<unsigned long long>(swaps.failed_attempts));
     if (machine.config().perf) std::printf("%s", perf().report().c_str());
     // A diagnostic stop (--break, the --instr-log limit) ends the run here;
     // the in-memory logs are written exactly as the headless path writes them.

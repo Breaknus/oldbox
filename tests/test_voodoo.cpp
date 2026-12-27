@@ -1,6 +1,7 @@
 #include "tests/test.hpp"
 
 #include "machine.hpp"
+#include "sdl_frame_loop.hpp"
 #include "voodoo.hpp"
 #include "voodoo_texture_filter.hpp"
 
@@ -361,6 +362,162 @@ TEST(voodoo_display_swap_generation_tracks_visible_swaps) {
     v.write_reg(0x210, 0);
     v.write_reg(0x128, 0);
     CHECK_EQ(v.display_swap_generation(), initial_generation + 3);
+}
+
+TEST(voodoo_completed_frame_delivers_two_swaps_in_one_machine_step) {
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    struct Files {
+        fs::path directory;
+        ~Files() { std::error_code ec; fs::remove_all(directory, ec); }
+    } files{fs::path("temp") / std::format("voodoo-completed-frame-{}", stamp)};
+    fs::create_directories(files.directory);
+    const auto bios = (files.directory / "bios.bin").string();
+    write_file(bios, std::vector<u8>(0x10000, 0xff));
+    SystemConfig cfg;
+    cfg.firmware.bios_path = bios;
+    cfg.memory.size_mb = 16;
+    cfg.video.voodoo_memory_mb = 2;
+    cfg.audio.enabled = false;
+    cfg.cmos_image_enabled = false;
+    auto visible = std::make_unique<Machine>(cfg);
+    auto headless = std::make_unique<Machine>(cfg);
+    constexpr u32 base = 0xe0000000u;
+    {
+        Machine* m = visible.get();
+        Voodoo& v = *m->voodoo();
+        v.config_write32(0x10, base);
+        v.write_reg(0x210, 0);
+        v.write_reg(0x20c, (32u << 16) | 32u);
+        v.write_reg(0x110, 1u << 9); // RGB writes to the front plane.
+        v.write_reg(0x148, 0xff0000);
+        v.write_reg(0x124, 0);
+        v.write_reg(0x110, (1u << 9) | (1u << 14)); // Back plane.
+        v.write_reg(0x148, 0x00ff00);
+        v.write_reg(0x124, 0);
+        // Flat 32-bit guest code issues two MMIO swap commands before HLT.
+        auto& cpu = m->cpu().state();
+        cpu = CpuState{};
+        cpu.mode = CpuMode::protected_mode;
+        cpu.cr0 = 0x60000001;
+        for (auto& seg : cpu.seg) { seg.limit = 0xffffffffu; seg.flags = 0x40; }
+        cpu.seg[1].access = 0x9b;
+        cpu.eip = 0x1000;
+        const u8 code[]{0x31,0xc0, 0xa3,0x28,0x01,0x00,0xe0,
+                       0xa3,0x28,0x01,0x00,0xe0, 0xf4};
+        for (u32 i = 0; i < sizeof(code); ++i) m->bus().write8(0x1000 + i, code[i]);
+    }
+    // Start both runs from identical serialized guest state, independently of
+    // platform padding in device state and the initialization of host caches.
+    const auto initial_state = (files.directory / "initial.obx").string();
+    visible->save_state(initial_state);
+    visible->load_state(initial_state);
+    headless->load_state(initial_state);
+
+    SdlVoodooPresentation presentation;
+    presentation.begin_iteration();
+    std::vector<u32> shown;
+    const auto render = [&](const VideoFrame& f) {
+        CHECK_EQ(f.width, 32);
+        CHECK_EQ(f.height, 32);
+        CHECK(f.valid());
+        if (!f.valid()) return false;
+        const u32 pixel = f.pixels[0];
+        CHECK(std::all_of(f.pixels, f.pixels + 32 * 32, [&](u32 p) { return p == pixel; }));
+        shown.push_back(pixel);
+        return true;
+    };
+    Voodoo& v = *visible->voodoo();
+    {
+        Voodoo::ScopedDisplayConsumer consumer(&v, [&](const VideoFrame& f, u64 revision) {
+            CHECK(visible->active_video() == &v);
+            CHECK_EQ(f.serial, v.frames());
+            presentation.swap(revision, [&] { return render(f); });
+        });
+        visible->run_frame();
+    }
+    presentation.finish(v.scanout_revision(), true, [&] { return render(visible->display_frame()); });
+    CHECK((shown == std::vector<u32>{0xff00ff00u, 0xffff0000u}));
+    CHECK_EQ(presentation.stats().swaps, 2u);
+    CHECK_EQ(presentation.stats().presented, 2u);
+    CHECK_EQ(presentation.stats().dropped, 0u);
+
+    headless->run_frame();
+    CHECK_EQ(visible->cpu().state().cycles, headless->cpu().state().cycles);
+    CHECK_EQ(visible->cpu().instruction_count(), headless->cpu().instruction_count());
+    CHECK_EQ(v.display_swap_generation(), headless->voodoo()->display_swap_generation());
+    const VideoFrame a = visible->display_frame(), b = headless->display_frame();
+    CHECK_EQ(a.serial, b.serial);
+    const bool valid_frames = a.valid() && b.valid() && a.width == 32 && a.height == 32 &&
+                              b.width == 32 && b.height == 32 && a.stride == 32 && b.stride == 32;
+    CHECK(valid_frames);
+    if (valid_frames) CHECK(std::equal(a.pixels, a.pixels + 32 * 32, b.pixels));
+    const auto visible_state = (files.directory / "visible.obx").string();
+    const auto headless_state = (files.directory / "headless.obx").string();
+    visible->save_state(visible_state);
+    headless->save_state(headless_state);
+    CHECK(read_file(visible_state) == read_file(headless_state));
+
+    // Snapshot load and reset invalidate the scanout without emitting a swap.
+    const u64 previous_revision = v.scanout_revision();
+    visible->load_state(visible_state);
+    CHECK(v.scanout_revision() != previous_revision);
+    CHECK_EQ(shown.size(), 2u);
+    const u64 restored_revision = v.scanout_revision();
+    visible->hard_reset();
+    CHECK(v.scanout_revision() != restored_revision);
+    CHECK(visible->active_video() != &v);
+    CHECK_EQ(shown.size(), 2u);
+}
+
+TEST(voodoo_completed_frame_scope_and_refresh_revision) {
+    Gpu g;
+    auto& v = g.voodoo;
+    v.write_reg(0x20c, (32u << 16) | 32u);
+    int swaps = 0;
+    const auto notify = [&](const VideoFrame& f, u64 revision) {
+        CHECK(v.output_active());
+        CHECK(!v.passthrough());
+        CHECK_EQ(f.serial, v.frames());
+        CHECK_EQ(revision, v.scanout_revision());
+        ++swaps;
+    };
+    {
+        Voodoo::ScopedDisplayConsumer consumer(&v, notify);
+        v.tick(4'000'000);
+        CHECK_EQ(swaps, 0);
+        g.swap();
+        CHECK_EQ(swaps, 1);
+        const u64 revision = v.scanout_revision();
+        v.tick(4'000'000); // Same scanout must not require a second present.
+        CHECK_EQ(v.scanout_revision(), revision);
+        v.write_reg(0x114, 0); // Small front-buffer change outside a sample grid.
+        v.write16(0x400000u + 2u * (32u * 32u - 1u), 0xf800u);
+        v.tick(4'000'000);
+        CHECK(v.scanout_revision() != revision);
+        CHECK_EQ(swaps, 1);
+        const u64 refreshed = v.scanout_revision();
+        v.write_reg(0x20c, (32u << 16) | 32u); // Same-size geometry rewrite also clears scanout.
+        CHECK(v.scanout_revision() != refreshed);
+        v.write_reg(0x210, 1);
+        g.swap(); // VGA passthrough, no visible Voodoo notification.
+        CHECK_EQ(swaps, 1);
+        v.write_reg(0x210, 0);
+        g.swap();
+        CHECK_EQ(swaps, 2);
+        v.reset();
+        CHECK_EQ(swaps, 2);
+    }
+    g.reset_state();
+    g.swap(); // No consumer.
+    CHECK_EQ(swaps, 2);
+    {
+        Voodoo::ScopedDisplayConsumer consumer(&v, notify);
+        g.swap(); // A later step attaches a fresh scope.
+        CHECK_EQ(swaps, 3);
+    }
+    g.swap();
+    CHECK_EQ(swaps, 3);
 }
 
 TEST(voodoo_relative_buffers_keep_back_draws_off_scanout_until_swap) {
