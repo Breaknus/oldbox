@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstring>
 #include <new>
+#include <optional>
 #endif
 
 namespace oldbox {
@@ -107,6 +108,7 @@ private:
         u8 kind = 0;
         u8 reg = 0;
         u8 width = 0;
+        u8 cycles = 2;
         bool rhs_imm = false;
         bool rm_dest = false;
         bool write = false;
@@ -131,8 +133,13 @@ private:
         bool uses_fpu = false;
         Native native = nullptr;
         std::array<u8, max_instructions * x86_max_bytes> bytes;
-        std::array<u8, max_instructions> offsets, opcodes, fpu_counts;
+        std::array<u8, max_instructions> offsets, opcodes, fpu_counts, cycle_counts;
     };
+    struct InterpreterExit {
+        u64 tag;
+        u64 instructions;
+    };
+    std::optional<InterpreterExit> interpreter_exit_;
     // Negative-cache lookups only touch the compact index. Allocate the
     // larger block data on demand at compilation and reuse it on eviction.
     std::array<Set, set_count> sets_{};
@@ -172,7 +179,13 @@ CpuJit::Instruction CpuJit::decode(const u8* code) {
     Instruction ins;
     const u8 op = code[0];
     auto& d = ins.decoded;
-    d = Cpu::decode_ram_instruction(code);
+    const bool word_mov = op == 0x66 && (code[1] == 0x89 || code[1] == 0x8b);
+    d = Cpu::decode_ram_instruction(code + unsigned(word_mov));
+    if (word_mov) {
+        d.size = 2;
+        ++d.length; // include the one operand-size prefix
+        ins.cycles = 4;
+    }
 
     using Decoded = Cpu::DecodedOp;
     switch (d.op) {
@@ -185,12 +198,12 @@ CpuJit::Instruction CpuJit::decode(const u8* code) {
         break;
     case Decoded::load:
     case Decoded::store:
-        if (d.size == 4) {
+        if (d.size == 4 || d.size == 2) {
             ins.op = Op::copy;
             ins.reg = d.reg;
             ins.rm_dest = d.op == Decoded::store;
             ins.write = ins.rm_dest;
-            ins.width = 4;
+            ins.width = d.size;
         }
         break;
     case Decoded::lea:
@@ -391,10 +404,10 @@ void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsign
         break;
     case Op::copy:
         if (ins.rhs_imm) a.imm(arg1, ins.immediate);
-        else if (memory && !ins.rm_dest) a.load(arg1, ram, 0);
-        else a.load(arg1, state, 4 * (ins.rm_dest ? ins.reg : d.rm));
-        if (memory && ins.rm_dest) a.store(arg1, ram, 0);
-        else a.store(arg1, state, 4 * (ins.rm_dest ? d.rm : ins.reg));
+        else if (memory && !ins.rm_dest) a.load(arg1, ram, 0, ins.width);
+        else a.load(arg1, state, 4 * (ins.rm_dest ? ins.reg : d.rm), ins.width);
+        if (memory && ins.rm_dest) a.store(arg1, ram, 0, ins.width);
+        else a.store(arg1, state, 4 * (ins.rm_dest ? d.rm : ins.reg), ins.width);
         break;
     case Op::lea:
         emit_offset(a, d);
@@ -489,11 +502,12 @@ CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available, u32 
     }
 
     static_assert(offsetof(CpuState, gpr) == 0);
+    static_assert(std::endian::native == std::endian::little);
     Emitter a;
     a.prologue();
     std::array<unsigned, 2 * max_instructions> exits;
     unsigned exit_count = 0;
-    u8 fpu_count = 0;
+    u8 fpu_count = 0, cycle_count = 0;
     for (unsigned i = 0; i < count; ++i) {
         const auto& ins = instructions[i];
         emit_instruction(a, ins, ip + ins.ip_offset, i, exits, exit_count);
@@ -501,6 +515,8 @@ CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available, u32 
         block.opcodes[i] = ins.decoded.opcode;
         fpu_count += u8(ins.op == Op::x87);
         block.fpu_counts[i] = fpu_count;
+        cycle_count += ins.cycles;
+        block.cycle_counts[i] = cycle_count;
     }
     a.imm(Reg::result, count);
     for (unsigned i = 0; i < exit_count; ++i) a.patch(exits[i], false);
@@ -545,6 +561,11 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
     const u32 index = (linear ^ (linear >> 12) ^ (linear >> 19)) & (set_count - 1);
     auto& set = sets_[index];
     const u64 tag = (u64(linear) << 32) | ip;
+    if (interpreter_exit_) {
+        if (interpreter_exit_->tag == tag &&
+            interpreter_exit_->instructions == state.instructions) return false;
+        interpreter_exit_.reset();
+    }
     unsigned way = 0;
     for (; way < way_count; ++way) {
         if (set.tags[way] == tag && (set.valid & (1u << way))) break;
@@ -622,7 +643,7 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
         return false;
     }
     if ((block.uses_fpu && (state.cr0 & 0x0cu)) ||
-        deadline - state.cycles < 2 * block.count ||
+        deadline - state.cycles < block.cycle_counts[block.count - 1] ||
         (instruction_limit && instruction_limit - state.instructions < block.count)) return false;
 
     Context ctx{&cpu, phys, block.length, ip + block.length};
@@ -632,7 +653,14 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
     // x87 instruction actually retired, including on a partial block exit.
     const auto retired_x87 = block.fpu_counts[retired - 1];
     if (retired_x87) cpu.fpu_update_tag();
-    state.eip = retired == block.count ? ctx.next_eip : ip + block.offsets[retired];
+    const bool complete = retired == block.count;
+    state.eip = complete ? ctx.next_eip : ip + block.offsets[retired];
+    if (!complete && block.bytes[block.offsets[retired]] == 0x66) {
+        // An unsafe word MOV must reach the interpreter on the next step.
+        // A cached block starting there could have a narrower code span.
+        interpreter_exit_ = InterpreterExit{(u64(cs.base + state.eip) << 32) | state.eip,
+                                            state.instructions + retired};
+    }
     const u32 ring_cs = u32(cs.selector) << 16;
     for (unsigned i = 0; i < retired; ++i)
         cpu.pc_ring_[cpu.pc_ring_pos_++ & 63u] = ring_cs | ((ip + block.offsets[i]) & 0xffffu);
@@ -640,15 +668,16 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
     cpu.opcode_ip_ = ip + block.offsets[retired - 1];
     cpu.opcode_cs_ = cs.selector;
     cpu.last_opcode_ = block.opcodes[retired - 1];
-    cpu.instruction_bytes_ = (retired == block.count ? block.length : block.offsets[retired]) -
+    cpu.instruction_bytes_ = (complete ? block.length : block.offsets[retired]) -
                              block.offsets[retired - 1];
     cpu.clear_prefixes();
-    cpu.cycles_ = 2;
+    const unsigned cycles = block.cycle_counts[retired - 1];
+    cpu.cycles_ = cycles - (retired > 1 ? block.cycle_counts[retired - 2] : 0);
     cpu.debug_pending_ = 0;
     cpu.update_performance_counters(true, false, retired);
     state.instructions += retired;
-    state.cycles += 2 * retired;
-    cpu.advance_tsc(2 * retired);
+    state.cycles += cycles;
+    cpu.advance_tsc(cycles);
     ++cpu.jit_stats_.blocks;
     cpu.jit_stats_.instructions += retired;
     cpu.jit_stats_.x87 += retired_x87;
