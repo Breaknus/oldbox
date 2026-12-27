@@ -19,7 +19,6 @@ template <typename ServiceEvents, typename Running, typename Paused,
 SdlGuestBatch run_sdl_guest_frames(u64& next_frame, ServiceEvents service_events,
                                    Running running, Paused paused, Step step, Clock clock) {
     constexpr int max_frames = 3;
-    constexpr int max_s3_frames = 2;
     SdlGuestBatch batch;
     for (;;) {
         // Poll before the first frame and before each due catch-up frame.
@@ -34,10 +33,10 @@ SdlGuestBatch run_sdl_guest_frames(u64& next_frame, ServiceEvents service_events
         ++batch.frames_run;
         next_frame += sdl_frame_ns;
         if (!running()) return batch;
-        // Limit batching when S3 is displaying; recheck the output after
-        // every step so that switching to Voodoo retains swap-driven pacing.
-        const bool present_now = display == SdlGuestStep::VoodooSwap ||
-            (display == SdlGuestStep::S3 && batch.frames_run >= max_s3_frames);
+        // Present each S3 step and each displayed Voodoo swap. Recheck the
+        // output after every step so Voodoo retains swap-driven batching.
+        const bool present_now = display == SdlGuestStep::S3 ||
+            display == SdlGuestStep::VoodooSwap;
         const u64 now = clock();
         if (!present_now && batch.frames_run < max_frames && now >= next_frame) continue;
 
