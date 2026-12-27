@@ -117,6 +117,12 @@ void setup_texture(Gpu& g, u32 texture_mode) {
     g.voodoo.write_reg(0x104, (1u << 27) | 1u);  // texture enable, RGB from TREX
 }
 
+u32 scanout_rgb565(u16 value) {
+    const u32 r = value >> 11, g = (value >> 5) & 63u, b = value & 31u;
+    return 0xff000000u | (((r << 3) | (r >> 2)) << 16) |
+           (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2));
+}
+
 } // namespace
 
 TEST(voodoo_pci_identity_and_bar) {
@@ -765,6 +771,58 @@ TEST(voodoo_lfb_writes_and_reads) {
     g.voodoo.write32(0x400000u + (10u * 640u + 10u) * 4u, 0xff00ff00u);
     g.swap();
     CHECK_EQ(g.pixel(10, 10), 0x0000ff00u);
+}
+
+TEST(voodoo_scanout_rgb565_all_values_and_refresh) {
+    Gpu g;
+    constexpr u32 width = 257, height = 257;
+    constexpr u32 count = width * height;
+    constexpr u32 lfb = 0x400000u;
+    g.voodoo.write_reg(0x20c, (height << 16) | width);
+    g.voodoo.write_reg(0x114, 0x50); // Read/write back buffer.
+    for (u32 i = 0; i < count; ++i) g.voodoo.write16(lfb + i * 2, u16(i));
+    g.swap();
+
+    const VideoFrame f = g.voodoo.frame();
+    CHECK(f.valid());
+    CHECK_EQ(f.width, width);
+    CHECK_EQ(f.height, height);
+    CHECK_EQ(f.stride, width);
+    for (u32 i = 0; i < count; ++i) {
+        CHECK_EQ(f.pixels[i], scanout_rgb565(u16(i)));
+    }
+
+    g.voodoo.write_reg(0x114, 0); // Front writes are visible on refresh.
+    g.voodoo.write16(lfb + (count - 1) * 2, 0xa32fu);
+    g.voodoo.tick(4'000'000);
+    const VideoFrame refreshed = g.voodoo.frame();
+    CHECK_EQ(refreshed.serial, f.serial + 1);
+    CHECK_EQ(refreshed.pixels[count - 1], scanout_rgb565(0xa32fu));
+    CHECK_EQ(refreshed.pixels[count - 2], scanout_rgb565(u16(count - 2)));
+}
+
+TEST(voodoo_scanout_plane_spacing_and_short_vram) {
+    constexpr u32 width = 67, height = 37;
+    constexpr u32 count = width * height;
+    for (u32 pages : {1u, 511u}) {
+        Gpu g(Voodoo::TextureLodLayout::Sst1, 2);
+        g.voodoo.write_reg(0x20c, (height << 16) | width);
+        g.voodoo.write_reg(0x218, pages << 11);
+        g.voodoo.write_reg(0x114, 0x50);
+        for (u32 i = 0; i < count; ++i) {
+            g.voodoo.write16(0x400000u + i * 2, u16(0x8001u | (i * 7u)));
+        }
+        g.swap();
+
+        const VideoFrame f = g.voodoo.frame();
+        CHECK_EQ(f.width, width);
+        CHECK_EQ(f.height, height);
+        const u32 available = std::min(count, (2u * 1024u * 1024u - pages * 4096u) / 2u);
+        for (u32 i = 0; i < count; ++i) {
+            const u16 value = i < available ? u16(0x8001u | (i * 7u)) : 0;
+            CHECK_EQ(f.pixels[i], scanout_rgb565(value));
+        }
+    }
 }
 
 TEST(voodoo_relative_buffers_route_lfb_reads_and_writes_after_swap) {

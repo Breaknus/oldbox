@@ -2413,13 +2413,22 @@ void Voodoo::update_output() {
     PerfScope scope(PerfNode::Voodoo);
     const std::size_t n = std::size_t(width_) * std::size_t(height_);
     if (output_.size() != n) output_.assign(n, 0xff000000u);
-    for (int y = 0; y < height_; ++y) {
-        for (int x = 0; x < width_; ++x) {
-            const Rgba8 c = expand_565(read_color(display_buffer_ & 1, x, y));
-            output_[std::size_t(y) * std::size_t(width_) + std::size_t(x)] =
-                0xff000000u | (u32(c.r) << 16) | (u32(c.g) << 8) | u32(c.b);
+
+    // Plane spacing locates the start of the displayed buffer; its pixels
+    // are contiguous even if the programmed spacing overlaps another plane.
+    const std::size_t base = color_base(display_buffer_ & 1);
+    const std::size_t available = base < fbi_.size() ? std::min(n, (fbi_.size() - base) / 2) : 0;
+    if (available != 0) {
+        const u8* src = fbi_.data() + base;
+        u32* dst = output_.data();
+        for (std::size_t i = 0; i < available; ++i) {
+            const u16 v = u16(src[i * 2]) | (u16(src[i * 2 + 1]) << 8);
+            const Rgba8 c = expand_565(v);
+            dst[i] = 0xff000000u | pack_rgb(c.r, c.g, c.b);
         }
     }
+    // Unbacked pixels (including any incomplete last word) read as zero.
+    std::fill(output_.begin() + available, output_.end(), 0xff000000u);
 }
 
 VideoFrame Voodoo::frame() const {

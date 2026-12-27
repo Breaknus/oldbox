@@ -14,9 +14,11 @@ constexpr u32 MB = 1024u * 1024u;
 
 struct Fix {
     Bus bus{0x10000};                 // 64 KiB RAM: keeps A0000 free for VGA
-    S3Trio64 s3{bus, 4, 100};
+    S3Trio64 s3;
 
-    Fix() { bus.map_mmio(0xA0000, 0x20000, &s3.legacy_window(), "S3 legacy VGA"); }
+    explicit Fix(u32 vram_mb = 4) : s3(bus, vram_mb, 100) {
+        bus.map_mmio(0xA0000, 0x20000, &s3.legacy_window(), "S3 legacy VGA");
+    }
 
     void w(u16 p, u8 v) { bus.io_write8(p, v); }
     [[nodiscard]] u8 r(u16 p) { return bus.io_read8(p); }
@@ -380,6 +382,51 @@ TEST(s3_mode13h) {
     CHECK_EQ(fr.width, 320);
     CHECK_EQ(fr.height, 200);
     CHECK_EQ(fr.pixels[20 * 320 + 10], 0x00FF0000u);
+}
+
+TEST(s3_packed8_scanout_matches_scalar_at_row_wraps) {
+    for (u32 vram_mb : {3u, 4u, 8u}) {
+        Fix f(vram_mb);
+        f.linear_mode(8, 4, 15, 0);
+        f.crtc(0x13, 6);       // Pitch 48, width 40.
+        f.crtc(0x09, 1);       // Two scan lines per logical row.
+        f.crtc(0x18, 4);       // Split after two logical rows.
+        f.attr(0x13, 6);       // Three-pixel pan.
+        f.attr(0x10, 0x21);    // Reset pan below line compare.
+        for (int i = 0; i < 256; ++i) {
+            f.dac(u8(i), u8(i), u8(i * 3 + i / 64), u8(i * 5));
+        }
+        for (u32 base : {0u, MB - 32u, 3u * MB - 32u, 4u * MB - 32u}) {
+            for (u32 i = 0; i < 512; ++i) {
+                f.s3.write_vram8(base + i, u8(i * 13u + base / MB * 7u));
+            }
+        }
+
+        // Cross physical VRAM, the logical 4 MiB display counter, and
+        // start past that counter. Contiguous and split rows follow each.
+        for (u32 start : {3u * MB - 8u, 4u * MB - 8u, 4u * MB + 64u}) {
+            const u32 word = start / 8u;
+            f.crtc(0x69, u8(word >> 16));
+            f.crtc(0x0C, u8(word >> 8));
+            f.crtc(0x0D, u8(word));
+            for (u8 mask : {u8(0xff), u8(0x35)}) {
+                f.w(0x3C6, mask);
+                // Change the DAC before each render, so a cached old palette
+                // cannot pass. The write also marks the frame dirty.
+                f.dac(0x15, 63, u8(mask), 17);
+                const VideoFrame frame = f.s3.frame();
+                CHECK(frame.valid());
+                CHECK_EQ(frame.width, 40);
+                CHECK_EQ(frame.height, 8);
+                CHECK_EQ(frame.stride, frame.width);
+                for (int y = 0; y < frame.height; ++y) {
+                    for (int x = 0; x < frame.width; ++x) {
+                        CHECK_EQ(frame.pixels[y * frame.stride + x], f.pixel(x, y));
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

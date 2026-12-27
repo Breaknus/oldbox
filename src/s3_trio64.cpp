@@ -1912,6 +1912,32 @@ void S3Trio64::render_text() {
 
 void S3Trio64::render_graphics() {
     const int w = width_, h = height_;
+    const ModeInfo& m = mode_;
+    if (!m.text && !m.planar && !m.packed4 && !m.mode12 && m.bpp == 8 && m.bytes_pp == 1) {
+        // Expand the current scanout DAC (including the DAC mask) once.
+        std::array<u32, 256> palette;
+        for (int i = 0; i < 256; ++i) palette[std::size_t(i)] = palette_rgb(u8(i));
+
+        const u32 vram_size = u32(vram_.size());
+        const u32 mask = pow2_mask(vram_size);
+        for (int y = 0; y < h; ++y) {
+            int pan = m.pan;
+            if ((attr_[0x10] & 0x20) && m.split && y >= int(m.split_row) * m.scan_per_row) pan = 0;
+            const u32 logical = (row_base(y) + u32(pan)) & (m.addr_limit - 1u);
+            const u32 physical = mask ? (logical & mask) : (logical % vram_size);
+            u32* dst = frame_.data() + std::size_t(y) * std::size_t(w);
+            // A row can cross the display counter or installed VRAM. Keep
+            // the pixel sampler's independent wrapping in either case.
+            if (u32(w) <= m.addr_limit - logical && u32(w) <= vram_size - physical) {
+                const u8* src = vram_.data() + physical;
+                for (int x = 0; x < w; ++x) dst[x] = palette[src[x]];
+            } else {
+                for (int x = 0; x < w; ++x) dst[x] = sample_rgb(x, y);
+            }
+        }
+        return;
+    }
+
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) frame_[std::size_t(y) * std::size_t(w) + std::size_t(x)] = sample_rgb(x, y);
 }
