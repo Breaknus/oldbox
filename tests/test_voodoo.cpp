@@ -1660,6 +1660,101 @@ TEST(voodoo_parallel_bounded_batches_and_order_sensitive_fallbacks) {
     check_same_counters(reference.voodoo, parallel.voodoo);
 }
 
+TEST(voodoo_async_batches_order_uploads_and_drain_active_work) {
+    Gpu reference(Voodoo::TextureLodLayout::Sst1, 2, 1);
+    Gpu parallel(Voodoo::TextureLodLayout::Sst1, 2, 4);
+    constexpr u32 texture = 0x800000u;
+    constexpr u32 lfb = 0x400000u;
+    for (Gpu* g : {&reference, &parallel}) {
+        setup_texture(*g, 10u << 8);
+        g->set_st(0.5f, 0.5f);
+        g->voodoo.write_reg(0x114, 1u << 6); // Read back buffer.
+        g->voodoo.write32(texture, 0xf800f800u);
+        for (unsigned n = 0; n < 128; ++n)
+            g->triangle(0, 0, 32, 0, 0, 32, 0xffffff);
+
+        // The pending vector is empty after handoff, but the workers still
+        // own their texture copies. The upload must follow the red batch.
+        g->voodoo.write32(texture, 0x001f001fu);
+        CHECK_EQ(g->voodoo.read32(texture), 0x001f001fu);
+        for (unsigned n = 0; n < 127; ++n)
+            g->triangle(64, 0, 96, 0, 64, 32, 0xffffff);
+    }
+    CHECK_EQ(parallel.voodoo.raster_stats().batches, 1u);
+    // Both complete batches must be counted, including lane zero's pixels.
+    check_same_counters(reference.voodoo, parallel.voodoo);
+    CHECK_EQ(parallel.voodoo.raster_stats().batches, 2u);
+    CHECK_EQ(parallel.voodoo.raster_stats().worker_pixels, u64(reference.voodoo.read_reg(0x14c)));
+    for (Gpu* g : {&reference, &parallel}) {
+        CHECK_EQ(g->voodoo.read16(lfb + 2 * (4 * 640 + 4)), 0xf800u);
+        CHECK_EQ(g->voodoo.read16(lfb + 2 * (4 * 640 + 68)), 0x001fu);
+
+        g->voodoo.write32(texture, 0x07e007e0u);
+        for (unsigned n = 0; n < 128; ++n)
+            g->triangle(128, 0, 160, 0, 128, 32, 0xffffff);
+        // The LFB read is itself the first barrier for this active batch.
+        CHECK_EQ(g->voodoo.read16(lfb + 2 * (4 * 640 + 132)), 0x07e0u);
+        g->swap();
+    }
+    CHECK_EQ(parallel.voodoo.raster_stats().batches, 3u);
+    check_same_counters(reference.voodoo, parallel.voodoo);
+    check_same_frame(reference.voodoo, parallel.voodoo);
+}
+
+TEST(voodoo_async_batches_drain_on_physical_init2_writes) {
+    Gpu reference(Voodoo::TextureLodLayout::Sst1, 4, 1);
+    Gpu parallel(Voodoo::TextureLodLayout::Sst1, 4, 4);
+    for (Gpu* g : {&reference, &parallel}) {
+        for (unsigned n = 0; n < 128; ++n)
+            g->triangle(0, 0, 40, 0, 0, 40, 0xff0000);
+        // A write to a non-stride bit still touches the register read by
+        // in-flight workers. It must commit the preceding batch.
+        g->voodoo.write_reg(0x218, 1u);
+    }
+    CHECK_EQ(parallel.voodoo.raster_stats().batches, 1u);
+    for (Gpu* g : {&reference, &parallel}) {
+        for (unsigned n = 0; n < 129; ++n)
+            g->triangle(0, 0, 40, 0, 0, 40, 0x00ff00);
+        // Forced writes can reach the same physical register by alias.
+        // Draws on both sides of this write use different plane offsets.
+        g->voodoo.write_reg(0x618, 151u << 11);
+        CHECK_EQ(g->voodoo.read_reg(0x218), 151u << 11);
+        g->triangle(0, 0, 16, 0, 0, 16, 0x0000ff);
+        g->swap();
+    }
+    CHECK_EQ(parallel.voodoo.raster_stats().batches, 4u);
+    check_same_counters(reference.voodoo, parallel.voodoo);
+    check_same_frame(reference.voodoo, parallel.voodoo);
+}
+
+TEST(voodoo_async_batches_reset_and_shutdown_with_work_in_flight) {
+    for (unsigned threads = 2; threads <= Voodoo::max_raster_threads; ++threads) {
+        Gpu g(Voodoo::TextureLodLayout::Sst1, 2, threads);
+        const auto queue_draws = [&] {
+            setup_texture(g, 10u << 8);
+            g.set_st(0.5f, 0.5f);
+            g.voodoo.write32(0x800000u, 0xf800f800u);
+            for (unsigned n = 0; n < 129; ++n)
+                g.triangle(0, 0, 64, 0, 0, 64, 0xffffff);
+        };
+        queue_draws(); // Active batch and a pending draw.
+        g.reset_state();
+        CHECK_EQ(g.voodoo.raster_stats().batches, 0u);
+        CHECK_EQ(g.voodoo.raster_stats().worker_pixels, 0u);
+        CHECK_EQ(g.voodoo.read_reg(0x14c), 0u);
+        g.swap();
+        CHECK_EQ(g.pixel(4, 4), 0u);
+        CHECK_EQ(g.voodoo.read32(0x800000u), 0u);
+
+        setup_texture(g, 10u << 8);
+        g.set_st(0.5f, 0.5f);
+        g.triangle(0, 0, 16, 0, 0, 16, 0xffffff);
+        g.swap();
+        CHECK_EQ(g.pixel(4, 4), 0u); // Refreshed lanes cannot retain red TMU bytes.
+        queue_draws(); // Destroy the device before draining again.
+    }
+}
+
 TEST(voodoo_parallel_rotating_stipple_on_disjoint_buffers) {
     Gpu reference(Voodoo::TextureLodLayout::Sst1, 4, 1);
     Gpu parallel(Voodoo::TextureLodLayout::Sst1, 4, 4);
@@ -1711,7 +1806,7 @@ TEST(voodoo_parallel_save_and_load_pending_commands) {
     v.write_reg(0x034, Gpu::fixed18(0.5f));
     v.write_reg(0x038, Gpu::fixed18(0.5f));
     v.write32(0x800000, 0x07e007e0u);
-    v.write_reg(0x080, 0);
+    for (unsigned n = 0; n < 129; ++n) v.write_reg(0x080, 0);
     v.write32(0x800000, 0xf800f800u);
 
     // Save without a read, swap, or tick to make the preceding draws visible.
@@ -1723,14 +1818,14 @@ TEST(voodoo_parallel_save_and_load_pending_commands) {
     // Worker copies now differ from the saved red TMU and green framebuffer.
     // Queue another draw to exercise the load barrier as well.
     v.write32(0x800000, 0x001f001fu);
-    v.write_reg(0x080, 0);
+    for (unsigned n = 0; n < 129; ++n) v.write_reg(0x080, 0);
     CHECK_EQ(v.read32(0x800000), 0x001f001fu);
     source.load_state(snapshot);
     CHECK_EQ(v.frames(), 0u);
     CHECK_EQ(v.display_swap_generation(), live_swap_generation);
     CHECK_EQ(v.read32(0x800000), 0xf800f800u);
     CHECK_EQ(v.read32(0x400000u + 2 * (10 * 640 + 10)), 0x07e007e0u);
-    CHECK_EQ(v.triangles(), 1u);
+    CHECK_EQ(v.triangles(), 129u);
     CHECK(v.read_reg(0x15c) > 0);
     CHECK_EQ(v.raster_stats().worker_pixels, 0u);
     v.write_reg(0x080, 0); // The restored texture must reach the workers.

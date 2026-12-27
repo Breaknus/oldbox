@@ -418,14 +418,16 @@ int first_owned_row(int first, int origin, bool bottom_up, int row, int step) {
 
 struct Voodoo::RasterWorkers {
     using Command = std::variant<Triangle, Fill, TextureUpload>;
-    static constexpr std::size_t command_limit = 512;
+    static constexpr std::size_t command_limit = 128;
 
     explicit RasterWorkers(const Voodoo& gpu, unsigned count)
         : device(gpu), count(count) {
-        commands.reserve(command_limit);
+        pending.reserve(command_limit);
+        active.reserve(command_limit);
     }
 
     ~RasterWorkers() {
+        wait();
         {
             std::lock_guard lock(mutex);
             stopping = true;
@@ -439,8 +441,8 @@ struct Voodoo::RasterWorkers {
         // The owning unique_ptr destroys this pool if any allocation or
         // thread creation fails, including after some threads have started.
         refresh_texture();
-        for (unsigned row = 1; row < count; ++row)
-            threads[row - 1] = std::thread([this, row] { wait_for_batches(row); });
+        for (unsigned row = 0; row < count; ++row)
+            threads[row] = std::thread([this, row] { wait_for_batches(row); });
     }
 
     void refresh_texture() {
@@ -454,7 +456,8 @@ struct Voodoo::RasterWorkers {
             upload.apply(lanes[row].texture);
     }
 
-    [[nodiscard]] bool full() const { return commands.size() == command_limit; }
+    [[nodiscard]] bool idle() const { return pending.empty() && active.empty(); }
+    [[nodiscard]] bool full() const { return pending.size() == command_limit; }
 
     // A lane processes commands in guest order. Only this lane reads or writes
     // its FBI rows, and each lane replays decoded texture uploads into its own
@@ -462,7 +465,7 @@ struct Voodoo::RasterWorkers {
     void render_lane(unsigned row) {
         auto& lane = lanes[row];
         RasterContext raster{device, lane.texture};
-        for (const auto& command : commands) {
+        for (const auto& command : active) {
             if (const auto* draw = std::get_if<Triangle>(&command)) {
                 u32 stipple = draw->stipple;
                 raster.render(*draw, int(row), int(count), stipple);
@@ -476,13 +479,19 @@ struct Voodoo::RasterWorkers {
     }
 
     void dispatch() {
-        std::unique_lock lock(mutex);
-        remaining = count - 1;
-        ++generation;
-        lock.unlock();
+        // The device owner reaps the previous batch before calling this.
+        // Workers read only active; the owner can immediately refill pending.
+        {
+            std::lock_guard lock(mutex);
+            pending.swap(active);
+            remaining = count;
+            ++generation;
+        }
         work.notify_all();
-        render_lane(0);
-        lock.lock();
+    }
+
+    void wait() {
+        std::unique_lock lock(mutex);
         done.wait(lock, [&] { return remaining == 0; });
     }
 
@@ -507,13 +516,13 @@ struct Voodoo::RasterWorkers {
 
     const Voodoo& device;
     const unsigned count;
-    std::vector<Command> commands;
+    std::vector<Command> pending, active;
     std::array<Lane, max_raster_threads> lanes;
     bool texture_current = false;
 
     std::mutex mutex;
     std::condition_variable work, done;
-    std::array<std::thread, max_raster_threads - 1> threads;
+    std::array<std::thread, max_raster_threads> threads;
     u64 generation = 0;
     unsigned remaining = 0;
     bool stopping = false;
@@ -561,24 +570,46 @@ void Voodoo::merge_pixels(const PixelCounts& counts) const {
     pixel_counts_.out += counts.out;
 }
 
-void Voodoo::flush_raster() const {
-    if (!raster_workers_ || raster_workers_->commands.empty()) return;
-    PerfScope scope(PerfNode::Voodoo);
+void Voodoo::reap_raster() const {
     auto& workers = *raster_workers_;
-    workers.dispatch();
+    if (workers.active.empty()) return;
+    workers.wait();
     for (unsigned row = 0; row < workers.count; ++row) {
         const auto& counts = workers.lanes[row].counts;
         merge_pixels(counts);
-        if (row) raster_stats_.worker_pixels += counts.in;
+        raster_stats_.worker_pixels += counts.in;
     }
     ++raster_stats_.batches;
-    workers.commands.clear();
+    workers.active.clear();
+}
+
+void Voodoo::dispatch_raster_if_ready() {
+    auto& workers = *raster_workers_;
+    if (!workers.full()) return;
+    PerfScope scope(PerfNode::Voodoo);
+    reap_raster();
+    workers.dispatch();
+}
+
+void Voodoo::flush_raster() const {
+    if (!raster_workers_ || raster_workers_->idle()) return;
+    PerfScope scope(PerfNode::Voodoo);
+    auto& workers = *raster_workers_;
+    reap_raster();
+    if (!workers.pending.empty()) {
+        workers.dispatch();
+        reap_raster();
+    }
 }
 
 void Voodoo::clear_raster_queue() {
     raster_stats_ = {};
     if (raster_workers_) {
-        raster_workers_->commands.clear();
+        // Reset invalidates the device state. Finish any readers and writers
+        // first; commands still pending need not be executed before reset.
+        raster_workers_->wait();
+        raster_workers_->active.clear();
+        raster_workers_->pending.clear();
         raster_workers_->texture_current = false;
         raster_stats_.threads = raster_workers_->count;
     }
@@ -608,7 +639,9 @@ Voodoo::Voodoo(Bus& bus, u32 memory_mb, TextureLodLayout lod_layout, unsigned ra
     reset();
 }
 
-Voodoo::~Voodoo() = default;
+Voodoo::~Voodoo() {
+    raster_workers_.reset();
+}
 
 void Voodoo::reset() {
     clear_raster_queue();
@@ -1091,6 +1124,9 @@ void Voodoo::write_reg_internal(u32 index, u32 value, bool force) {
         return;
     }
 
+    // Forced register writes can alias the physical fbiInit2 word even when
+    // they do not reach the geometry switch above.
+    if ((index & 0x3ffu) == reg_fbi_init2) flush_raster();
     set_reg(index, value);
 }
 
@@ -1142,7 +1178,8 @@ void Voodoo::write_geometry_reg(u32 index, u32 value) {
     const bool resize = width != width_ || dimensions.height != height_;
     const bool apply_mode = dimensions.valid() && (write_dimensions || (resize && (tiles_changed || stride_changed)));
 
-    if (apply_mode || stride_changed) flush_raster();
+    // Workers read the entire physical fbiInit2 word for buffer addresses.
+    if (apply_mode || index == reg_fbi_init2) flush_raster();
     set_reg(index, value);
     if (!apply_mode) return;
 
@@ -1452,10 +1489,10 @@ void Voodoo::texture_write32(u32 offset, u32 value) {
     const TextureUpload upload{address, value, count};
     upload.apply(tmu_);
     if (raster_workers_ && raster_workers_->texture_current) {
-        if (raster_workers_->commands.empty()) raster_workers_->broadcast(upload);
+        if (raster_workers_->idle()) raster_workers_->broadcast(upload);
         else {
-            raster_workers_->commands.emplace_back(upload);
-            if (raster_workers_->full()) flush_raster();
+            raster_workers_->pending.emplace_back(upload);
+            dispatch_raster_if_ready();
         }
     }
 }
@@ -2283,8 +2320,8 @@ void Voodoo::execute_triangle() {
 
     const bool rotating_stipple = (fbz & (1u << 2)) && !(fbz & (1u << 12));
     if (prepare_raster_workers(rotating_stipple)) {
-        raster_workers_->commands.emplace_back(draw);
-        if (raster_workers_->full()) flush_raster();
+        raster_workers_->pending.emplace_back(draw);
+        dispatch_raster_if_ready();
         return;
     }
 
@@ -2362,8 +2399,8 @@ void Voodoo::fast_fill() {
     const Fill fill{left, right, low, high, y_origin, color_buffer(int((fbz >> 14) & 3u)),
                     fbz, reg(reg_color1), u16(reg(reg_za_color))};
     if (prepare_raster_workers()) {
-        raster_workers_->commands.emplace_back(fill);
-        if (raster_workers_->full()) flush_raster();
+        raster_workers_->pending.emplace_back(fill);
+        dispatch_raster_if_ready();
         return;
     }
 

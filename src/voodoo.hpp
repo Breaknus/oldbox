@@ -133,6 +133,8 @@ private:
     void fast_fill();
     void swap_buffers();
     void update_output();
+    void reap_raster() const;
+    void dispatch_raster_if_ready();
     void flush_raster() const;
     void clear_raster_queue();
     [[nodiscard]] bool prepare_raster_workers(bool ordered = false);
