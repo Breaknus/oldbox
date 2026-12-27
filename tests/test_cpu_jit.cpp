@@ -589,6 +589,56 @@ TEST(cpu_jit_word_mov_a20_alias_forces_one_interpreter_step_with_warm_successor)
     check_native_steps(native, interp, 2); // the one-shot fallback is consumed
 }
 
+TEST(cpu_jit_word_mov_mixed_partial_exit_forces_one_interpreter_step) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        h->cpu.set_tsc_mhz(233);
+        h->cpu.drive_a20m(false);
+        h->set_r(7, 0x3500);
+        h->set_r(3, 0x90484890);
+        h->bytes({0x90, 0x66, 0x8b, 0xc3, 0x89, 0x1f, 0xeb, 0xf8}); // nop; mov ax,bx; mov [edi],ebx; jmp
+    }
+    CHECK(!native.cpu.try_jit_block(64));
+    check_native_steps(native, interp, 4); // compile the mixed block
+    native.state().eip = interp.state().eip = 0x1004;
+    CHECK(!native.cpu.try_jit_block(164));
+    check_native_steps(native, interp, 2); // separately cache the DWORD store and jump
+    for (auto* h : {&native, &interp}) {
+        h->cpu.drive_a20m(true);
+        h->set_r(7, 0x101000); // alias the first four bytes of the longer block
+        h->set_r(0, 0x13375678);
+    }
+    const auto cycles = native.state().cycles;
+    const auto instructions = native.state().instructions;
+    check_native_steps(native, interp, 2);
+    CHECK_EQ(native.state().cycles, cycles + 6);
+    CHECK_EQ(native.r(0), 0x13374890u);
+    CHECK_EQ(native.eip(), 0x1004u);
+    CHECK_EQ(native.cpu.current_instruction_ip(), 0x1001u);
+    CHECK_EQ(native.cpu.last_opcode(), 0x8bu);
+    CHECK_EQ(native.mem().read32(0x1000), 0xc38b6690u);
+
+    const auto stats = native.cpu.jit_stats().instructions;
+    CHECK(!native.cpu.try_jit_block(180)); // the shorter cached block would permit the store
+    CHECK(!native.cpu.try_jit_block(180)); // retries cannot consume the fallback
+    check_cpu(native, interp);
+    CHECK_EQ(native.cpu.jit_stats().instructions, stats);
+    CHECK_EQ(native.mem().read32(0x1000), 0xc38b6690u);
+    for (auto* h : {&native, &interp}) {
+        h->cpu.step();
+        CHECK_EQ(h->eip(), 0x1006u);
+        CHECK_EQ(h->state().cycles, cycles + 8);
+        CHECK_EQ(h->state().instructions, instructions + 3);
+        CHECK_EQ(h->mem().read32(0x1000), 0x90484890u);
+        h->state().eip = 0x1004;
+    }
+    CHECK_EQ(native.cpu.jit_stats().instructions, stats);
+    check_cpu(native, interp);
+    check_native_steps(native, interp, 2); // the one-shot fallback is consumed
+    CHECK_EQ(native.eip(), 0x1000u);
+}
+
 TEST(cpu_jit_word_mov_only_single_operand_size_prefix) {
     CpuHarness native, interp;
     interp.cpu.set_jit_enabled(false);

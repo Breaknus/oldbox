@@ -655,9 +655,9 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
     if (retired_x87) cpu.fpu_update_tag();
     const bool complete = retired == block.count;
     state.eip = complete ? ctx.next_eip : ip + block.offsets[retired];
-    if (!complete && block.bytes[block.offsets[retired]] == 0x66) {
-        // An unsafe word MOV must reach the interpreter on the next step.
-        // A cached block starting there could have a narrower code span.
+    if (!complete) {
+        // After a partial exit, execute the rejected instruction in the
+        // interpreter. A cached block there could have a narrower code span.
         interpreter_exit_ = InterpreterExit{(u64(cs.base + state.eip) << 32) | state.eip,
                                             state.instructions + retired};
     }
