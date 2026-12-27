@@ -460,7 +460,7 @@ TEST(voodoo_bottom_origin_preserves_triangle_parameters_and_screen_clip) {
     CHECK_EQ(g.pixel(8, 449), 0u);
     CHECK_EQ(g.pixel(8, 454), 0u);
     g.voodoo.write_reg(0x114, 2u << 6);
-    CHECK_EQ(g.voodoo.read16(0x400000u + (451u * 640u + 8u) * 2u), 200u);
+    CHECK_EQ(g.voodoo.read16(0x400000u + (451u * 1024u + 8u) * 2u), 200u);
 }
 
 TEST(voodoo_fastfill_and_depth_buffer) {
@@ -470,8 +470,8 @@ TEST(voodoo_fastfill_and_depth_buffer) {
     g.fbz(0x00004400u); // back buffer, depth write only
     g.voodoo.write_reg(0x124, 0);
     g.voodoo.write_reg(0x114, 2u << 6); // LFB reads from depth buffer
-    CHECK_EQ(g.voodoo.read16(0x400000u + ((5u * 640u + 5u) * 2u)), 0x1234u);
-    CHECK_EQ(g.voodoo.read16(0x400000u + ((20u * 640u + 20u) * 2u)), 0x0000u);
+    CHECK_EQ(g.voodoo.read16(0x400000u + ((5u * 1024u + 5u) * 2u)), 0x1234u);
+    CHECK_EQ(g.voodoo.read16(0x400000u + ((20u * 1024u + 20u) * 2u)), 0x0000u);
 
     g.voodoo.write_reg(0x148, 0x0000ff00u); // color1 = green
     g.fbz(0x00004200u);                     // back buffer + RGB writes
@@ -759,7 +759,7 @@ TEST(voodoo_texture_wrap_and_clamp) {
 TEST(voodoo_lfb_writes_and_reads) {
     Gpu g;
     g.voodoo.write_reg(0x114, 0x00000050u); // format 0, write/read back buffer
-    const u32 offset = (2u * 640u + 2u) * 2u;
+    const u32 offset = (2u * 1024u + 2u) * 2u;
     g.voodoo.write32(0x400000u + offset, 0x07e0f800u); // red, green
     CHECK_EQ(g.voodoo.read32(0x400000u + offset), 0x07e0f800u);
     CHECK_EQ(g.voodoo.read16(0x400000u + offset), 0xf800u);
@@ -769,9 +769,113 @@ TEST(voodoo_lfb_writes_and_reads) {
 
     // 32-bit ARGB format 5.
     g.voodoo.write_reg(0x114, 0x00000015u); // format 5 + write back
-    g.voodoo.write32(0x400000u + (10u * 640u + 10u) * 4u, 0xff00ff00u);
+    g.voodoo.write32(0x400000u + (10u * 1024u + 10u) * 4u, 0xff00ff00u);
     g.swap();
     CHECK_EQ(g.pixel(10, 10), 0x0000ff00u);
+}
+
+TEST(voodoo_lfb_pci_pitch_raster_reads) {
+    constexpr u32 lfb = 0x400000u;
+    for (u32 width : {640u, 319u}) {
+        Gpu g;
+        g.voodoo.write_reg(0x20c, (16u << 16) | width);
+        g.set_clip(0, width, 0, 16);
+        g.triangle(0, 1, 8, 1, 0, 8, 0xff0000);
+
+        // PCI reads always have a 2048-byte pitch, even in a 32-bit write format.
+        // The triangle is queued; this read must also synchronize the rasterizer.
+        g.voodoo.write_reg(0x114, (1u << 6) | 5u);
+        CHECK_EQ(g.voodoo.read32(lfb + 0x800u), 0xf800f800u);
+        CHECK_EQ(g.voodoo.read16(lfb + 0x1004u), 0xf800u);
+        CHECK_EQ(g.voodoo.read8(lfb + 0x1005u), 0xf8u);
+        CHECK_EQ(g.voodoo.read32(lfb), 0u);
+        CHECK_EQ(g.voodoo.read16(lfb + width * 2u), 0u);
+
+        g.swap();
+        CHECK_EQ(g.pixel(0, 1), 0x00ff0000u);
+        CHECK_EQ(g.pixel(2, 2), 0x00ff0000u);
+        CHECK_EQ(g.pixel(0, 0), 0u);
+    }
+}
+
+TEST(voodoo_lfb_pci_pitch_16bit_writes_scanout) {
+    Gpu g;
+    constexpr u32 width = 319;
+    constexpr u32 lfb = 0x400000u;
+    g.voodoo.write_reg(0x20c, (16u << 16) | width);
+    g.voodoo.write_reg(0x114, 0x50u);
+    g.voodoo.write32(lfb + 0x800u, 0x07e0f800u);
+    g.voodoo.write16(lfb + 0x804u, 0x001fu);
+    g.voodoo.write8(lfb + 0x806u, 0xffu);
+    g.voodoo.write8(lfb + 0x807u, 0xffu);
+
+    // At the visible edge of this odd-width mode, the second pixel of the
+    // pair is outside the image. It must not spill into the next row.
+    g.voodoo.write32(lfb + (width - 1u) * 2u, 0x001fffe0u);
+    g.voodoo.write16(lfb + width * 2u, 0x001fu);
+    g.voodoo.write8(lfb + width * 2u + 1u, 0xffu);
+    g.voodoo.write32(lfb + (width + 1u) * 2u, 0xffffffffu);
+    CHECK_EQ(g.voodoo.read32(lfb + (width - 1u) * 2u), 0x0000ffe0u);
+    CHECK_EQ(g.voodoo.read32(lfb + 0x800u), 0x07e0f800u);
+    CHECK_EQ(g.voodoo.read16(lfb + 0x804u), 0x001fu);
+    CHECK_EQ(g.voodoo.read8(lfb + 0x807u), 0xffu);
+
+    g.swap();
+    CHECK_EQ(g.pixel(width - 1u, 0), 0x00ffff00u);
+    CHECK_EQ(g.pixel(0, 1), 0x00ff0000u);
+    CHECK_EQ(g.pixel(1, 1), 0x0000ff00u);
+    CHECK_EQ(g.pixel(2, 1), 0x000000ffu);
+    CHECK_EQ(g.pixel(3, 1), 0x00ffffffu);
+    CHECK_EQ(g.pixel(4, 1), 0u);
+    CHECK_EQ(g.pixel(0, 2), 0u);
+}
+
+TEST(voodoo_lfb_pci_pitch_32bit_and_depth_writes) {
+    Gpu g;
+    constexpr u32 width = 640;
+    constexpr u32 lfb = 0x400000u;
+    g.voodoo.write_reg(0x20c, (16u << 16) | width);
+    g.voodoo.write_reg(0x114, 0x54u); // 24-bit RGB, one dword per pixel.
+    g.voodoo.write32(lfb + 0x1000u, 0x00ff0000u);
+    g.voodoo.write_reg(0x114, 0x55u); // 32-bit ARGB.
+    g.voodoo.write32(lfb + 0x1004u, 0xff00ff00u);
+    g.voodoo.write32(lfb + width * 4u, 0xff0000ffu); // Outside row 0.
+
+    // Formats 12-14 carry both color and Z in one 32-bit pixel.
+    g.voodoo.write_reg(0x114, 0x5cu);
+    g.voodoo.write32(lfb + 0x1008u, 0x1234001fu);
+    g.voodoo.write_reg(0x114, 0x5du);
+    g.voodoo.write32(lfb + 0x100cu, 0x56787c00u);
+    g.voodoo.write_reg(0x114, 0x5eu);
+    g.voodoo.write32(lfb + 0x1010u, 0x9abcfc00u);
+    g.voodoo.write32(lfb + width * 4u, 0xffff801fu); // Outside row 0.
+    CHECK_EQ(g.voodoo.read32(lfb + 0x800u), 0x07e0f800u);
+    CHECK_EQ(g.voodoo.read16(lfb + 0x804u), 0x001fu);
+
+    g.voodoo.write_reg(0x114, 0x9eu); // Read depth in 16-bit units.
+    CHECK_EQ(g.voodoo.read32(lfb + 0x804u), 0x56781234u);
+    CHECK_EQ(g.voodoo.read16(lfb + 0x808u), 0x9abcu);
+    CHECK_EQ(g.voodoo.read8(lfb + 0x809u), 0x9au);
+
+    g.voodoo.write_reg(0x114, 0x8fu); // Two 16-bit depths per dword.
+    g.voodoo.write32(lfb + 0x810u, 0x24681357u);
+    g.voodoo.write16(lfb + 0x814u, 0xabcdu);
+    g.voodoo.write8(lfb + 0x816u, 0x34u);
+    g.voodoo.write8(lfb + 0x817u, 0x12u);
+    g.voodoo.write32(lfb + width * 2u, 0xffffffffu);
+    CHECK_EQ(g.voodoo.read32(lfb + 0x810u), 0x24681357u);
+    CHECK_EQ(g.voodoo.read32(lfb + 0x814u), 0x1234abcdu);
+    CHECK_EQ(g.voodoo.read32(lfb + 0x800u), 0u);
+    CHECK_EQ(g.voodoo.read32(lfb + width * 2u), 0u);
+
+    g.swap();
+    CHECK_EQ(g.pixel(0, 1), 0x00ff0000u);
+    CHECK_EQ(g.pixel(1, 1), 0x0000ff00u);
+    CHECK_EQ(g.pixel(2, 1), 0x000000ffu);
+    CHECK_EQ(g.pixel(3, 1), 0x00ff0000u);
+    CHECK_EQ(g.pixel(4, 1), 0x00ff0000u);
+    CHECK_EQ(g.pixel(0, 2), 0u);
+    CHECK_EQ(g.pixel(width - 1u, 0), 0u);
 }
 
 TEST(voodoo_scanout_rgb565_all_values_and_refresh) {
@@ -781,7 +885,7 @@ TEST(voodoo_scanout_rgb565_all_values_and_refresh) {
     constexpr u32 lfb = 0x400000u;
     g.voodoo.write_reg(0x20c, (height << 16) | width);
     g.voodoo.write_reg(0x114, 0x50); // Read/write back buffer.
-    for (u32 i = 0; i < count; ++i) g.voodoo.write16(lfb + i * 2, u16(i));
+    for (u32 i = 0; i < count; ++i) g.voodoo.write16(lfb + 2u * (1024u * (i / width) + i % width), u16(i));
     g.swap();
 
     const VideoFrame f = g.voodoo.frame();
@@ -794,7 +898,7 @@ TEST(voodoo_scanout_rgb565_all_values_and_refresh) {
     }
 
     g.voodoo.write_reg(0x114, 0); // Front writes are visible on refresh.
-    g.voodoo.write16(lfb + (count - 1) * 2, 0xa32fu);
+    g.voodoo.write16(lfb + 2u * (1024u * (height - 1u) + width - 1u), 0xa32fu);
     g.voodoo.tick(4'000'000);
     const VideoFrame refreshed = g.voodoo.frame();
     CHECK_EQ(refreshed.serial, f.serial + 1);
@@ -811,7 +915,7 @@ TEST(voodoo_scanout_plane_spacing_and_short_vram) {
         g.voodoo.write_reg(0x218, pages << 11);
         g.voodoo.write_reg(0x114, 0x50);
         for (u32 i = 0; i < count; ++i) {
-            g.voodoo.write16(0x400000u + i * 2, u16(0x8001u | (i * 7u)));
+            g.voodoo.write16(0x400000u + 2u * (1024u * (i / width) + i % width), u16(0x8001u | (i * 7u)));
         }
         g.swap();
 
@@ -1585,13 +1689,13 @@ TEST(voodoo_texture_alpha_test) {
 TEST(voodoo_lfb_depth_color_format) {
     Gpu g;
     g.voodoo.write_reg(0x114, 0x0000001cu); // format 12, back buffer
-    const u32 offset = (4u * 640u + 4u) * 4u;
+    const u32 offset = (4u * 1024u + 4u) * 4u;
     g.voodoo.write32(0x400000u + offset, 0x4321f800u); // Z high, RGB565 low
     g.swap();
     CHECK_EQ(g.pixel(4, 4), 0x00ff0000u);
 
     g.voodoo.write_reg(0x114, 0x0000009cu); // format 12, read depth buffer
-    CHECK_EQ(g.voodoo.read16(0x400000u + (4u * 640u + 4u) * 2u), 0x4321u);
+    CHECK_EQ(g.voodoo.read16(0x400000u + (4u * 1024u + 4u) * 2u), 0x4321u);
 }
 
 TEST(voodoo_register_writes_through_bus) {
@@ -1735,7 +1839,7 @@ TEST(voodoo_direct_texture_matches_generic_pipeline) {
         CHECK_EQ(g->voodoo.read_reg(0x150), 0u);
         CHECK_EQ(g->voodoo.read_reg(0x158), 0u);
         g->voodoo.write_reg(0x114, 2u << 6); // LFB depth read.
-        const auto depth = [&](int x, int y) { return g->voodoo.read16(lfb + 2u * (640u * y + x)); };
+        const auto depth = [&](int x, int y) { return g->voodoo.read16(lfb + 2u * (1024u * y + x)); };
         CHECK_EQ(depth(65, 1), 77u);
         CHECK_EQ(depth(65, 17), 32781u);
         CHECK_EQ(depth(65, 33), 140u);
@@ -1749,7 +1853,7 @@ TEST(voodoo_direct_texture_matches_generic_pipeline) {
         CHECK_EQ(reference.voodoo.read_reg(0x140), g->voodoo.read_reg(0x140));
         for (unsigned y = 0; y < 64; ++y) {
             for (unsigned x = 0; x < 96; ++x) {
-                const u32 address = lfb + 2u * (640u * y + x);
+                const u32 address = lfb + 2u * (1024u * y + x);
                 CHECK_EQ(reference.voodoo.read16(address), g->voodoo.read16(address));
             }
         }
@@ -1770,7 +1874,7 @@ TEST(voodoo_direct_texture_matches_generic_pipeline) {
         check_same_counters(reference.voodoo, g->voodoo);
         for (unsigned y = 0; y < 55; ++y) {
             for (unsigned x = 0; x < 55; ++x) {
-                const u32 address = lfb + 2u * (640u * y + x);
+                const u32 address = lfb + 2u * (1024u * y + x);
                 CHECK_EQ(reference.voodoo.read16(address), g->voodoo.read16(address));
             }
         }
@@ -1848,10 +1952,10 @@ TEST(voodoo_parallel_preserves_draw_upload_and_lfb_order) {
         g->voodoo.write32(texture, 0x001f001fu); // Reuse the exact same texels.
         g->triangle(0, 0, 40, 0, 0, 40, 0xffffff, 255, 100);
         CHECK_EQ(g->voodoo.read32(texture), 0x001f001fu);
-        CHECK_EQ(g->voodoo.read32(lfb + 2 * (5 * 640 + 5)), 0x001f001fu);
-        CHECK_EQ(g->voodoo.read16(lfb + 2 * (5 * 640 + 60)), 0xf800u);
+        CHECK_EQ(g->voodoo.read32(lfb + 2 * (5 * 1024 + 5)), 0x001f001fu);
+        CHECK_EQ(g->voodoo.read16(lfb + 2 * (5 * 1024 + 60)), 0xf800u);
         g->voodoo.write_reg(0x114, (1u << 6) | (1u << 4)); // LFB writes to back.
-        g->voodoo.write16(lfb + 2 * (5 * 640 + 5), 0x07e0u);
+        g->voodoo.write16(lfb + 2 * (5 * 1024 + 5), 0x07e0u);
 
         setup_texture(*g, 5u << 8);
         g->voodoo.write32(texture, 0);
@@ -1953,14 +2057,14 @@ TEST(voodoo_async_batches_order_uploads_and_drain_active_work) {
     CHECK_EQ(parallel.voodoo.raster_stats().batches, 2u);
     CHECK_EQ(parallel.voodoo.raster_stats().worker_pixels, u64(reference.voodoo.read_reg(0x14c)));
     for (Gpu* g : {&reference, &parallel}) {
-        CHECK_EQ(g->voodoo.read16(lfb + 2 * (4 * 640 + 4)), 0xf800u);
-        CHECK_EQ(g->voodoo.read16(lfb + 2 * (4 * 640 + 68)), 0x001fu);
+        CHECK_EQ(g->voodoo.read16(lfb + 2 * (4 * 1024 + 4)), 0xf800u);
+        CHECK_EQ(g->voodoo.read16(lfb + 2 * (4 * 1024 + 68)), 0x001fu);
 
         g->voodoo.write32(texture, 0x07e007e0u);
         for (unsigned n = 0; n < 128; ++n)
             g->triangle(128, 0, 160, 0, 128, 32, 0xffffff);
         // The LFB read is itself the first barrier for this active batch.
-        CHECK_EQ(g->voodoo.read16(lfb + 2 * (4 * 640 + 132)), 0x07e0u);
+        CHECK_EQ(g->voodoo.read16(lfb + 2 * (4 * 1024 + 132)), 0x07e0u);
         g->swap();
     }
     CHECK_EQ(parallel.voodoo.raster_stats().batches, 3u);
@@ -2091,11 +2195,11 @@ TEST(voodoo_parallel_save_and_load_pending_commands) {
     CHECK_EQ(v.frames(), 0u);
     CHECK_EQ(v.display_swap_generation(), live_swap_generation);
     CHECK_EQ(v.read32(0x800000), 0xf800f800u);
-    CHECK_EQ(v.read32(0x400000u + 2 * (10 * 640 + 10)), 0x07e007e0u);
+    CHECK_EQ(v.read32(0x400000u + 2 * (10 * 1024 + 10)), 0x07e007e0u);
     CHECK_EQ(v.triangles(), 129u);
     CHECK(v.read_reg(0x15c) > 0);
     CHECK_EQ(v.raster_stats().worker_pixels, 0u);
     v.write_reg(0x080, 0); // The restored texture must reach the workers.
-    CHECK_EQ(v.read32(0x400000u + 2 * (10 * 640 + 10)), 0xf800f800u);
+    CHECK_EQ(v.read32(0x400000u + 2 * (10 * 1024 + 10)), 0xf800f800u);
     CHECK(v.raster_stats().worker_pixels > 0);
 }
