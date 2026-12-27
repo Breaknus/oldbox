@@ -9,6 +9,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(OLDBOX_WITH_SDL "Build the SDL3 frontend" ON)
 option(OLDBOX_BUILD_TESTS "Build unit and integration tests" ON)
 option(OLDBOX_FETCH_SDL "Fetch SDL3 when no system package is found" ON)
+option(OLDBOX_MACOS_FULL_LTO "Enable full link-time optimization for supported macOS Release builds" OFF)
 
 # OldBox runs a REAL Award BIOS dump (assets/bios/EP-ZXA.bin) provided
 # via --bios / assets.
@@ -159,6 +160,19 @@ if(OLDBOX_BUILD_TESTS)
     add_test(NAME oldbox_tests COMMAND oldbox_tests)
     # Tests use the asset paths published in the repository (assets/...).
     set_tests_properties(oldbox_tests PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
+
+if(OLDBOX_MACOS_FULL_LTO)
+    set(oldbox_mac_release_lto_flag "$<$<AND:$<PLATFORM_ID:Darwin>,$<CXX_COMPILER_ID:AppleClang>,$<CONFIG:Release>>:-flto=full>")
+    foreach(target IN ITEMS oldbox_core oldbox oldbox_scans)
+        target_compile_options(${target} PRIVATE "${oldbox_mac_release_lto_flag}")
+    endforeach()
+    if(TARGET oldbox_tests)
+        target_compile_options(oldbox_tests PRIVATE "${oldbox_mac_release_lto_flag}")
+        target_link_options(oldbox_tests PRIVATE "${oldbox_mac_release_lto_flag}")
+    endif()
+    target_link_options(oldbox PRIVATE "${oldbox_mac_release_lto_flag}")
+    target_link_options(oldbox_scans PRIVATE "${oldbox_mac_release_lto_flag}")
 endif()
 
 install(TARGETS oldbox RUNTIME DESTINATION bin)
