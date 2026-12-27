@@ -1230,14 +1230,37 @@ u32 S3Trio64::v_total_lines() const {
     return crtc_v_total(crtc_, (crtc_[0x42] & 0x20) != 0);
 }
 
-double S3Trio64::refresh_hz() const {
-    update_timing();
-    const double dots = double(h_total_chars()) * double((seq_[0x01] & 0x01) ? 8 : 9) *
+bool S3Trio64::high_color_character_clock() const {
+    // Enhanced high-color mode: CR50 selects two bytes/pixel and CR67
+    // selects RAMDAC mode 9 or 10. The option ROM programs four pixels per
+    // CRTC character in this combination (Sections 8.1.3 and 11.4).
+    const int dac_mode = crtc_[0x67] >> 4;
+    return (attr_[0x10] & 0x01) && (crtc_[0x3A] & 0x10) &&
+           (crtc_[0x50] & 0x30) == 0x10 && (dac_mode == 3 || dac_mode == 5);
+}
+
+double S3Trio64::crtc_refresh_hz() const {
+    const int dots_per_char = high_color_character_clock() ? 4 : ((seq_[0x01] & 0x01) ? 8 : 9);
+    const double dots = double(h_total_chars()) * double(dots_per_char) *
                         double(v_total_lines());
     if (dots <= 0.0 || !(dclk_hz_ > 0.0)) return 60.0;
     const double hz = dclk_hz_ / dots;
     if (!(hz >= 10.0 && hz <= 240.0)) return 60.0;
     return hz;
+}
+
+double S3Trio64::refresh_hz() const {
+    update_timing();
+    return crtc_refresh_hz();
+}
+
+void S3Trio64::update_frame_period() const {
+    update_clock();
+    // The host surface is paced at 60 Hz by default (like the emulator's
+    // other video devices); OLDBOX_S3_CRTC_PACING=1 drives the frame clock at
+    // the real CRTC refresh rate instead.
+    const double hz = std::getenv("OLDBOX_S3_CRTC_PACING") ? crtc_refresh_hz() : 60.0;
+    cycles_per_frame_ = std::max<u64>(1, u64(double(cpu_mhz_) * 1.0e6 / hz));
 }
 
 std::string S3Trio64::status() const {
@@ -1487,6 +1510,8 @@ void S3Trio64::update_timing() const {
         int per_char = 8;
         if (m.bpp == 8)
             per_char = ((adv_func_ & 0x0001u) && (crtc_[0x3A] & 0x10)) ? 8 : 4;
+        else if (high_color_character_clock())
+            per_char = 4;
         else if (m.packed4)
             per_char = 16;
         m.width = m.hde * per_char;
@@ -1500,18 +1525,7 @@ void S3Trio64::update_timing() const {
     width_ = m.width;
     height_ = m.height;
 
-    // Frame period from the CRTC timing and the synthesised dot clock.  If
-    // the registers do not describe a plausible video mode (mid mode-set,
-    // zeroed timing) fall back to 60 Hz so the frontend keeps running.
-    update_clock();
-    const double dots = double(h_total_chars()) * double(m.char_w) * double(v_total_lines());
-    double hz = (dots > 0.0) ? dclk_hz_ / dots : 0.0;
-    if (!(hz >= 10.0 && hz <= 240.0)) hz = 60.0;
-    // The host surface is paced at 60 Hz by default (like the emulator's
-    // other video devices); OLDBOX_S3_CRTC_PACING=1 drives the frame clock at
-    // the real CRTC refresh rate instead.
-    if (!std::getenv("OLDBOX_S3_CRTC_PACING")) hz = 60.0;
-    cycles_per_frame_ = std::max<u64>(1, u64(double(cpu_mhz_) * 1.0e6 / hz));
+    update_frame_period();
 }
 
 // ---------------------------------------------------------------------------
@@ -2309,13 +2323,7 @@ VideoFrame S3Trio64::frame() const {
 
 void S3Trio64::tick(u64 cpu_cycles) {
     // Recompute the CRTC-derived frame period; a mode set can change it.
-    update_clock();
-    const double dots = double(h_total_chars()) * double((seq_[0x01] & 0x01) ? 8 : 9) *
-                        double(v_total_lines());
-    double hz = (dots > 0.0) ? dclk_hz_ / dots : 60.0;
-    if (!(hz >= 10.0 && hz <= 240.0)) hz = 60.0;
-    if (!std::getenv("OLDBOX_S3_CRTC_PACING")) hz = 60.0;
-    cycles_per_frame_ = std::max<u64>(1, u64(double(cpu_mhz_) * 1.0e6 / hz));
+    update_frame_period();
     tick_acc_ += cpu_cycles;
     if (tick_acc_ >= cycles_per_frame_) {
         const u64 elapsed = tick_acc_ / cycles_per_frame_;
