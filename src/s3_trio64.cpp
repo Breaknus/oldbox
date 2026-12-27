@@ -2593,6 +2593,36 @@ void S3Trio64::engine_blit(u16 cmd) {
     const int dx = int(eng_.step_x), dy = int(eng_.step_y);
     const bool xpos = (cmd & 0x0020) != 0;
     const bool ypos = (cmd & 0x0080) != 0;
+
+    // Unconditional display-memory NEW with full byte masks is a byte copy.
+    // PIX_CNTL=00 always selects foreground and leaves the pixel stream alone.
+    if (xpos && ypos && mode_.bpp == 8 && !mode_.planar &&
+        (eng_.pix_cntl & 0x00C0u) == 0 && (eng_.mix_fg & 0x006Fu) == 0x0067u &&
+        (eng_.rd_mask & 0xFFu) == 0xFFu && (eng_.wrt_mask & 0xFFu) == 0xFFu &&
+        (eng_.multi_misc & 0x0120u) == 0 && // no colour compare or inverted clip
+        engine_clip(dx, dy) && engine_clip(dx + width - 1, dy + height - 1)) {
+        // Compute both complete address ranges in wide arithmetic before
+        // taking any pointers; the scalar path handles out-of-range pixels.
+        const u64 stride = engine_stride();
+        const u64 src = u64(engine_src_base()) + u64(sy) * stride + u64(sx);
+        const u64 dst = u64(engine_dst_base()) + u64(dy) * stride + u64(dx);
+        const u64 span = u64(height - 1) * stride + u64(width);
+        if (stride && vram_.size() <= std::numeric_limits<u32>::max() &&
+            src + span <= vram_.size() && dst + span <= vram_.size() &&
+            (src + u64(width) <= dst || dst + u64(width) <= src)) {
+            // Both pitches are the same, so every corresponding pair of
+            // rows is disjoint. Copy in command order: a written row may
+            // modify a later source row, just as in the scalar engine.
+            for (int j = 0; j < height; ++j) {
+                const u64 offset = u64(j) * stride;
+                std::memcpy(vram_.data() + dst + offset, vram_.data() + src + offset,
+                            std::size_t(width));
+            }
+            dirty();
+            return;
+        }
+    }
+
     for (int j = 0; j < height; ++j) {
         const int yy = ypos ? sy + j : sy - j;
         const int ddy = ypos ? dy + j : dy - j;
