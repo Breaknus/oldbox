@@ -469,3 +469,59 @@ TEST(sdl_frame_loop_pause_and_quit_with_accumulated_lag) {
     CHECK_EQ(quit.pacing.next_frame, deadline);
     CHECK_EQ(quit.polls, 73);
 }
+
+TEST(sdl_frame_loop_active_audio_resyncs_accumulated_swap_lag) {
+    for (bool audio_active : {true, false}) {
+        GuestBatch batch;
+        batch.pacing.audio_active = audio_active;
+        slow_swaps(batch, 72);
+        // With active output the old lag limit has reset the deadline four
+        // times. Silent pacing still retains the original guest timeline.
+        const u64 deadline = audio_active ? 64 * 25'000'000ull + 8 * sdl_frame_ns
+                                         : 72 * sdl_frame_ns;
+        CHECK_EQ(batch.pacing.next_frame, deadline);
+        CHECK_EQ(batch.pacing.carried_lag, audio_active ? 0u : batch.ticks - deadline);
+
+        batch.step_ns = 10'000'000ull;
+        while (batch.ticks + batch.step_ns <= 3'000'000'000ull) {
+            CHECK(batch.ticks >= batch.pacing.next_frame);
+            CHECK_EQ(batch.run(), 1);
+            batch.render_and_wait();
+        }
+        CHECK_EQ(batch.input_at_step.size(), audio_active ? 148u : 180u);
+        CHECK_EQ(batch.polls, batch.input_at_step.size());
+        CHECK_EQ(batch.ticks, batch.pacing.next_frame);
+        CHECK_EQ(batch.pacing.carried_lag, 0u);
+    }
+}
+
+TEST(sdl_frame_loop_active_audio_uses_absolute_lag_limit_after_render) {
+    for (u64 excess : {0ull, 1ull}) {
+        GuestBatch batch;
+        batch.pacing.audio_active = true;
+        slow_swaps(batch, 4);
+        batch.step_ns = sdl_frame_ns;
+        const u64 deadline = batch.pacing.next_frame + sdl_frame_ns;
+        CHECK_EQ(batch.run(), 1);
+        CHECK_EQ(batch.pacing.next_frame, deadline);
+        CHECK_EQ(batch.result.deferred_frames, 2);
+        const u64 end_render = deadline + 100'000'000ull + 2 * sdl_frame_ns + excess;
+        CHECK_EQ(batch.render_and_wait(end_render - batch.ticks), 0u);
+        CHECK_EQ(batch.pacing.next_frame, excess ? batch.ticks : deadline);
+    }
+}
+
+TEST(sdl_frame_loop_active_audio_uses_absolute_long_stall_limit_before_render) {
+    for (u64 excess : {0ull, 1ull}) {
+        GuestBatch batch;
+        batch.pacing.audio_active = true;
+        slow_swaps(batch, 4);
+        const u64 deadline = batch.pacing.next_frame + sdl_frame_ns;
+        batch.step_ns = deadline + 500'000'000ull + excess - batch.ticks;
+        CHECK_EQ(batch.run(), 1);
+        CHECK_EQ(batch.pacing.next_frame, excess ? batch.ticks : deadline);
+        CHECK_EQ(batch.result.deferred_frames, excess ? 0 : 2);
+        CHECK_EQ(batch.render_and_wait(), 0u);
+        CHECK_EQ(batch.pacing.next_frame, batch.ticks);
+    }
+}

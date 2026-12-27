@@ -801,7 +801,7 @@ int run_sdl_frontend(Machine& machine) {
         while (running() && SDL_PollEvent(&e)) handle_event(st, machine, e);
         if (use_stdin_console && running()) drain_stdin(st, *feed);
     };
-    SdlFramePacing pacing{SDL_GetTicksNS()};
+    SdlFramePacing pacing{SDL_GetTicksNS(), 0, st.audio && machine.audio()};
     u64 title_timer = 0;
     while (running()) {
         // One profiler frame = one iteration of the frontend loop, so the
