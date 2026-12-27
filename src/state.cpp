@@ -111,11 +111,11 @@ public:
         w.pod<u8>(0);
     }
 
-    static void load(Machine& m, StateReader& r) {
+    static void load(Machine& m, StateReader& r, u32 file_version) {
         const u32 ver = [&] { u32 v = 0; r.pod(v); return v; }();
         if (ver != 2 && ver != 3) throw Error("unsupported save-state section version");
         load_machine(m, r);
-        load_cpu(m.cpu_, r);
+        load_cpu(m.cpu_, r, file_version);
         load_bus(m.bus_, r);
         if (m.flash_) load_flash(*m.flash_, r);
         load_pci_bus(m.pci_, r);
@@ -212,9 +212,35 @@ private:
         if (c.seg_override_) w.pod(u8(*c.seg_override_));
     }
 
-    static void load_cpu(Cpu& c, StateReader& r) {
-        r.pod(c.state_);
-        r.pod(c.smm_saved_);
+    static void load_cpu_registers(CpuState& state, StateReader& r, u32 file_version) {
+        if (file_version == state_legacy_cpu_version) {
+            // v8 wrote the entire same-host CpuState object. Only the eight
+            // FpuReg layouts changed; read their old values separately so
+            // padding bytes cannot become valid exact register payloads.
+            struct LegacyFpuReg { long double value; bool empty; };
+            static_assert(std::is_standard_layout_v<CpuState>);
+            static_assert(alignof(LegacyFpuReg) == alignof(FpuReg));
+            static_assert(offsetof(CpuState, mmx) == offsetof(CpuState, fpu) + sizeof(FpuReg) * 8);
+            static_assert(((sizeof(FpuReg) - sizeof(LegacyFpuReg)) * 8) % alignof(CpuState) == 0);
+            r.bytes(&state, offsetof(CpuState, fpu));
+            for (auto& reg : state.fpu) {
+                LegacyFpuReg legacy{};
+                r.pod(legacy);
+                reg = {legacy.value, legacy.empty};
+            }
+            r.bytes(reinterpret_cast<u8*>(&state) + offsetof(CpuState, mmx),
+                    sizeof(CpuState) - offsetof(CpuState, mmx));
+        } else {
+            r.pod(state);
+        }
+        if (state.fpu_top < 0 || state.fpu_top > 7) throw Error("invalid save-state x87 stack pointer");
+        for (const auto& reg : state.fpu)
+            if (reg.ext80_valid > 1) throw Error("invalid save-state x87 payload marker");
+    }
+
+    static void load_cpu(Cpu& c, StateReader& r, u32 file_version) {
+        load_cpu_registers(c.state_, r, file_version);
+        load_cpu_registers(c.smm_saved_, r, file_version);
         r.pod(c.smm_saved_ldt_base_); r.pod(c.smm_saved_ldt_limit_);
         r.pod(c.smm_saved_tr_base_); r.pod(c.smm_saved_tr_limit_);
         r.pod(c.smm_saved_tr_selector_); r.pod(c.smm_saved_tr_32bit_);
@@ -886,7 +912,7 @@ private:
 public:
     // Used by save_machine_state()/load_machine_state().
     static void save_machine_all(const Machine& m, StateWriter& w) { save(m, w); }
-    static void load_machine_all(Machine& m, StateReader& r) { load(m, r); }
+    static void load_machine_all(Machine& m, StateReader& r, u32 file_version) { load(m, r, file_version); }
 };
 
 void save_machine_state(const Machine& machine, const std::string& path) {
@@ -912,7 +938,7 @@ void load_machine_state(Machine& machine, const std::string& path) {
     std::memcpy(&h, file.data(), sizeof h);
     if (std::memcmp(h.magic, state_magic, sizeof h.magic) != 0)
         throw Error("not an OldBox save state");
-    if (h.version != state_version)
+    if (h.version != state_version && h.version != state_legacy_cpu_version)
         throw Error(std::format("unsupported save-state version {}", h.version));
     if (h.header_size != sizeof(StateHeader))
         throw Error("unsupported save-state header size");
@@ -923,7 +949,7 @@ void load_machine_state(Machine& machine, const std::string& path) {
     if (h.config_hash != StateCodec::config_hash(machine))
         throw Error("save state was created for a different machine/media configuration");
     StateReader reader(payload);
-    StateCodec::load_machine_all(machine, reader);
+    StateCodec::load_machine_all(machine, reader, h.version);
     if (!reader.ok() || reader.remaining() != 0)
         throw Error("save state has trailing or truncated data");
     logf(LogLevel::info, "state", "loaded {} ({})", path, format_bytes(file.size()));

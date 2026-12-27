@@ -717,7 +717,7 @@ void Cpu::execute_0f() {
         break;
     }
     case 0x77: // EMMS
-        for (auto& r : state_.fpu) r.empty = true;
+        for (auto& r : state_.fpu) { r.empty = true; r.ext80_valid = 0; }
         state_.fpu_tag = 0xffff;
         break;
     case 0x7e: { // MOVD r/m32, mm
@@ -854,7 +854,7 @@ void Cpu::execute_0f() {
     if (mmx && op != 0x77) {
         state_.fpu_top = 0;
         state_.fpu_tag = 0;
-        for (auto& r : state_.fpu) r.empty = false;
+        for (auto& r : state_.fpu) { r.empty = false; r.ext80_valid = 0; }
     }
 }
 

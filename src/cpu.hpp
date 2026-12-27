@@ -51,6 +51,11 @@ struct Descriptor {
 struct FpuReg {
     long double value = 0.0L;
     bool empty = true;
+    // An exact 80-bit guest representation from a data-transfer instruction.
+    // The host value remains the approximation used by arithmetic operations.
+    u8 ext80_valid = 0;
+    u16 ext80_sign_exp = 0;
+    u64 ext80_significand = 0;
 };
 
 struct CpuState {
@@ -450,9 +455,21 @@ private:
     bool jit_enabled_ = true;
     // Shared physical stack mutations. The public helpers refresh the tag
     // immediately; native x87 blocks refresh it after their retired prefix.
-    void fpu_push_without_tag(long double v) {
+    [[nodiscard]] const FpuReg& fpu_st_register(int i) const {
+        return state_.fpu[(state_.fpu_top + i) & 7];
+    }
+    void fpu_push_without_tag(FpuReg r) {
         state_.fpu_top = (state_.fpu_top - 1) & 7;
-        fpu_set_st_without_tag(0, v);
+        fpu_set_st_without_tag(0, r);
+    }
+    void fpu_push_without_tag(long double v) { fpu_push_without_tag(FpuReg{v, false}); }
+    void fpu_push(FpuReg r) {
+        fpu_push_without_tag(r);
+        fpu_update_tag();
+    }
+    void fpu_set_st(int i, FpuReg r) {
+        fpu_set_st_without_tag(i, r);
+        fpu_update_tag();
     }
     long double fpu_pop_without_tag(bool& empty) {
         auto& r = state_.fpu[state_.fpu_top];
@@ -462,11 +479,11 @@ private:
         state_.fpu_top = (state_.fpu_top + 1) & 7;
         return v;
     }
-    void fpu_set_st_without_tag(int i, long double v) {
-        auto& r = state_.fpu[(state_.fpu_top + i) & 7];
-        r.value = v;
+    void fpu_set_st_without_tag(int i, FpuReg r) {
         r.empty = false;
+        state_.fpu[(state_.fpu_top + i) & 7] = r;
     }
+    void fpu_set_st_without_tag(int i, long double v) { fpu_set_st_without_tag(i, FpuReg{v, false}); }
     using NativeX87 = bool (*)(Cpu*, u32 ip, u32 opcode, u8* ram) noexcept;
     static NativeX87 native_x87(u8 opcode, u8 modrm);
     template<u8 Opcode, u8 Kind, bool Memory>

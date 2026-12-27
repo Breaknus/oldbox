@@ -10,10 +10,7 @@
 namespace oldbox {
 namespace {
 
-[[nodiscard]] long double from_ext80(const u8* p) {
-    const u64 mant = u64(p[0]) | (u64(p[1]) << 8) | (u64(p[2]) << 16) | (u64(p[3]) << 24) |
-                     (u64(p[4]) << 32) | (u64(p[5]) << 40) | (u64(p[6]) << 48) | (u64(p[7]) << 56);
-    const u16 se = u16(p[8]) | (u16(p[9]) << 8);
+[[nodiscard]] long double ext80_value(u64 mant, u16 se) {
     const int exp = se & 0x7fff;
     const bool sign = (se & 0x8000) != 0;
     if (exp == 0x7fff) {
@@ -25,6 +22,71 @@ namespace {
     v = std::ldexp(v, (exp ? exp : 1) - 16383);
     return sign ? -v : v;
 }
+
+[[nodiscard]] FpuReg from_ext80(const u8* p) {
+    const u64 mant = u64(le32(p)) | (u64(le32(p + 4)) << 32);
+    const u16 se = u16(p[8]) | (u16(p[9]) << 8);
+    return {ext80_value(mant, se), false, 1, se, mant};
+}
+
+[[nodiscard]] FpuReg from_i64(u64 bits) {
+    const bool negative = (bits >> 63) != 0;
+    const u64 magnitude = negative ? u64(0) - bits : bits;
+    u64 mant = 0;
+    u16 se = 0;
+    if (magnitude) {
+        const int shift = std::countl_zero(magnitude);
+        mant = magnitude << shift;
+        se = u16((16383 + 63 - shift) | (negative ? 0x8000 : 0));
+    }
+    return {static_cast<long double>(std::bit_cast<i64>(bits)), false, 1, se, mant};
+}
+
+[[nodiscard]] FpuReg change_sign(FpuReg r, bool absolute) {
+    r.value = absolute ? std::fabs(r.value) : -r.value;
+    if (r.ext80_valid) {
+        if (absolute) r.ext80_sign_exp &= 0x7fff;
+        else r.ext80_sign_exp ^= 0x8000;
+    }
+    return r;
+}
+
+// Convert a preserved extended-real transfer to an integer without using the
+// host floating-point mantissa. The remainder is retained for guest RC even
+// when the host has already rounded the cached value to a different integer.
+[[nodiscard]] bool round_ext80_to_i64(const FpuReg& r, u16 control, i64& result) {
+    const int exp = r.ext80_sign_exp & 0x7fff;
+    const bool negative = (r.ext80_sign_exp & 0x8000) != 0;
+    const u64 mant = r.ext80_significand;
+    constexpr u64 sign_bit = u64(1) << 63;
+    if (exp == 0x7fff || (exp != 0 && !(mant & sign_bit))) return false;
+    const int shift = 63 + 16383 - std::max(exp, 1);
+    if (shift < 0) return false;
+
+    u64 magnitude = 0;
+    u64 remainder = mant;
+    if (shift < 64) {
+        magnitude = mant >> shift;
+        remainder = mant & ((u64(1) << shift) - 1);
+    }
+    if (remainder) {
+        switch (control & 0x0c00u) {
+        case 0x0400: if (negative) ++magnitude; break;
+        case 0x0800: if (!negative) ++magnitude; break;
+        case 0x0c00: break;
+        default:
+            if (shift <= 64) {
+                const u64 half = u64(1) << (shift - 1);
+                if (remainder > half || (remainder == half && (magnitude & 1))) ++magnitude;
+            }
+            break;
+        }
+    }
+    if (magnitude > (negative ? sign_bit : sign_bit - 1)) return false;
+    result = std::bit_cast<i64>(negative ? u64(0) - magnitude : magnitude);
+    return true;
+}
+
 [[nodiscard]] long double from_bcd80(const u8* p) {
     long double v = 0.0L;
     for (int i = 8; i >= 0; --i) {
@@ -64,6 +126,18 @@ void to_ext80(long double v, u8* p) {
     p[8] = u8(exp);
     p[9] = u8((exp >> 8) | (std::signbit(v) ? 0x80 : 0));
 }
+
+void to_ext80(const FpuReg& r, u8* p) {
+    if (!r.ext80_valid) {
+        to_ext80(r.value, p);
+        return;
+    }
+    put_le32(p, u32(r.ext80_significand));
+    put_le32(p + 4, u32(r.ext80_significand >> 32));
+    p[8] = u8(r.ext80_sign_exp);
+    p[9] = u8(r.ext80_sign_exp >> 8);
+}
+
 }
 
 void Cpu::execute_x87(u8 opcode) {
@@ -212,35 +286,38 @@ void Cpu::execute_x87(u8 opcode) {
     auto pop = [&] { bool empty; const long double v = fpu_pop(empty); if (empty) invalid(); return v; };
     auto st0 = [&] { return fpu_st(0); };
     auto setst = [&](int i, long double v) { fpu_set_st(i, v); };
-    auto out_of_range = [&](long double v) {
-        return !std::isfinite(v) || v >= 9223372036854775808.0L || v < -9223372036854775808.0L;
-    };
-    auto round_to_int = [&](long double v) -> i64 {
-        if (out_of_range(v)) { invalid(); return std::numeric_limits<i64>::min(); }
+    auto round_to_int = [&](i64& result) {
+        const auto& r = fpu_st_register(0);
+        if (r.ext80_valid) return round_ext80_to_i64(r, state_.fpu_control, result);
+        long double v = r.value;
         switch (state_.fpu_control & 0x0c00u) {
-        case 0x0400: return i64(std::floor(v)); // round down
-        case 0x0800: return i64(std::ceil(v));  // round up
-        case 0x0c00: return i64(std::trunc(v)); // truncate
-        default: return i64(std::nearbyint(v)); // nearest, ties to even
+        case 0x0400: v = std::floor(v); break;
+        case 0x0800: v = std::ceil(v); break;
+        case 0x0c00: v = std::trunc(v); break;
+        default: v = std::nearbyint(v); break;
         }
+        if (!std::isfinite(v) || v >= 9223372036854775808.0L || v < -9223372036854775808.0L)
+            return false;
+        result = i64(v);
+        return true;
     };
     auto store_i32 = [&](u32 off, SegReg seg, bool popit) {
-        const long double v = st0();
-        if (!std::isfinite(v) || v < -2147483648.0L || v >= 2147483648.0L) {
+        i64 v;
+        if (!round_to_int(v) || v < std::numeric_limits<i32>::min() || v > std::numeric_limits<i32>::max()) {
             invalid();
             write_mem(off, 0x80000000u, 4, seg);
         } else {
-            write_mem(off, u32(round_to_int(v)), 4, seg);
+            write_mem(off, u32(v), 4, seg);
         }
         if (popit) pop();
     };
     auto store_i16 = [&](u32 off, SegReg seg, bool popit) {
-        const long double v = st0();
-        if (!std::isfinite(v) || v < -32768.0L || v >= 32768.0L) {
+        i64 v;
+        if (!round_to_int(v) || v < std::numeric_limits<i16>::min() || v > std::numeric_limits<i16>::max()) {
             invalid();
             write_mem(off, 0x8000u, 2, seg);
         } else {
-            write_mem(off, u32(round_to_int(v)) & 0xffffu, 2, seg);
+            write_mem(off, u32(v) & 0xffffu, 2, seg);
         }
         if (popit) pop();
     };
@@ -290,15 +367,15 @@ void Cpu::execute_x87(u8 opcode) {
             switch (m.raw) {
             case 0xc0: case 0xc1: case 0xc2: case 0xc3:
             case 0xc4: case 0xc5: case 0xc6: case 0xc7:
-                fpu_push(fpu_st(m.raw & 7)); break;
+                fpu_push(fpu_st_register(m.raw & 7)); break;
             case 0xc8: case 0xc9: case 0xca: case 0xcb:
             case 0xcc: case 0xcd: case 0xce: case 0xcf: {
                 const int i = m.raw & 7;
-                const long double a = fpu_st(0); fpu_set_st(0, fpu_st(i)); fpu_set_st(i, a); break;
+                const FpuReg a = fpu_st_register(0); fpu_set_st(0, fpu_st_register(i)); fpu_set_st(i, a); break;
             }
             case 0xd0: break; // FNOP
-            case 0xe0: fpu_set_st(0, -st0()); break;                 // FCHS
-            case 0xe1: fpu_set_st(0, std::fabs(st0())); break;       // FABS
+            case 0xe0: fpu_set_st(0, change_sign(fpu_st_register(0), false)); break;                 // FCHS
+            case 0xe1: fpu_set_st(0, change_sign(fpu_st_register(0), true)); break;       // FABS
             case 0xe4: compare_status(st0(), 0.0L); break; // FTST
             case 0xe5: set_c(std::signbit(st0()), !std::isfinite(st0()), std::isnan(st0())); break; // FXAM
             case 0xe8: fpu_push(1.0L); break;
@@ -430,7 +507,7 @@ void Cpu::execute_x87(u8 opcode) {
             else if (m.raw < 0xd0) take = zf;
             else if (m.raw < 0xd8) take = cf || zf;
             else take = pf;
-            if (take) fpu_set_st(0, fpu_st(m.rm));
+            if (take) fpu_set_st(0, fpu_st_register(m.rm));
         } else if (m.raw == 0xe9) { compare_status(st0(), fpu_st(1)); pop(); pop(); }
         break;
     case 0xdb:
@@ -440,7 +517,7 @@ void Cpu::execute_x87(u8 opcode) {
             case 2: store_i32(m.offset, m.segment, false); break;
             case 3: store_i32(m.offset, m.segment, true); break;
             case 5: { u8 b[10]{}; for (int i = 0; i < 10; ++i) b[i] = u8(read_mem(m.offset + u32(i), 1, m.segment)); fpu_push(from_ext80(b)); break; }
-            case 7: { u8 b[10]; to_ext80(st0(), b); for (int i = 0; i < 10; ++i) write_mem(m.offset + u32(i), b[i], 1, m.segment); pop(); break; }
+            case 7: { u8 b[10]; to_ext80(fpu_st_register(0), b); for (int i = 0; i < 10; ++i) write_mem(m.offset + u32(i), b[i], 1, m.segment); pop(); break; }
             default: break;
             }
         } else if ((m.raw & 0xe0) == 0xc0) {
@@ -450,13 +527,13 @@ void Cpu::execute_x87(u8 opcode) {
             else if (m.raw < 0xd0) take = !zf;
             else if (m.raw < 0xd8) take = !cf && !zf;
             else take = !pf;
-            if (take) fpu_set_st(0, fpu_st(m.rm));
+            if (take) fpu_set_st(0, fpu_st_register(m.rm));
         } else if (m.raw == 0xe2) { fs &= ~0x80ffu; state_.fpu_invalid = false; }
         else if (m.raw == 0xe3) { // FINIT
             state_.fpu_control = 0x037f; state_.fpu_status = 0; state_.fpu_top = 0; state_.fpu_tag = 0xffff;
             state_.fpu_last_ip = 0; state_.fpu_last_cs = 0; state_.fpu_last_op = 0;
             state_.fpu_invalid = false;
-            for (auto& r : state_.fpu) r.empty = true;
+            for (auto& r : state_.fpu) { r.empty = true; r.ext80_valid = 0; }
         }
         else if ((m.raw & 0xf8) == 0xe8 || (m.raw & 0xf8) == 0xf0) {
             set_fcomi_flags(st0(), fpu_st(m.raw & 7));
@@ -499,7 +576,7 @@ void Cpu::execute_x87(u8 opcode) {
                     u8 b[10]{};
                     for (int j = 0; j < 10; ++j) b[j] = u8(read_mem(m.offset + env_size + u32(i * 10 + j), 1, m.segment));
                     const int idx = (state_.fpu_top + i) & 7;
-                    state_.fpu[idx].value = from_ext80(b);
+                    state_.fpu[idx] = from_ext80(b);
                     // The tag word is indexed by physical register number.
                     state_.fpu[idx].empty = ((state_.fpu_tag >> (idx * 2)) & 3) == 3;
                 }
@@ -510,7 +587,7 @@ void Cpu::execute_x87(u8 opcode) {
                 for (int i = 0; i < 8; ++i) {
                     u8 b[10]{};
                     const int idx = (state_.fpu_top + i) & 7;
-                    to_ext80(state_.fpu[idx].empty ? 0.0L : state_.fpu[idx].value, b);
+                    to_ext80(state_.fpu[idx].empty ? FpuReg{} : state_.fpu[idx], b);
                     for (int j = 0; j < 10; ++j) write_mem(m.offset + env_size + u32(i * 10 + j), b[j], 1, m.segment);
                 }
                 // FNSAVE re-initializes the FPU to its FINIT defaults.
@@ -522,7 +599,7 @@ void Cpu::execute_x87(u8 opcode) {
                 state_.fpu_last_cs = 0;
                 state_.fpu_last_op = 0;
                 state_.fpu_invalid = false;
-                for (auto& r : state_.fpu) r.empty = true;
+                for (auto& r : state_.fpu) { r.empty = true; r.ext80_valid = 0; }
                 break;
             }
             case 7: write_rm(m, status_word(), 2); break;
@@ -531,8 +608,8 @@ void Cpu::execute_x87(u8 opcode) {
         } else {
             const u8 sub = m.raw & 0xf8;
             if (sub == 0xc0) state_.fpu[(state_.fpu_top + m.rm) & 7].empty = true;
-            else if (sub == 0xd0) fpu_set_st(m.rm, st0());
-            else if (sub == 0xd8) { fpu_set_st(m.rm, st0()); pop(); }
+            else if (sub == 0xd0) fpu_set_st(m.rm, fpu_st_register(0));
+            else if (sub == 0xd8) { fpu_set_st(m.rm, fpu_st_register(0)); pop(); }
             else if (sub == 0xe0) compare_status(st0(), fpu_st(m.rm));
             else if (sub == 0xe8) { compare_status(st0(), fpu_st(m.rm)); pop(); }
             fpu_update_tag();
@@ -571,9 +648,16 @@ void Cpu::execute_x87(u8 opcode) {
             case 2: store_i16(m.offset, m.segment, false); break;
             case 3: store_i16(m.offset, m.segment, true); break;
             case 4: { u8 b[10]{}; for (int i = 0; i < 10; ++i) b[i] = u8(read_mem(m.offset + u32(i), 1, m.segment)); fpu_push(from_bcd80(b)); break; }
-            case 5: { const u64 v = u64(read_mem(m.offset, 4, m.segment)) | (u64(read_mem(m.offset + 4, 4, m.segment)) << 32); fpu_push(static_cast<long double>(i64(v))); break; }
+            case 5: { const u64 v = u64(read_mem(m.offset, 4, m.segment)) | (u64(read_mem(m.offset + 4, 4, m.segment)) << 32); fpu_push(from_i64(v)); break; }
             case 6: { u8 b[10]; to_bcd80(st0(), b); for (int i = 0; i < 10; ++i) write_mem(m.offset + u32(i), b[i], 1, m.segment); pop(); break; }
-            case 7: { const i64 v = round_to_int(st0()); write_mem(m.offset, u32(v), 4, m.segment); write_mem(m.offset + 4, u32(u64(v) >> 32), 4, m.segment); pop(); break; }
+            case 7: {
+                i64 v;
+                if (!round_to_int(v)) { invalid(); v = std::numeric_limits<i64>::min(); }
+                write_mem(m.offset, u32(v), 4, m.segment);
+                write_mem(m.offset + 4, u32(u64(v) >> 32), 4, m.segment);
+                pop();
+                break;
+            }
             default: break;
             }
         } else if (m.raw == 0xe0) set_reg16(0, status_word());
@@ -635,19 +719,19 @@ bool Cpu::run_native_x87(Cpu* cpu, u32 ip, u32 opcode, u8* ram) noexcept {
         }
     } else if constexpr (Opcode == 0xd9) {
         record();
-        if constexpr (Kind == 0xc0) cpu->fpu_push_without_tag(cpu->fpu_st(i));
+        if constexpr (Kind == 0xc0) cpu->fpu_push_without_tag(cpu->fpu_st_register(i));
         if constexpr (Kind == 0xc8) {
-            const long double first = cpu->fpu_st(0);
-            cpu->fpu_set_st_without_tag(0, cpu->fpu_st(i));
+            const FpuReg first = cpu->fpu_st_register(0);
+            cpu->fpu_set_st_without_tag(0, cpu->fpu_st_register(i));
             cpu->fpu_set_st_without_tag(i, first);
         }
-        if constexpr (Kind == 0xe0) cpu->fpu_set_st_without_tag(0, -cpu->fpu_st(0));
-        if constexpr (Kind == 0xe1) cpu->fpu_set_st_without_tag(0, std::fabs(cpu->fpu_st(0)));
+        if constexpr (Kind == 0xe0) cpu->fpu_set_st_without_tag(0, change_sign(cpu->fpu_st_register(0), false));
+        if constexpr (Kind == 0xe1) cpu->fpu_set_st_without_tag(0, change_sign(cpu->fpu_st_register(0), true));
         if constexpr (Kind == 0xe8) cpu->fpu_push_without_tag(1.0L);
         if constexpr (Kind == 0xee) cpu->fpu_push_without_tag(0.0L);
     } else if constexpr (Opcode == 0xdd) {
         record();
-        cpu->fpu_set_st_without_tag(i, cpu->fpu_st(0));
+        cpu->fpu_set_st_without_tag(i, cpu->fpu_st_register(0));
         if constexpr (Kind == 3) pop();
     } else {
         constexpr bool dst_st0 = Memory || Opcode == 0xd8;

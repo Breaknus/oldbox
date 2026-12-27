@@ -568,3 +568,110 @@ TEST(fpu_fist_out_of_range_stores_indefinite) {
     CHECK(h.state().fpu_status & 0x0001u); // IE
     CHECK_EQ(h.bus.read32(0x3008), 0x80000000u);
 }
+
+TEST(fpu_exact_i64_roundtrip) {
+    constexpr u64 values[] = {0, 1, ~u64(0), 0x0020000000000001ull,
+        0x6b926b926b926b92ull, 0x946d946d946d946eull,
+        0x7fffffffffffffffull, 0x8000000000000000ull};
+    for (u16 rc : {0, 0x400, 0x800, 0xc00}) for (u64 value : values) {
+        CpuHarness h;
+        h.state().fpu_control = u16(0x037f | rc);
+        h.bus.write64(0x3000, value);
+        h.bytes({0xdf, 0x2d}); h.emit32(0x3000); // FILD m64int
+        h.bytes({0xdf, 0x3d}); h.emit32(0x3010); // FISTP m64int
+        h.run(2);
+        CHECK_EQ(h.bus.read64(0x3010), value);
+        CHECK_EQ(h.state().fpu_status & 1u, 0u);
+        CHECK_EQ(h.state().fpu_top, 0);
+        CHECK_EQ(h.state().fpu_tag, 0xffffu);
+    }
+}
+
+TEST(fpu_exact_i64_stack_and_extended_image) {
+    constexpr u64 value = 0x6b926b926b926b92ull;
+    CpuHarness h;
+    h.bus.write64(0x3000, value);
+    h.bytes({0xdf, 0x2d}); h.emit32(0x3000); // FILD m64int
+    h.bytes({0xd9, 0xc0, 0xd9, 0xe0, 0xd9, 0xc9}); // FLD ST0; FCHS; FXCH ST1
+    h.bytes({0xdd, 0x35}); h.emit32(0x3100); // FNSAVE
+    h.bytes({0xdd, 0x25}); h.emit32(0x3100); // FRSTOR
+    h.bytes({0xdb, 0x3d}); h.emit32(0x3020); // FSTP m80real
+    h.bytes({0xdb, 0x2d}); h.emit32(0x3020); // FLD m80real
+    h.bytes({0xdd, 0xd0}); // FST ST0 (self copy)
+    h.bytes({0xdf, 0x3d}); h.emit32(0x3030); // FISTP m64int
+    h.bytes({0xd9, 0xe1}); // FABS
+    h.bytes({0xdf, 0x3d}); h.emit32(0x3040); // FISTP m64int
+    h.run(12);
+    CHECK_EQ(h.bus.read64(0x311c), value << 1);
+    CHECK_EQ(h.bus.read16(0x3124), 0x403du);
+    CHECK_EQ(h.bus.read64(0x3126), value << 1);
+    CHECK_EQ(h.bus.read16(0x312e), 0xc03du);
+    CHECK_EQ(h.bus.read64(0x3020), value << 1);
+    CHECK_EQ(h.bus.read16(0x3028), 0x403du);
+    CHECK_EQ(h.bus.read64(0x3030), value);
+    CHECK_EQ(h.bus.read64(0x3040), value);
+    CHECK_EQ(h.state().fpu_tag, 0xffffu);
+}
+
+TEST(fpu_exact_i64_register_moves_and_arithmetic_invalidation) {
+    constexpr u64 value = 0x6b926b926b926b92ull;
+    CpuHarness h;
+    h.bus.write64(0x3000, value);
+    h.bytes({0xdf, 0x2d}); h.emit32(0x3000); // FILD
+    h.bytes({0xd9, 0xe8, 0xda, 0xc1, 0xdd, 0xd9}); // FLD1; FCMOVB ST1; FSTP ST1
+    h.state().eflags |= CF;
+    h.bytes({0xdf, 0x3d}); h.emit32(0x3010); // FISTP
+    h.bytes({0xdf, 0x2d}); h.emit32(0x3000); // FILD
+    h.bytes({0xd8, 0xe0}); // FSUB ST0, ST0
+    h.bytes({0xdf, 0x3d}); h.emit32(0x3020); // FISTP
+    h.run(8);
+    CHECK_EQ(h.bus.read64(0x3010), value);
+    CHECK_EQ(h.bus.read64(0x3020), 0u);
+    CHECK_EQ(h.state().fpu_tag, 0xffffu);
+}
+
+TEST(fpu_exact_i64_sign_and_rounding_boundaries) {
+    // Negating INT64_MIN gives +2^63 as an extended real, which is outside
+    // the signed integer range. Negating it again must recover INT64_MIN.
+    for (bool negate_back : {false, true}) {
+        CpuHarness h;
+        h.bus.write64(0x3000, 0x8000000000000000ull);
+        h.bytes({0xdf, 0x2d}); h.emit32(0x3000);
+        h.bytes({0xd9, 0xe1}); // FABS
+        if (negate_back) h.bytes({0xd9, 0xe0});
+        h.bytes({0xdf, 0x3d}); h.emit32(0x3010);
+        h.run(negate_back ? 4 : 3);
+        CHECK_EQ(h.bus.read64(0x3010), 0x8000000000000000ull);
+        CHECK_EQ(h.state().fpu_status & 1u, negate_back ? 0u : 1u);
+    }
+    // Extended 2^63-0.5: its rounded integer depends on RC. The host's
+    // 53-bit value alone is already +2^63, losing both the value and the tie.
+    for (u16 rc : {0, 0x400, 0x800, 0xc00}) {
+        CpuHarness h;
+        h.state().fpu_control = u16(0x037f | rc);
+        h.bus.write64(0x3000, 0xffffffffffffffffull);
+        h.bus.write16(0x3008, 0x403d);
+        h.bytes({0xdb, 0x2d}); h.emit32(0x3000);
+        h.bytes({0xdf, 0x3d}); h.emit32(0x3010);
+        h.run(2);
+        const bool overflow = rc == 0 || rc == 0x800;
+        CHECK_EQ(h.bus.read64(0x3010), overflow ? 0x8000000000000000ull : 0x7fffffffffffffffull);
+        CHECK_EQ(h.state().fpu_status & 1u, overflow ? 1u : 0u);
+    }
+}
+
+TEST(fpu_exact_i64_reset_and_mmx_invalidation) {
+    for (auto op : {0xdbe3u, 0x0f77u, 0x0f6eu, 0u}) { // FNINIT, EMMS, MOVD, CPU RESET
+        CpuHarness h;
+        h.bus.write64(0x3000, 0x6b926b926b926b92ull);
+        h.bytes({0xdf, 0x2d}); h.emit32(0x3000);
+        h.cpu.step();
+        CHECK_EQ(h.state().fpu[7].ext80_valid, 1u);
+        if (op) {
+            h.emit(u8(op >> 8)); h.emit(u8(op));
+            if (op == 0x0f6e) h.emit(0xc0); // MOVD MM0, EAX
+            h.cpu.step();
+        } else h.cpu.reset();
+        for (const auto& reg : h.state().fpu) CHECK_EQ(reg.ext80_valid, 0u);
+    }
+}
