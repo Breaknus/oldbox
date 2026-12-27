@@ -259,6 +259,9 @@ Rgba8 decode_lfb32(u32 v, int format, int lanes) {
 }
 
 u16 dither_565(u8 r, u8 g, u8 b, int x, int y, bool dither, bool mode2x2) {
+    if (!dither)
+        return u16((u32(r >> 3) << 11) | (u32(g >> 2) << 5) | u32(b >> 3));
+
     static constexpr int bayer4[4][4] = {
         { 0,  8,  2, 10},
         {12,  4, 14,  6},
@@ -269,15 +272,30 @@ u16 dither_565(u8 r, u8 g, u8 b, int x, int y, bool dither, bool mode2x2) {
         {0, 2},
         {3, 1},
     };
-    if (dither) {
-        const int m = mode2x2 ? bayer2[y & 1][x & 1] * 4 : bayer4[y & 3][x & 3];
-        const int dr = (m * 8 + 8) / 16;
-        const int dg = (m * 4 + 2) / 16;
-        r = clamp_u8(int(r) + dr);
-        g = clamp_u8(int(g) + dg);
-        b = clamp_u8(int(b) + dr);
-    }
-    return u16((u32(r >> 3) << 11) | (u32(g >> 2) << 5) | u32(b >> 3));
+    // The specification defines the ordered dither modes but no exact
+    // silicon conversion table. Model each channel as
+    // floor(v * maximum / 255 + (rank + 0.5) / ranks).
+    // Generate both matrices' channel lookups at compile time using integers.
+    struct Quantizer {
+        u8 rgb5[256];
+        u8 rgb6[256];
+    };
+    static constexpr auto quantizers = [] {
+        std::array<Quantizer, 20> rows{};
+        for (int i = 0; i < 20; ++i) {
+            const int ranks = i < 16 ? 16 : 4;
+            const int rank = i < 16 ? i : i - 16;
+            const int denominator = 2 * ranks * 255;
+            const int offset = (2 * rank + 1) * 255;
+            for (int v = 0; v < 256; ++v) {
+                rows[i].rgb5[v] = u8((2 * ranks * v * 31 + offset) / denominator);
+                rows[i].rgb6[v] = u8((2 * ranks * v * 63 + offset) / denominator);
+            }
+        }
+        return rows;
+    }();
+    const auto& q = quantizers[mode2x2 ? 16 + bayer2[y & 1][x & 1] : bayer4[y & 3][x & 3]];
+    return u16((u32(q.rgb5[r]) << 11) | (u32(q.rgb6[g]) << 5) | u32(q.rgb5[b]));
 }
 
 inline float fixed_vertex(u32 value) {

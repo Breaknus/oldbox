@@ -481,6 +481,123 @@ TEST(voodoo_fastfill_and_depth_buffer) {
     CHECK_EQ(g.pixel(3, 3), 0x00000000u);
 }
 
+TEST(voodoo_dither_triangle_endpoints) {
+    Gpu g;
+    g.voodoo.write_reg(0x104, 2u); // RGB from color1.
+    g.voodoo.write_reg(0x114, 0u); // Read front buffer, RGB565.
+    g.set_vertices(0, 0, 36, 0, 0, 36);
+    for (u32 mode : {0u, 1u << 11}) {
+        g.fbz(0x300u | mode); // RGB writes and dithering, front buffer.
+        g.voodoo.write_reg(0x148, 0xffffffu);
+        g.voodoo.write_reg(0x080, 0);
+        CHECK_EQ(g.voodoo.read16(0x400000u + 3 * 2048), 0xffffu);
+        g.voodoo.write_reg(0x148, 0);
+        g.voodoo.write_reg(0x080, 0);
+        // The 4x4 matrix's largest rank is at (0,3).
+        CHECK_EQ(g.voodoo.read32(0x400000u + 3 * 2048), 0u);
+    }
+}
+
+TEST(voodoo_dither_quantization_all_levels) {
+    constexpr int extent = 8; // Multiple complete periods of both matrices.
+    constexpr int bayer4[4][4] = {
+        {0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5},
+    };
+    constexpr int bayer2[2][2] = {{0, 2}, {3, 1}};
+    constexpr std::array<int, 3> maxima{31, 63, 31};
+    const auto channels = [](u16 rgb) {
+        return std::array<int, 3>{rgb >> 11, (rgb >> 5) & 63, rgb & 31};
+    };
+
+    // Each path writes the same swatches through the documented registers.
+    // Read the packed 16-bit result directly, before scanout expands RGB.
+    for (unsigned threads : {1u, 4u}) {
+        for (bool triangle : {false, true}) {
+            for (u32 mode : {0u, 1u << 11, 1u << 8, (1u << 8) | (1u << 11)}) {
+                Gpu g(Voodoo::TextureLodLayout::Sst1, 4, threads);
+                const bool dither = (mode & (1u << 8)) != 0;
+                const int period = (mode & (1u << 11)) ? 2 : 4;
+                const int ranks = period * period;
+                g.fbz(0x201u | mode); // Front RGB writes, clipping enabled.
+                g.voodoo.write_reg(0x104, 2u); // RGB from color1.
+                g.voodoo.write_reg(0x114, 0u);
+                const auto draw = [&](int left, int top, u32 rgb) {
+                    g.set_clip(left, left + extent, top, top + extent);
+                    g.voodoo.write_reg(0x148, rgb);
+                    if (triangle) {
+                        // Cover the whole clipped swatch with one triangle.
+                        g.set_vertices(float(left), float(top), float(left + 2 * extent),
+                                       float(top), float(left), float(top + 2 * extent));
+                        g.voodoo.write_reg(0x080, 0);
+                    } else {
+                        g.voodoo.write_reg(0x124, 0);
+                    }
+                };
+                for (int v = 0; v < 256; ++v)
+                    draw((v % 16) * extent, (v / 16) * extent, u32(v) * 0x010101u);
+                draw(16 * extent, 0, 0x127fcfu); // Distinct RGB channel inputs.
+
+                std::array<std::array<int, 3>, extent * extent> previous{};
+                std::array<int, 3> previous_sums{};
+                int reference_mismatches = 0;
+                int endpoint_mismatches = 0;
+                int monotonicity_errors = 0;
+                int nonunique_sums = 0;
+                int mean_errors = 0;
+                const auto verify = [&](int left, int top, const std::array<int, 3>& input, bool gray) {
+                    std::array<int, 3> sums{};
+                    for (int y = 0; y < extent; ++y) {
+                        for (int x = 0; x < extent; ++x) {
+                            const auto actual = channels(g.voodoo.read16(
+                                0x400000u + 2u * (u32(top + y) * 1024u + u32(left + x))));
+                            const int rank = period == 2 ? bayer2[y % 2][x % 2] : bayer4[y % 4][x % 4];
+                            for (std::size_t c = 0; c < actual.size(); ++c) {
+                                // Floating reference is independent of the integer
+                                // implementation. Each rank is a midpoint threshold.
+                                const int expected = dither ? int(std::floor(
+                                    double(input[c]) * maxima[c] / 255.0 + (rank + 0.5) / ranks))
+                                    : input[c] / (maxima[c] == 63 ? 4 : 8);
+                                reference_mismatches += actual[c] != expected;
+                                if (input[c] == 0 || input[c] == 255)
+                                    endpoint_mismatches += actual[c] != (input[c] == 0 ? 0 : maxima[c]);
+                                if (gray) {
+                                    auto& prior = previous[y * extent + x][c];
+                                    monotonicity_errors += actual[c] < prior;
+                                    prior = actual[c];
+                                }
+                                if (x < period && y < period) sums[c] += actual[c];
+                            }
+                        }
+                    }
+                    if (dither) {
+                        // A full period averages to within half a rank step of
+                        // the normalized channel value. Check in integer units.
+                        for (std::size_t c = 0; c < sums.size(); ++c) {
+                            mean_errors += 2 * std::abs(sums[c] * 255 - input[c] * maxima[c] * ranks) > 255;
+                            if (gray && period == 4) {
+                                nonunique_sums += input[c] > 0 && sums[c] <= previous_sums[c];
+                                previous_sums[c] = sums[c];
+                            }
+                        }
+                    }
+                };
+                for (int v = 0; v < 256; ++v)
+                    verify((v % 16) * extent, (v / 16) * extent, {v, v, v}, true);
+                verify(16 * extent, 0, {0x12, 0x7f, 0xcf}, false);
+                CHECK_EQ(reference_mismatches, 0);
+                CHECK_EQ(endpoint_mismatches, 0);
+                CHECK_EQ(monotonicity_errors, 0);
+                CHECK_EQ(nonunique_sums, 0);
+                CHECK_EQ(mean_errors, 0);
+                const auto stats = g.voodoo.raster_stats();
+                CHECK_EQ(stats.threads, threads);
+                CHECK_EQ(stats.batches > 0, threads > 1);
+                if (triangle) CHECK_EQ(stats.worker_pixels > 0, threads > 1);
+            }
+        }
+    }
+}
+
 TEST(voodoo_bottom_origin_fastfill_uses_programmed_subtraction) {
     Gpu g;
     g.voodoo.write_reg(0x21c, 463u << 22);
