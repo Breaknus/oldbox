@@ -817,8 +817,11 @@ int run_sdl_frontend(Machine& machine) {
                 const u64 swap_before = voodoo ? voodoo->display_swap_generation() : 0;
                 machine.run_frame();
                 push_audio(st, machine);
-                return voodoo && voodoo->display_swap_generation() != swap_before &&
-                       machine.active_video() == voodoo;
+                if (voodoo && machine.active_video() == voodoo) {
+                    return voodoo->display_swap_generation() != swap_before
+                        ? SdlGuestStep::VoodooSwap : SdlGuestStep::Voodoo;
+                }
+                return SdlGuestStep::S3;
             }, SDL_GetTicksNS);
         if (running()) {
             render_frame(st, machine);
