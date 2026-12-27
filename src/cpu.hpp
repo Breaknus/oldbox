@@ -141,6 +141,10 @@ public:
     void step();
     void set_jit_enabled(bool enabled) { jit_enabled_ = enabled; }
     [[nodiscard]] bool try_jit_block(u64 deadline, u64 instruction_limit = 0);
+    // For Machine's uninterrupted CPU phase. False means the next
+    // instruction needs step(), even if earlier blocks in this call retired.
+    // True returns control to Machine's scheduling checks.
+    [[nodiscard]] bool try_jit_slice(u64 deadline, u64 instruction_limit = 0);
     [[nodiscard]] CpuJitStats jit_stats() const { return jit_stats_; }
     void run_cycles(u64 cycles);
 
@@ -449,6 +453,7 @@ private:
         u8 segment = u8(SegReg::ds);
     };
     friend class CpuJit;
+    [[nodiscard]] bool try_jit_blocks(u64 deadline, u64 instruction_limit, unsigned block_limit);
     struct JitDeleter { void operator()(CpuJit* jit) const; };
     std::unique_ptr<CpuJit, JitDeleter> jit_;
     CpuJitStats jit_stats_;

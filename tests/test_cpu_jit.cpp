@@ -127,6 +127,254 @@ TEST(cpu_jit_validates_code_and_stops_at_budget) {
     h.cpu.assert_reset();
     CHECK(!h.cpu.try_jit_block(h.state().cycles + 32));
 }
+
+TEST(cpu_jit_slice_warmed_blocks_match_one_block_and_interpreter) {
+    CpuHarness slice, single, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&slice, &single, &interp}) {
+        h->cpu.set_tsc_mhz(233);
+        h->set_eip(0x1800);
+        h->bytes({0x0f, 0x30, 0x0f, 0x30}); // WRMSR twice
+        h->set_r(1, 0x187);
+        h->set_r(0, 0x004200d0u);
+        h->cpu.step();
+        h->set_r(1, 0x186);
+        h->set_r(0, 0x004200c0u);
+        h->cpu.step();
+        h->set_eip(0x1000);
+        h->bytes({0x40, 0xeb, 0x0d}); // inc eax; jmp 1010h
+        h->code = 0x1010;
+        h->bytes({0x41, 0xeb, 0xed}); // inc ecx; jmp 1000h
+        // The first loop installs the two tags, the second compiles them.
+        run_to(*h, h->state().cycles + 16);
+    }
+    for (auto* h : {&slice, &single}) CHECK_EQ(h->cpu.jit_stats().blocks, 2u);
+    for (unsigned i = 0; i < 6; ++i) {
+        const u64 cycles = slice.state().cycles, instructions = slice.state().instructions;
+        const u64 before = slice.cpu.jit_stats().blocks;
+        const u64 deadline = cycles + (i % 2 ? 256 : 32);
+        const u64 limit = i % 2 ? instructions + 16 : 0;
+        CHECK(slice.cpu.try_jit_slice(deadline, limit));
+        CHECK_EQ(slice.state().cycles, cycles + 32);
+        CHECK_EQ(slice.state().instructions, instructions + 16);
+        CHECK_EQ(slice.cpu.jit_stats().blocks, before + 8);
+        run_to(single, deadline, limit);
+        run_to(interp, deadline, limit);
+        check_cpu(slice, single);
+        check_cpu(slice, interp);
+        CHECK_EQ(slice.cpu.current_instruction_ip(), single.cpu.current_instruction_ip());
+        CHECK_EQ(slice.cpu.current_instruction_cs(), single.cpu.current_instruction_cs());
+        CHECK_EQ(slice.cpu.perf_counter(0), interp.cpu.perf_counter(0));
+        CHECK_EQ(slice.cpu.perf_counter(1), interp.cpu.perf_counter(1));
+    }
+    const u64 cycles = slice.state().cycles, before = slice.cpu.jit_stats().blocks;
+    CHECK(slice.cpu.try_jit_slice(cycles + 512));
+    CHECK_EQ(slice.cpu.jit_stats().blocks, before + 16);
+    CHECK_EQ(slice.state().cycles, cycles + 64);
+    run_to(single, cycles + 64);
+    run_to(interp, cycles + 64);
+    check_cpu(slice, single);
+    check_cpu(slice, interp);
+    // The public single-block entry still stops after exactly one block.
+    const u64 instructions = slice.state().instructions;
+    CHECK(slice.cpu.try_jit_block(slice.state().cycles + 128));
+    CHECK_EQ(slice.state().instructions, instructions + 2);
+}
+
+TEST(cpu_jit_slice_rejection_after_success_preserves_cold_visit_and_budget) {
+    CpuHarness h;
+    h.bytes({0x40, 0xeb, 0x0d}); // inc eax; jmp 1010h
+    h.code = 0x1010;
+    h.bytes({0x41, 0xeb, 0xed}); // inc ecx; jmp 1000h
+    // Warm only the first block.  The cold second block must be attempted
+    // exactly once before handing control to the interpreter.
+    CHECK(!h.cpu.try_jit_block(64));
+    CHECK(h.cpu.try_jit_block(64));
+    h.state().eip = 0x1000;
+    CHECK(!h.cpu.try_jit_slice(64));
+    CHECK_EQ(h.eip(), 0x1010u);
+    CHECK_EQ(h.state().instructions, 4u);
+    CHECK_EQ(h.cpu.jit_stats().blocks, 2u);
+    h.cpu.step();
+    CHECK_EQ(h.eip(), 0x1011u);
+    CHECK_EQ(h.r(1), 1u);
+    h.state().eip = 0x1010;
+    CHECK(h.cpu.try_jit_block(64)); // the cold visit installed the tag
+    CHECK_EQ(h.eip(), 0x1000u);
+
+    const u64 cycles = h.state().cycles, instructions = h.state().instructions;
+    // A successful block followed by a block that doesn't fit still returns
+    // false, so Machine must interpret the pending instruction.
+    CHECK(!h.cpu.try_jit_slice(cycles + 5));
+    CHECK_EQ(h.state().cycles, cycles + 4);
+    CHECK_EQ(h.state().instructions, instructions + 2);
+    CHECK_EQ(h.eip(), 0x1010u);
+    h.cpu.step();
+    CHECK_EQ(h.eip(), 0x1011u);
+
+    h.state().eip = 0x1000;
+    const u64 limit = h.state().instructions + 3;
+    CHECK(!h.cpu.try_jit_slice(h.state().cycles + 128, limit));
+    CHECK_EQ(h.state().instructions, limit - 1);
+    CHECK_EQ(h.eip(), 0x1010u);
+    h.cpu.step();
+    CHECK_EQ(h.state().instructions, limit);
+    CHECK(!h.cpu.try_jit_slice(h.state().cycles + 128, limit));
+}
+
+TEST(cpu_jit_slice_revalidates_next_block_after_physical_alias_store) {
+    CpuHarness slice, single, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&slice, &single, &interp}) {
+        h->set_r(7, 0x3500);
+        h->set_r(3, 0xeceb4148u);
+        h->bytes({0x89, 0x1f, 0xeb, 0x0c}); // mov [edi],ebx; jmp 1010h
+        h->code = 0x1010;
+        h->bytes({0x40, 0x41, 0xeb, 0xec}); // inc eax; inc ecx; jmp 1000h
+        run_to(*h, 20);
+        h->cpu.drive_a20m(true);
+        h->set_r(7, 0x101010); // masked alias of the *next* block
+    }
+    const u32 eax = slice.r(0);
+    const u64 deadline = slice.state().cycles + 64;
+    CHECK(!slice.cpu.try_jit_slice(deadline));
+    CHECK(single.cpu.try_jit_block(deadline));
+    CHECK(!single.cpu.try_jit_block(deadline));
+    interp.cpu.step();
+    interp.cpu.step();
+    CHECK_EQ(slice.eip(), 0x1010u);
+    CHECK_EQ(slice.mem().read8(0x1010), 0x48u);
+    CHECK_EQ(slice.r(0), eax);
+    check_cpu(slice, single);
+    check_cpu(slice, interp);
+    for (auto* h : {&slice, &single, &interp}) h->cpu.step();
+    CHECK_EQ(slice.r(0), eax - 1);
+    check_cpu(slice, single);
+    check_cpu(slice, interp);
+}
+
+TEST(cpu_jit_slice_checks_next_page_mapping_and_cs_bound) {
+    CpuHarness slice, single, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&slice, &single, &interp}) {
+        h->state().cr0 |= 0x80000000u;
+        h->state().cr3 = 0x8000;
+        h->mem().write32(0x8000, 0x9003);
+        h->mem().write32(0x9004, 0x1003);
+        h->mem().write32(0x9008, 0x2003);
+        h->bytes({0x40, 0xe9}); h->emit32(0xffa); // inc eax; jmp 2000h
+        h->code = 0x2000;
+        h->bytes({0x41, 0xe9}); h->emit32(0xffffeffa); // inc ecx; jmp 1000h
+        h->code = 0x3000;
+        h->bytes({0x49, 0xe9}); h->emit32(0xffffeffa); // same linear branch, dec ecx
+        // First loop fills the TLB, second installs tags and third
+        // compiles the two native blocks.
+        run_to(*h, 24);
+        // Change the mapping of the next block and populate its new TLB
+        // entry. The old cached translation is still indexed by linear IP.
+        h->mem().write32(0x9008, 0x3003);
+        h->cpu.invalidate_tlb_page(0x2000);
+        CHECK_EQ(h->physical(0x2000), 0x3000u);
+    }
+    CHECK_EQ(slice.cpu.jit_stats().blocks, 2u);
+    CHECK_EQ(single.cpu.jit_stats().blocks, 2u);
+    const u64 deadline = slice.state().cycles + 64;
+    const u32 ecx = slice.r(1);
+    CHECK(!slice.cpu.try_jit_slice(deadline));
+    CHECK(single.cpu.try_jit_block(deadline));
+    CHECK(!single.cpu.try_jit_block(deadline));
+    interp.cpu.step();
+    interp.cpu.step();
+    CHECK_EQ(slice.eip(), 0x2000u);
+    CHECK_EQ(slice.r(1), ecx);
+    check_cpu(slice, single);
+    check_cpu(slice, interp);
+
+    // With the changed bytes, recompile at the same linear address.
+    CHECK(slice.cpu.try_jit_block(deadline));
+    CHECK(single.cpu.try_jit_block(deadline));
+    interp.cpu.step();
+    interp.cpu.step();
+    CHECK_EQ(slice.r(1), ecx - 1);
+    check_cpu(slice, single);
+    check_cpu(slice, interp);
+
+    // The next block is warm, but only one byte of it fits in CS.
+    for (auto* h : {&slice, &single, &interp})
+        h->state().seg[unsigned(SegReg::cs)].limit = 0x2000;
+    CHECK(!slice.cpu.try_jit_slice(deadline));
+    CHECK(single.cpu.try_jit_block(deadline));
+    CHECK(!single.cpu.try_jit_block(deadline));
+    interp.cpu.step();
+    interp.cpu.step();
+    CHECK_EQ(slice.eip(), 0x2000u);
+    check_cpu(slice, single);
+    check_cpu(slice, interp);
+    for (auto* h : {&slice, &single, &interp}) h->cpu.step();
+    CHECK_EQ(slice.eip(), 0x2001u);
+    CHECK_EQ(slice.r(1), ecx - 2);
+    check_cpu(slice, single);
+    check_cpu(slice, interp);
+}
+
+TEST(cpu_jit_slice_stops_before_cross_page_decode) {
+    CpuHarness slice, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&slice, &interp}) {
+        h->bytes({0x40, 0xe9}); h->emit32(0xff9); // inc eax; jmp 1fffh
+        h->code = 0x1fff;
+        h->bytes({0xb9}); h->emit32(0x12345678); // mov ecx, imm32 across page end
+    }
+    CHECK(!slice.cpu.try_jit_block(64));
+    CHECK(!slice.cpu.try_jit_slice(64));
+    interp.cpu.step();
+    interp.cpu.step();
+    CHECK_EQ(slice.eip(), 0x1fffu);
+    CHECK_EQ(slice.r(1), 0u);
+    check_cpu(slice, interp);
+    slice.cpu.step();
+    interp.cpu.step();
+    CHECK_EQ(slice.r(1), 0x12345678u);
+    CHECK_EQ(slice.eip(), 0x2004u);
+    check_cpu(slice, interp);
+}
+
+TEST(cpu_jit_slice_retires_precise_prefix_before_fault) {
+    CpuHarness slice, single, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&slice, &single, &interp}) {
+        install_gate(*h, 13);
+        h->set_r(7, 0x3000);
+        h->bytes({0x40, 0xeb, 0x0d}); // inc eax; jmp 1010h
+        h->code = 0x1010;
+        h->bytes({0x41, 0x89, 0x07, 0xeb, 0xeb}); // inc ecx; mov [edi],eax; jmp 1000h
+        run_to(*h, 20);
+        h->state().seg[unsigned(SegReg::ds)].limit = 0x2fff;
+    }
+    const u64 deadline = slice.state().cycles + 64;
+    const u32 eax = slice.r(0), ecx = slice.r(1);
+    CHECK(slice.cpu.try_jit_slice(deadline)); // full A, partial B
+    CHECK(single.cpu.try_jit_block(deadline));
+    CHECK(single.cpu.try_jit_block(deadline));
+    for (int i = 0; i < 3; ++i) interp.cpu.step();
+    CHECK_EQ(slice.eip(), 0x1011u);
+    CHECK_EQ(slice.r(0), eax + 1);
+    CHECK_EQ(slice.r(1), ecx + 1);
+    check_cpu(slice, single);
+    check_cpu(slice, interp);
+    CHECK(!slice.cpu.try_jit_slice(deadline));
+    CHECK(!single.cpu.try_jit_block(deadline));
+    for (auto* h : {&slice, &single, &interp}) {
+        h->cpu.step();
+        CHECK_EQ(h->cpu.last_exception_vector(), 13);
+        CHECK_EQ(h->eip(), 0x1100u);
+        CHECK_EQ(h->mem().read32(h->r(4) + 4), 0x1011u);
+        CHECK_EQ(h->mem().read32(0x3000), eax);
+    }
+    check_cpu(slice, single);
+    check_cpu(slice, interp);
+}
+
 TEST(cpu_jit_preserves_x87_nan_payloads) {
     CpuHarness native, interp;
     interp.cpu.set_jit_enabled(false);

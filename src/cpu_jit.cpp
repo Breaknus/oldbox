@@ -93,7 +93,7 @@ using jit::Success;
 class CpuJit {
 public:
     bool available() const { return arena_.available(); }
-    bool run(Cpu& cpu, u64 deadline, u64 instruction_limit);
+    bool run(Cpu& cpu, u64 deadline, u64 instruction_limit, unsigned block_limit);
 
 private:
     enum class Op : u8 { invalid, nop, copy, immediate, lea, alu, incdec, branch, jump,
@@ -139,6 +139,8 @@ private:
     std::array<std::array<std::unique_ptr<Block>, way_count>, set_count> blocks_{};
     jit::ExecutableArena arena_;
 
+    enum class BlockResult { rejected, partial, complete };
+    BlockResult run_block(Cpu& cpu, u64 deadline, u64 instruction_limit, bool first);
     static Instruction decode(const u8* code);
     Native compile(Block& block, const u8* code, u32 available, u32 ip, Set& set, unsigned way);
     static u8* ram_address(Context* ctx, u32 offset, u32 access) noexcept;
@@ -537,7 +539,22 @@ CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available, u32 
     return reinterpret_cast<Native>(destination);
 }
 
-bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
+bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit, unsigned block_limit) {
+    const auto& state = cpu.state_;
+    for (unsigned i = 0; i < block_limit; ++i) {
+        const auto result = run_block(cpu, deadline, instruction_limit, i == 0);
+        // A failed attempt is already the attempt for this instruction.
+        // Returning false makes the caller step it without another lookup.
+        if (result != BlockResult::complete) return result == BlockResult::partial;
+        // The original Machine loop checks these boundaries after a
+        // successful block, before attempting the next cache entry.
+        if (state.cycles >= deadline || state.shutdown ||
+            (instruction_limit && state.instructions >= instruction_limit)) break;
+    }
+    return true;
+}
+
+CpuJit::BlockResult CpuJit::run_block(Cpu& cpu, u64 deadline, u64 instruction_limit, bool first) {
     auto& state = cpu.state_;
     const auto& cs = state.seg[unsigned(SegReg::cs)];
     const u32 ip = state.eip;
@@ -552,30 +569,36 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
     const bool hit = way < way_count;
     if (hit && set.negative_visits[way]) {
         --set.negative_visits[way];
-        return false;
+        return BlockResult::rejected;
     }
 
-    if (state.mode != CpuMode::protected_mode || !(cs.flags & 0x40) ||
-        state.smm || state.halted || state.shutdown || state.stpclk ||
-        state.reset_pending || state.init_pending || state.smi_pending || state.nmi_pending ||
-        deadline <= state.cycles || (instruction_limit && instruction_limit <= state.instructions) ||
-        cpu.ss_inhibit_ || cpu.sti_inhibit_ || (state.eflags & (TF | RF | AC)) ||
-        (state.dr[7] & 0xffu) || cpu.trace_ || cpu.control_trace_ || cpu.memory_logging_ ||
-        cpu.bus_.access_trace_enabled() || cpu.bus_.write_slow_required()) return false;
+    if (first) {
+        // A complete native block cannot change these entry conditions:
+        // only plain RAM, arithmetic flags, near control flow and x87 are
+        // supported. Machine does not tick devices within this slice.
+        if (state.mode != CpuMode::protected_mode || !(cs.flags & 0x40) ||
+            state.smm || state.halted || state.shutdown || state.stpclk ||
+            state.reset_pending || state.init_pending || state.smi_pending || state.nmi_pending ||
+            deadline <= state.cycles || (instruction_limit && instruction_limit <= state.instructions) ||
+            cpu.ss_inhibit_ || cpu.sti_inhibit_ || (state.eflags & (TF | RF | AC)) ||
+            (state.dr[7] & 0xffu) || cpu.trace_ || cpu.control_trace_ || cpu.memory_logging_ ||
+            cpu.bus_.access_trace_enabled() || cpu.bus_.write_slow_required()) return BlockResult::rejected;
 
-    cpu.cpl_override_ = -1;
-    if (cpu.interrupts_enabled() &&
-        (!cpu.apic_vectors_.empty() || (cpu.irq_line_known_ ? cpu.irq_line_ : bool(cpu.irq_ack_)))) return false;
+        cpu.cpl_override_ = -1;
+        if (cpu.interrupts_enabled() &&
+            (!cpu.apic_vectors_.empty() || (cpu.irq_line_known_ ? cpu.irq_line_ : bool(cpu.irq_ack_))))
+            return BlockResult::rejected;
+    }
 
-    if (ip > cs.limit || (linear & 0xfffu) > 0x1000u - x86_max_bytes) return false;
+    if (ip > cs.limit || (linear & 0xfffu) > 0x1000u - x86_max_bytes) return BlockResult::rejected;
     u32 phys;
-    if (!cpu.lookup_fetch_address(linear, phys)) return false;
+    if (!cpu.lookup_fetch_address(linear, phys)) return BlockResult::rejected;
     phys &= cpu.bus_.a20_mask_;
     const u32 available = u32(std::min<u64>(0x1000u - (linear & 0xfffu), u64(cs.limit) - ip + 1));
     const u32 span = std::min(available, max_instructions * x86_max_bytes);
-    if (span < x86_max_bytes) return false;
+    if (span < x86_max_bytes) return BlockResult::rejected;
     const auto* code = cpu.bus_.plain_ram_span(phys, span);
-    if (!code) return false;
+    if (!code) return BlockResult::rejected;
 
     if (!hit) {
         if (set.valid != (1u << way_count) - 1) {
@@ -593,14 +616,14 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
         set.tags[way] = tag;
         set.negative_visits[way] = 0;
         set.valid |= u8(1u << way);
-        return false;
+        return BlockResult::rejected;
     }
     auto& slot = blocks_[index][way];
     if (!slot) {
         slot.reset(new (std::nothrow) Block);
         if (!slot) {
             cpu.jit_enabled_ = false;
-            return false;
+            return BlockResult::rejected;
         }
     }
     auto& block = *slot;
@@ -608,26 +631,26 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
         block.native = compile(block, code, span, ip, set, way);
         if (!arena_.available()) {
             cpu.jit_enabled_ = false;
-            return false;
+            return BlockResult::rejected;
         }
     }
     if (!block.length || block.length > span ||
         std::memcmp(code, block.bytes.data(), block.length) != 0) {
         block.length = 0;
         block.native = nullptr;
-        return false;
+        return BlockResult::rejected;
     }
     if (!block.native) {
         set.negative_visits[way] = 127;
-        return false;
+        return BlockResult::rejected;
     }
     if ((block.uses_fpu && (state.cr0 & 0x0cu)) ||
         deadline - state.cycles < 2 * block.count ||
-        (instruction_limit && instruction_limit - state.instructions < block.count)) return false;
+        (instruction_limit && instruction_limit - state.instructions < block.count)) return BlockResult::rejected;
 
     Context ctx{&cpu, phys, block.length, ip + block.length};
     const unsigned retired = block.native(&ctx, &state);
-    if (!retired) return false;
+    if (!retired) return BlockResult::rejected;
     // No native instruction consumes the tag word. Refresh it only if an
     // x87 instruction actually retired, including on a partial block exit.
     const auto retired_x87 = block.fpu_counts[retired - 1];
@@ -642,7 +665,7 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
     cpu.last_opcode_ = block.opcodes[retired - 1];
     cpu.instruction_bytes_ = (retired == block.count ? block.length : block.offsets[retired]) -
                              block.offsets[retired - 1];
-    cpu.clear_prefixes();
+    if (first) cpu.clear_prefixes();
     cpu.cycles_ = 2;
     cpu.debug_pending_ = 0;
     cpu.update_performance_counters(true, false, retired);
@@ -652,12 +675,12 @@ bool CpuJit::run(Cpu& cpu, u64 deadline, u64 instruction_limit) {
     ++cpu.jit_stats_.blocks;
     cpu.jit_stats_.instructions += retired;
     cpu.jit_stats_.x87 += retired_x87;
-    return true;
+    return retired == block.count ? BlockResult::complete : BlockResult::partial;
 }
 
 void Cpu::JitDeleter::operator()(CpuJit* jit) const { delete jit; }
 
-bool Cpu::try_jit_block(u64 deadline, u64 instruction_limit) {
+bool Cpu::try_jit_blocks(u64 deadline, u64 instruction_limit, unsigned block_limit) {
     if (!jit_enabled_) return false;
     if (!jit_) {
         if (state_.mode != CpuMode::protected_mode ||
@@ -669,7 +692,7 @@ bool Cpu::try_jit_block(u64 deadline, u64 instruction_limit) {
             return false;
         }
     }
-    const bool retired = jit_->run(*this, deadline, instruction_limit);
+    const bool retired = jit_->run(*this, deadline, instruction_limit, block_limit);
     if (!jit_->available()) {
         // Reclaim the unusable cache. An explicit later re-enable will
         // attempt to construct a fresh arena, never reuse failed pages.
@@ -683,8 +706,17 @@ bool Cpu::try_jit_block(u64 deadline, u64 instruction_limit) {
 
 void Cpu::JitDeleter::operator()(CpuJit*) const {}
 
-bool Cpu::try_jit_block(u64, u64) { return false; }
+bool Cpu::try_jit_blocks(u64, u64, unsigned) { return false; }
 
 #endif
+
+bool Cpu::try_jit_block(u64 deadline, u64 instruction_limit) {
+    return try_jit_blocks(deadline, instruction_limit, 1);
+}
+
+bool Cpu::try_jit_slice(u64 deadline, u64 instruction_limit) {
+    constexpr unsigned blocks_per_slice = 16;
+    return try_jit_blocks(deadline, instruction_limit, blocks_per_slice);
+}
 
 } // namespace oldbox
