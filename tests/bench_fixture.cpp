@@ -3,11 +3,14 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <iterator>
 
 using namespace oldbox;
 
-int main() try {
+int main(int argc, char**) try {
+    if (argc != 1) throw Error("no arguments are accepted");
+
     // Test the same fingerprint routine the CLI calls. The third pixel on
     // each row is padding, and must not affect the result.
     constexpr u32 pixels[] = {0xff112233, 0xff445566, 0xdeadbeef,
@@ -21,6 +24,18 @@ int main() try {
         catch (const Error&) { rejected = true; }
         if (!rejected) throw Error("missing or malformed frame was accepted");
     }
+
+    // Atomically reserve a fresh subdirectory before writing any fixture files.
+    // A previous output directory, file or symlink must never be reused.
+    namespace fs = std::filesystem;
+    constexpr auto output = "bench-fixture";
+    std::error_code ec;
+    if (!fs::create_directory(output, ec)) {
+        throw Error("cannot create fresh output directory '" + std::string(output) +
+                    "': " + (ec ? ec.message() : "already exists"));
+    }
+    fs::current_path(output, ec);
+    if (ec) throw Error("cannot enter fixture output directory: " + ec.message());
 
     // A tiny synthetic firmware program. It runs from the reset vector,
     // polls the real emulated 8042 and writes received bytes to VGA text

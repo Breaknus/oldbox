@@ -25,18 +25,26 @@ ctest --test-dir temp/bench -C Release -R '^oldbox_bench_cli$' --output-on-failu
 Для многоконфигурационного генератора Windows бинарники находятся в
 `temp/bench/Release/` и имеют расширение `.exe`.
 
-Для самостоятельного прогона синтетической сцены (пример для macOS/Linux):
+Для самостоятельного прогона синтетической сцены (пример для macOS/Linux)
+`oldbox_bench_fixture` запускается без аргументов. Он создаёт новый подкаталог
+`bench-fixture` в текущем каталоге и записывает туда ROM и снимки. Если это имя
+уже занято (в том числе файлом или символической ссылкой), команда завершится
+с ошибкой. Для повторного создания сцены выберите другой рабочий каталог.
 
 ```sh
-mkdir -p temp/bench-demo
-cd temp/bench-demo
-../bench/oldbox_bench_fixture
-../bench/oldbox_bench --steps 3 --event 0:4:down --event 1:4:up \
-  --event 2:79:down --event 3:79:up --load-state good.obx --bios bios.bin \
-  --ram 8 --sched 4 --no-voodoo --no-audio --no-jit > first.jsonl
-../bench/oldbox_bench --steps 3 --event 0:4:down --event 1:4:up \
-  --event 2:79:down --event 3:79:up --load-state good.obx --bios bios.bin \
-  --ram 8 --sched 4 --no-voodoo --no-audio --no-jit > second.jsonl
+(
+  set -e
+  mkdir -p temp/bench-demo
+  cd temp/bench-demo
+  ../bench/oldbox_bench_fixture
+  cd bench-fixture
+  ../../bench/oldbox_bench --steps 3 --event 0:4:down --event 1:4:up \
+    --event 2:79:down --event 3:79:up --load-state good.obx --bios bios.bin \
+    --ram 8 --sched 4 --no-voodoo --no-audio --no-jit > first.jsonl
+  ../../bench/oldbox_bench --steps 3 --event 0:4:down --event 1:4:up \
+    --event 2:79:down --event 3:79:up --load-state good.obx --bios bios.bin \
+    --ram 8 --sched 4 --no-voodoo --no-audio --no-jit > second.jsonl
+)
 ```
 
 Два проверенных синтетических прогона на macOS ARM64 (AppleClang 21,
@@ -92,14 +100,17 @@ Release) дали одинаковые строки выборок:
 ```sh
 cd temp/scene
 cp hdd-origin.img hdd.img
-../bench/oldbox_bench --steps 60 --event 0:79:down --event 59:79:up \
+../bench/oldbox_bench --steps 60 --event 0:79:down --event 60:79:up \
   --load-state point.obx --bios bios.bin --vga-bios vga.bin --hdd hdd.img \
   --cdrom disc.cue --sched 184 --voodoo-threads 4 --no-perf > jit.jsonl
 cp hdd-origin.img hdd.img
-../bench/oldbox_bench --steps 60 --event 0:79:down --event 59:79:up \
+../bench/oldbox_bench --steps 60 --event 0:79:down --event 60:79:up \
   --load-state point.obx --bios bios.bin --vga-bios vga.bin --hdd hdd.img \
   --cdrom disc.cue --sched 184 --voodoo-threads 4 --no-perf --no-jit > interpreter.jsonl
 ```
+
+В измеренной последовательности поворот удерживается все 60 шагов, отпускание
+отправляется после последней выборки кадра без дополнительного шага гостя.
 
 Если для сцены нужны дискеты или flash backing file, восстановите их из
 исходников аналогично HDD. В PowerShell используйте `Copy-Item -Force` и
