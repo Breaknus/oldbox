@@ -103,7 +103,7 @@ public:
 
 private:
     enum class Op : u8 { invalid, nop, copy, immediate, lea, alu, incdec, branch, jump,
-                         push, pop, call, ret, x87 };
+                         push, pop, leave, call, ret, x87 };
     struct Instruction {
         Cpu::DecodedInstruction decoded;
         Op op = Op::invalid;
@@ -153,6 +153,11 @@ private:
     template<unsigned Width>
     static bool push_stack(Context* ctx, u32 value) noexcept;
     static bool pop_word(Context* ctx, u32 reg) noexcept;
+    template<unsigned Width>
+    static bool leave_frame(Context* ctx) noexcept;
+    template<bool Call>
+    static bool direct_word(Context* ctx, u32 target) noexcept;
+    static bool ret_word(Context* ctx, u32 extra) noexcept;
     static u8* stack_read_address(Context* ctx) noexcept;
     static void emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsigned completed,
                                  std::array<unsigned, 2 * max_instructions>& exits, unsigned& exit_count);
@@ -316,21 +321,20 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
                 ins.op = Op::push;
                 ins.reg = d.rm;
             }
-        } else if (cs16) break; // remaining encodings are CS32 only
-        else if (op == 0x90) ins.op = Op::nop;
-        else if (op == 0xe8) {
-            ins.op = Op::call;
-            d.length = 5;
-            d.literal = le32(code + 1);
+        } else if (op == 0xc9) {
+            ins.op = Op::leave;
+        } else if (op == 0xe8 || op == 0xe9 || op == 0xeb) {
+            ins.op = op == 0xe8 ? Op::call : Op::jump;
+            d.length = op == 0xeb ? 2 : 1 + ins.width;
+            if (op == 0xeb) d.literal = u32(i32(i8(code[1])));
+            else d.literal = cs16 ? u32(i32(i16(le16(code + 1)))) : le32(code + 1);
         } else if (op == 0xc3 || op == 0xc2) {
             ins.op = Op::ret;
             d.length = op == 0xc2 ? 3 : 1;
             ins.immediate = op == 0xc2 ? le16(code + 1) : 0;
-        } else if (op == 0xeb || op == 0xe9) {
-            ins.op = Op::jump;
-            d.length = op == 0xeb ? 2 : 5;
-            d.literal = op == 0xeb ? u32(i32(i8(code[1]))) : le32(code + 1);
-        } else if (op == 0x81 || op == 0x83 || op == 0xc7) {
+        } else if (cs16) break; // remaining encodings are CS32 only
+        else if (op == 0x90) ins.op = Op::nop;
+        else if (op == 0x81 || op == 0x83 || op == 0xc7) {
             Cpu::decode_ram_modrm(code, d);
             ins.kind = d.reg;
             ins.immediate = op == 0x83 ? u32(i32(i8(code[d.length]))) : le32(code + d.length);
@@ -431,6 +435,44 @@ bool CpuJit::pop_word(Context* ctx, u32 reg) noexcept {
     // POP SP preserves any carry into the upper half of a 32-bit pointer.
     cpu.set_stack_pointer(sp + 2);
     cpu.set_reg16(reg, value);
+    return true;
+}
+
+template<unsigned Width>
+bool CpuJit::leave_frame(Context* ctx) noexcept {
+    auto& cpu = *ctx->cpu;
+    // SS.B selects the original frame offset, CS.D selects the saved value.
+    const u32 frame = cpu.stack32() ? cpu.state_.gpr[5] : cpu.reg16(5);
+    const auto* ram = ram_address(ctx, frame, Width | (u32(SegReg::ss) << 4));
+    if (!ram) return false;
+    cpu.set_stack_pointer(frame + Width);
+    if constexpr (Width == 2) cpu.set_reg16(5, le16(ram));
+    else cpu.state_.gpr[5] = le32(ram);
+    return true;
+}
+
+template<bool Call>
+bool CpuJit::direct_word(Context* ctx, u32 target) noexcept {
+    // CS.limit can change while a block is cached. Leave an invalid
+    // transfer to step(), including its fault on the next instruction fetch.
+    if (target > ctx->cpu->seg_limit(SegReg::cs)) return false;
+    if constexpr (Call) {
+        // CALL terminates the block, so its return IP is the fallthrough IP.
+        if (!push_stack<2>(ctx, ctx->next_eip)) return false;
+    }
+    ctx->next_eip = target;
+    return true;
+}
+
+bool CpuJit::ret_word(Context* ctx, u32 extra) noexcept {
+    auto& cpu = *ctx->cpu;
+    const u32 sp = cpu.stack_pointer();
+    const auto* ram = ram_address(ctx, sp, 2 | (u32(SegReg::ss) << 4));
+    if (!ram) return false;
+    const u32 target = le16(ram);
+    if (target > cpu.seg_limit(SegReg::cs)) return false;
+    cpu.set_stack_pointer(sp + 2 + extra);
+    ctx->next_eip = target;
     return true;
 }
 
@@ -542,35 +584,47 @@ void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsign
         a.store(result, context, offsetof(Context, next_eip));
         break;
     }
+    case Op::leave:
+        a.move(arg0, context);
+        a.call(ins.width == 2 ? leave_frame<2> : leave_frame<4>);
+        emit_exit(a, Success::boolean, completed, exits, exit_count);
+        break;
     case Op::jump:
+    case Op::call:
+        if (ins.width == 2) {
+            a.move(arg0, context);
+            a.imm(arg1, u16(ip + d.length + d.literal));
+            a.call(ins.op == Op::call ? direct_word<true> : direct_word<false>);
+            emit_exit(a, Success::boolean, completed, exits, exit_count);
+            break;
+        }
+        if (ins.op == Op::call) {
+            a.move(arg0, context);
+            a.imm(arg1, ip + d.length);
+            a.call(push_stack<4>);
+            emit_exit(a, Success::boolean, completed, exits, exit_count);
+        }
         a.imm(arg0, ip + d.length + d.literal);
         a.store(arg0, context, offsetof(Context, next_eip));
         break;
     case Op::push:
-    case Op::call:
         // Capture the source before changing (E)SP, even for overlapping RAM.
-        if (ins.op == Op::call) a.imm(arg1, ip + d.length);
-        else if (ins.rhs_imm) a.imm(arg1, ins.immediate);
+        if (ins.rhs_imm) a.imm(arg1, ins.immediate);
         else if (memory) a.load(arg1, ram, 0, ins.width);
         else a.load(arg1, state, 4 * ins.reg, ins.width);
         a.move(arg0, context);
         a.call(ins.width == 2 ? push_stack<2> : push_stack<4>);
         emit_exit(a, Success::boolean, completed, exits, exit_count);
-        if (ins.op == Op::call) {
-            a.imm(arg0, ip + d.length + d.literal);
-            a.store(arg0, context, offsetof(Context, next_eip));
-        }
         break;
     case Op::pop:
+    case Op::ret:
         if (ins.width == 2) {
             a.move(arg0, context);
-            a.imm(arg1, ins.reg);
-            a.call(pop_word);
+            a.imm(arg1, ins.op == Op::pop ? ins.reg : ins.immediate);
+            a.call(ins.op == Op::pop ? pop_word : ret_word);
             emit_exit(a, Success::boolean, completed, exits, exit_count);
             break;
         }
-        [[fallthrough]];
-    case Op::ret:
         a.move(arg0, context);
         a.call(stack_read_address);
         emit_exit(a, Success::pointer, completed, exits, exit_count);
