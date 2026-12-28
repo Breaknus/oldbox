@@ -299,9 +299,9 @@ bool parse_cue_sheet(const std::string& cue_path, std::vector<CueTrackDesc>& tra
 // Construction / PCI configuration
 // ---------------------------------------------------------------------------
 
-AtaController::AtaController(Bus& bus, IrqFn irq)
+AtaController::AtaController(Bus& bus, IrqFn irq, u32 sched_mhz)
     : PciDevice(0x8086, 0x7111, 0x01, 0x01, 0x80, 0x01),
-      bus_(bus), irq_(std::move(irq)) {
+      bus_(bus), irq_(std::move(irq)), cd_clock_hz_(u64(sched_mhz) * 1'000'000ull) {
     set_name("PIIX4 IDE");
     // Per the 82371AB datasheet (order 290552-001, section 5.1) the IDE
     // function exposes exactly one base address register: BMIA, the 16-byte
@@ -569,7 +569,28 @@ void AtaController::reset() {
 
 void AtaController::tick(u64 cpu_cycles) {
     tick_acc_ += cpu_cycles;
+    if (cdrom_audio_playing()) {
+        if (cd_cycle_source_) sync_cd_clock();
+        else advance_cd_audio(cpu_cycles);
+    }
     for (auto& ch : channels_) update_irq(ch);
+}
+
+void AtaController::set_cd_cycle_source(std::function<u64()> source) {
+    cd_cycle_source_ = std::move(source);
+    rebase_cd_clock();
+}
+
+void AtaController::rebase_cd_clock() {
+    if (cd_cycle_source_) cd_last_cycle_ = cd_cycle_source_();
+}
+
+void AtaController::sync_cd_clock() {
+    if (!cd_cycle_source_) return;
+    const u64 now = cd_cycle_source_();
+    const u64 elapsed = now >= cd_last_cycle_ ? now - cd_last_cycle_ : 0;
+    cd_last_cycle_ = now;
+    advance_cd_audio(elapsed);
 }
 
 // ---------------------------------------------------------------------------
@@ -1098,7 +1119,7 @@ bool AtaController::cd_play(IdeDrive& d, u32 start_lba, u32 length_lba) {
     // FFFFFFFFh means "start at the current optical position".
     if (start_lba == 0xFFFFFFFFu) {
         if (!d.cd_play.active) return false;
-        start_lba = u32(d.cd_play.pos / 588.0);
+        start_lba = u32(d.cd_play.pos / cd_sector_frames);
     }
     const CdTrack* t = cd_track_at(d, start_lba);
     if (!t || !t->audio) return false;
@@ -1106,8 +1127,8 @@ bool AtaController::cd_play(IdeDrive& d, u32 start_lba, u32 length_lba) {
     if (end_lba <= start_lba) return false;
     d.cd_play = CdPlayback{};
     d.cd_play.active = true;
-    d.cd_play.pos = double(start_lba) * 588.0;
-    d.cd_play.end = double(end_lba) * 588.0;
+    d.cd_play.pos = u64(start_lba) * cd_sector_frames;
+    d.cd_play.end = end_lba * cd_sector_frames;
     d.cd_play.start_lba = start_lba;
     d.cd_play.end_lba = u32(end_lba);
     return true;
@@ -1117,8 +1138,16 @@ void AtaController::cd_stop(IdeDrive& d, bool completed) {
     d.cd_play.active = false;
     d.cd_play.paused = false;
     d.cd_play.completed = completed;
+    d.cd_play.clock_remainder = 0;
+    if (!completed) clear_cd_output(d.cd_play);
     d.cd_play.cache.clear();
     d.cd_play.cached_lba = ~u64(0);
+}
+
+void AtaController::clear_cd_output(CdPlayback& p) {
+    p.samples.clear();
+    p.mix_phase = 0;
+    p.mix_rate = 0;
 }
 
 u8 AtaController::cd_audio_status(const CdPlayback& p) {
@@ -1126,44 +1155,81 @@ u8 AtaController::cd_audio_status(const CdPlayback& p) {
     return p.completed ? 0x13 : 0x15;
 }
 
-void AtaController::render_cd_audio(std::span<i16> out, u32 host_rate) {
-    std::fill(out.begin(), out.end(), i16(0));
-    if (out.size() < 2) return;
+void AtaController::advance_cd_audio(u64 cpu_cycles) {
     IdeDrive& d = channels_[1].drives[0];
     CdPlayback& p = d.cd_play;
-    if (!p.active || p.paused) return;
+    if (!p.active || p.paused || cd_clock_hz_ == 0) return;
 
-    const u32 frames = u32(out.size() / 2);
-    const double step = 44100.0 / double(host_rate ? host_rate : 44100);
-    for (u32 f = 0; f < frames; ++f) {
-        if (p.pos >= p.end) {
-            cd_stop(d, true);
-            return;
-        }
-        const u64 lba = u64(p.pos / 588.0);
-        const u32 offset = u32(p.pos - double(lba) * 588.0);
-        const CdTrack* t = cd_track_at(d, u32(lba));
-        if (!t || !t->audio) {
-            cd_stop(d, true);
-            return;
-        }
+    // Split whole seconds from the remainder to keep even large tick batches
+    // within the integer range. No floating-point rounding at sector edges.
+    const u64 total = p.clock_remainder + (cpu_cycles % cd_clock_hz_) * cd_sample_rate;
+    u64 frames = (cpu_cycles / cd_clock_hz_) * cd_sample_rate + total / cd_clock_hz_;
+    p.clock_remainder = total % cd_clock_hz_;
+    while (frames != 0 && p.pos < p.end) {
+        const u64 lba = p.pos / cd_sector_frames;
+        const u32 offset = u32(p.pos % cd_sector_frames);
         if (p.cached_lba != lba) {
-            if (!cd_read_raw(d, u32(lba), p.cache)) {
+            const CdTrack* t = cd_track_at(d, u32(lba));
+            if (!t || !t->audio) {
+                cd_stop(d, true);
+                return;
+            }
+            if (!cd_read_raw(d, u32(lba), p.cache) || p.cache.size() != cd_sector_frames * 4) {
                 cd_stop(d, false);
                 return;
             }
             p.cached_lba = lba;
         }
-        const size_t idx = size_t(offset) * 4;
-        if (idx + 3 >= p.cache.size()) {
-            cd_stop(d, false);
-            return;
+        const u64 count = std::min({frames, u64(cd_sector_frames - offset), p.end - p.pos});
+        for (u64 i = 0; i < count; ++i) {
+            const size_t idx = size_t(offset + i) * 4;
+            const i16 l = i16(u16(p.cache[idx]) | (u16(p.cache[idx + 1]) << 8));
+            const i16 r = i16(u16(p.cache[idx + 2]) | (u16(p.cache[idx + 3]) << 8));
+            if (p.samples.size() == cd_queue_frames) {
+                // A missing/slow host consumer cannot accumulate an unlimited
+                // history. Keep the most recent frames and restart resampling.
+                p.samples.pop_front();
+                p.mix_phase = 0;
+            }
+            p.samples.push_back({l, r});
         }
-        const i16 l = i16(u16(p.cache[idx]) | (u16(p.cache[idx + 1]) << 8));
-        const i16 r = i16(u16(p.cache[idx + 2]) | (u16(p.cache[idx + 3]) << 8));
-        out[size_t(f) * 2] = l;
-        out[size_t(f) * 2 + 1] = r;
-        p.pos += step;
+        p.pos += count;
+        frames -= count;
+        if (p.pos == p.end) break;
+        if (p.pos % cd_sector_frames == 0) {
+            const CdTrack* next = cd_track_at(d, u32(p.pos / cd_sector_frames));
+            if (!next || !next->audio) {
+                cd_stop(d, true);
+                return;
+            }
+        }
+    }
+    // Completion is a drive event, including when the final sample is exactly
+    // on this tick's boundary. Preserve that sample in the output queue.
+    if (p.pos == p.end) cd_stop(d, true);
+}
+
+void AtaController::render_cd_audio(std::span<i16> out, u32 host_rate) {
+    std::fill(out.begin(), out.end(), i16(0));
+    if (out.size() < 2) return;
+    CdPlayback& p = channels_[1].drives[0].cd_play;
+    const u32 rate = host_rate ? host_rate : cd_sample_rate;
+    if (p.mix_rate != rate) {
+        if (p.mix_rate != 0) p.mix_phase = p.mix_phase * rate / p.mix_rate;
+        p.mix_rate = rate;
+    }
+    const auto consume = [&]() {
+        const size_t n = std::min(size_t(p.mix_phase / rate), p.samples.size());
+        for (size_t i = 0; i < n; ++i) p.samples.pop_front();
+        p.mix_phase -= u64(n) * rate;
+    };
+    consume();
+    for (size_t i = 0; i + 1 < out.size() && !p.samples.empty(); i += 2) {
+        const auto& frame = p.samples.front();
+        out[i] = frame[0];
+        out[i + 1] = frame[1];
+        p.mix_phase += cd_sample_rate;
+        consume();
     }
 }
 
@@ -1697,6 +1763,9 @@ u32 AtaController::atapi_batch_bytes(const IdeDrive& d) {
 }
 
 void AtaController::atapi_execute(Channel& ch, int drv) {
+    // A packet can arrive between scheduler tick batches, so settle elapsed
+    // CD time before status queries and any transport command changes state.
+    sync_cd_clock();
     IdeDrive& d = ch.drives[drv];
     const auto& p = d.packet_;
     const u8 op = p[0];
@@ -2112,7 +2181,7 @@ void AtaController::atapi_execute(Channel& ch, int drv) {
         }
         const size_t alloc = size_t(p[7]) << 8 | p[8];
         const u8 format = u8(p[3] & 0x0F);
-        const u32 lba_ = u32(d.cd_play.pos / 588.0);
+        const u32 lba_ = u32(d.cd_play.pos / cd_sector_frames);
         const u32 idx = cd_track_index_at(d, lba_);
         const CdTrack* t = idx == ~u32(0) ? nullptr : &d.cd.tracks[idx];
         auto msf7 = [](u32 frames) {
@@ -2172,7 +2241,7 @@ void AtaController::atapi_execute(Channel& ch, int drv) {
             break;
         }
         const size_t alloc = size_t(p[7]) << 8 | p[8];
-        const u32 lba_ = u32(d.cd_play.pos / 588.0);
+        const u32 lba_ = u32(d.cd_play.pos / cd_sector_frames);
         std::vector<u8> v(8, 0);
         v[1] = 0x06;
         v[3] = cd_audio_status(d.cd_play);
@@ -2262,7 +2331,7 @@ void AtaController::atapi_execute(Channel& ch, int drv) {
                 atapi_error(ch, drv, 0x05, 0x2C, 0x00);
                 break;
             }
-            start = u32(d.cd_play.pos / 588.0);
+            start = u32(d.cd_play.pos / cd_sector_frames);
         }
         const bool end_leadout = p[6] == 0xFF && p[7] == 0xFF && p[8] == 0xFF;
         const u32 end = end_leadout ? u32(d.sectors) : to_lba(p[6], p[7], p[8]);
@@ -2277,7 +2346,8 @@ void AtaController::atapi_execute(Channel& ch, int drv) {
     case 0x4B: // PAUSE/RESUME
         if (d.cd_play.active) {
             d.cd_play.paused = (p[8] & 0x01) == 0;
-            if (!d.cd_play.paused) d.cd_play.completed = false;
+            if (d.cd_play.paused) clear_cd_output(d.cd_play);
+            else d.cd_play.completed = false;
             atapi_complete(ch, drv);
         } else {
             atapi_error(ch, drv, 0x05, 0x2C, 0x00); // command sequence error
