@@ -347,15 +347,26 @@ u32 register_write_targets(u32 index) {
     }
 }
 
-enum class ColorPipeline : u8 { General, DirectTexture, ModulatedTexture };
+enum class ColorPipeline : u8 { General, DirectTexture, ModulatedTexture, TextureTimesIterated };
 
 ColorPipeline select_color_pipeline(bool textured, u32 cp, u32 fbz, u32 am, u32 fog) {
+    if (!textured || (cp & 3u) != 1u) return ColorPipeline::General;
+
+    // SST-1 §5.16: both other inputs from TREX, both locals iterated,
+    // no texture-alpha override. Each nine-bit combiner selects only
+    // factor 1 (its own local channel) and reverse_blend (factor + 1).
+    const u32 ccu = (cp >> 8) & 0x1ffu;
+    const u32 acu = (cp >> 17) & 0x1ffu;
+    constexpr u32 scale_by_local = (1u << 2) | (1u << 5);
+    if (((cp >> 2) & 3u) == 1u && ((cp >> 4) & 0xfu) == 0 &&
+        ccu == scale_by_local && acu == scale_by_local) {
+        return ColorPipeline::TextureTimesIterated;
+    }
+
     // With TREX as other_rgb and every CCU control bit clear, the
     // multiplier is 256 and the RGB output equals the sampled texel.
-    constexpr u32 ccu_controls = 0x1ffu << 8;
     constexpr u32 alpha_or_chroma = (1u << 18) | (1u << 13) | (1u << 1);
-    if (!textured || (cp & 3u) != 1u || (cp & ccu_controls) ||
-        (fbz & alpha_or_chroma) || (am & 1u) || (fog & 1u)) {
+    if (ccu || (fbz & alpha_or_chroma) || (am & 1u) || (fog & 1u)) {
         return ColorPipeline::General;
     }
     if (!(am & (1u << 4))) return ColorPipeline::DirectTexture;
@@ -489,8 +500,28 @@ struct Voodoo::RasterWorkers {
     [[nodiscard]] bool idle() const { return pending.empty() && active.empty(); }
     [[nodiscard]] bool full() const { return pending.size() == command_limit; }
 
-    // A lane processes commands in guest order. Only this lane reads or writes
-    // its FBI rows, and each lane replays decoded texture uploads into its own
+    [[nodiscard]] bool may_write_scanout() const {
+        if (idle()) return false;
+        // Geometry changes drain both batches. With this spacing the two
+        // color planes and depth are disjoint, even if installed FBI memory
+        // truncates a plane (accesses never wrap).
+        if (device.buffer_stride() < device.color_bytes()) return true;
+        const int front = device.color_buffer(0);
+        const auto writes_front = [front](const Command& command) {
+            if (const auto* draw = std::get_if<Triangle>(&command))
+                return draw->buffer == front && (draw->fbz & (1u << 9));
+            if (const auto* fill = std::get_if<Fill>(&command))
+                return fill->buffer == front && (fill->fbz & (1u << 9));
+            return !std::holds_alternative<TextureUpload>(command);
+        };
+        // Only the device owner changes the vectors. Active commands are
+        // immutable until reap, including their physical target and mask.
+        return std::any_of(active.begin(), active.end(), writes_front) ||
+               std::any_of(pending.begin(), pending.end(), writes_front);
+    }
+
+    // A lane processes commands in guest order. Only this lane writes its
+    // FBI rows, and each lane replays decoded texture uploads into its own
     // copy. The caller owns the canonical TMU bytes used for immediate reads.
     void render_lane(unsigned row) {
         auto& lane = lanes[row];
@@ -703,6 +734,8 @@ void Voodoo::reset() {
     }
     output_.assign(std::size_t(width_) * std::size_t(height_), 0xff000000u);
 
+    ++scanout_revision_;
+
     // Sensible reset state.  The specification leaves several of these
     // registers undefined at reset; enabling RGB writes and a full-screen
     // clip rectangle makes the card immediately usable while the register
@@ -832,7 +865,7 @@ void Voodoo::tick(u64 cpu_cycles) {
     while (tick_acc_ >= cycles_per_frame) {
         tick_acc_ -= cycles_per_frame;
         if (output_enabled_) {
-            update_output();
+            update_output(true);
             ++frames_;
         }
     }
@@ -1077,7 +1110,10 @@ void Voodoo::write_reg_internal(u32 index, u32 value, bool force) {
     case reg_fbi_init0:
         set_reg(index, value);
         passthrough_ = (value & 1u) != 0;
-        if (passthrough_) output_enabled_ = false;
+        if (passthrough_ && output_enabled_) {
+            output_enabled_ = false;
+            ++scanout_revision_;
+        }
         return;
     case reg_fbi_init3:
         set_reg(index, value & ~fbi_strap_mask);
@@ -1216,6 +1252,7 @@ void Voodoo::write_geometry_reg(u32 index, u32 value) {
     width_ = width;
     height_ = dimensions.height;
     output_.assign(std::size_t(width_) * std::size_t(height_), 0xff000000u);
+    ++scanout_revision_;
     if (write_dimensions) {
         set_reg(reg_clip_lr, u32(width_));
         set_reg(reg_clip_y, u32(height_));
@@ -1264,6 +1301,7 @@ void Voodoo::restore_frame_geometry(int width, int height, std::vector<u32> outp
     width_ = width;
     height_ = height;
     output_ = std::move(output);
+    ++scanout_revision_;
 }
 
 u32 Voodoo::color_bytes() const {
@@ -1892,6 +1930,10 @@ Voodoo::Texel Voodoo::RasterContext::sample_texture(const TextureSampler& sample
 
 namespace {
 
+u8 scale_texel(u8 texel, u8 iterated) {
+    return u8((u32(texel) * (u32(iterated) + 1u)) >> 8);
+}
+
 // Both FBI combiners use the same control layout relative to zero_other.
 // In SST-1 §5.16 the factor enters an XOR with inverted reverse_blend,
 // then a +1 stage. The signed product drops eight fractional bits.
@@ -2082,7 +2124,9 @@ bool Voodoo::RasterContext::test_and_write_depth(int x, int screen_y, const Tria
 template<ColorPipeline Pipeline>
 void Voodoo::RasterContext::shade_pixel(int x, int y, int screen_y, const Triangle& draw,
                                        u32& stipple, const TextureSampler* sampler) {
-    constexpr bool direct_texture = Pipeline != ColorPipeline::General;
+    constexpr bool texture_times_iterated = Pipeline == ColorPipeline::TextureTimesIterated;
+    constexpr bool direct_texture = Pipeline == ColorPipeline::DirectTexture ||
+                                    Pipeline == ColorPipeline::ModulatedTexture;
     const Params& p = draw.params;
     const bool subpixel = (draw.color_path & (1u << 26)) != 0;
     const u32 fbz = draw.fbz;
@@ -2125,7 +2169,7 @@ void Voodoo::RasterContext::shade_pixel(int x, int y, int screen_y, const Triang
 
     u8 iter_a = 0;
     u32 iter_rgb = 0;
-    if constexpr (!direct_texture) {
+    if constexpr (Pipeline == ColorPipeline::General) {
         iter_rgb = pack_rgb(color_to_u8(r), color_to_u8(g), color_to_u8(b));
         iter_a = color_to_u8(a);
     }
@@ -2143,7 +2187,8 @@ void Voodoo::RasterContext::shade_pixel(int x, int y, int screen_y, const Triang
     u32 tex_rgb = 0x00ffffffu;
     u8 tex_a = 255;
     const u32 cp = draw.color_path;
-    if (direct_texture || sampler) {
+    const bool textured = Pipeline != ColorPipeline::General || sampler;
+    if (textured) {
         const u32 tmode = sampler->mode;
         float s = sw, t = tw;
         const bool perspective = (tmode & 1u) != 0;
@@ -2203,7 +2248,7 @@ void Voodoo::RasterContext::shade_pixel(int x, int y, int screen_y, const Triang
         // The comparison happens immediately after texture lookup, before the
         // colour combine unit and the fog unit.
         const u32 chroma = draw.chroma_key;
-        const u32 chroma_rgb = sampler ? tex_rgb : iter_rgb;
+        const u32 chroma_rgb = textured ? tex_rgb : iter_rgb;
         if ((fbz & (1u << 1)) &&
             ((chroma_rgb >> 16) & 0xffu) == ((chroma >> 16) & 0xffu) &&
             ((chroma_rgb >> 8) & 0xffu) == ((chroma >> 8) & 0xffu) &&
@@ -2214,19 +2259,30 @@ void Voodoo::RasterContext::shade_pixel(int x, int y, int screen_y, const Triang
 
         // ---- alpha mask and colour / alpha combine ------------------------
         u8 other_alpha = 0;
-        switch ((cp >> 2) & 3u) {
-        case 0: other_alpha = iter_a; break;
-        case 1: other_alpha = tex_a; break;
-        case 2: other_alpha = u8(draw.color1 >> 24); break;
+        if constexpr (texture_times_iterated) {
+            other_alpha = tex_a;
+        } else {
+            switch ((cp >> 2) & 3u) {
+            case 0: other_alpha = iter_a; break;
+            case 1: other_alpha = tex_a; break;
+            case 2: other_alpha = u8(draw.color1 >> 24); break;
+            }
         }
         // The mask checks the a_other selector output before the ACU arithmetic.
         if ((fbz & (1u << 13)) && (other_alpha & 1u) == 0) {
             ++counts.alpha_fail;
             return;
         }
-        const u32 argb = combine(draw, iter_rgb, iter_a, tex_rgb, tex_a, other_alpha, z8);
-        const u32 src_rgb = argb & 0x00ffffffu;
-        src_a = u8(argb >> 24);
+        if constexpr (texture_times_iterated) {
+            // No RGB dependency in the ACU. Defer RGB conversion and
+            // multiplication until the pixel has passed the alpha test.
+            iter_a = color_to_u8(a);
+            src_a = scale_texel(tex_a, iter_a);
+        } else {
+            const u32 argb = combine(draw, iter_rgb, iter_a, tex_rgb, tex_a, other_alpha, z8);
+            before_fog = argb & 0x00ffffffu;
+            src_a = u8(argb >> 24);
+        }
 
         // ---- alpha test ----------------------------------------------------
         if (am & 1u) {
@@ -2249,9 +2305,13 @@ void Voodoo::RasterContext::shade_pixel(int x, int y, int screen_y, const Triang
             }
         }
 
+        if constexpr (texture_times_iterated) {
+            before_fog = pack_rgb(scale_texel(u8(tex_rgb >> 16), color_to_u8(r)),
+                                  scale_texel(u8(tex_rgb >> 8), color_to_u8(g)),
+                                  scale_texel(u8(tex_rgb), color_to_u8(b)));
+        }
         // ---- fog -----------------------------------------------------------
-        before_fog = src_rgb;
-        shaded = apply_fog(draw, src_rgb, iter_a, z8, winv);
+        shaded = apply_fog(draw, before_fog, iter_a, z8, winv);
     }
 
     if constexpr (!direct_texture) {
@@ -2360,6 +2420,8 @@ void Voodoo::RasterContext::render(const Triangle& draw, int row, int step, u32&
         return render_triangle<ColorPipeline::DirectTexture>(draw, row, step, stipple);
     case ColorPipeline::ModulatedTexture:
         return render_triangle<ColorPipeline::ModulatedTexture>(draw, row, step, stipple);
+    case ColorPipeline::TextureTimesIterated:
+        return render_triangle<ColorPipeline::TextureTimesIterated>(draw, row, step, stipple);
     }
 }
 
@@ -2473,15 +2535,22 @@ void Voodoo::swap_buffers() {
     }
     update_output();
     ++frames_;
+    if (!passthrough_ && output_enabled_ && display_consumer_)
+        (*display_consumer_)(frame(), scanout_revision_);
 }
 
-void Voodoo::update_output() {
-    flush_raster();
+void Voodoo::update_output(bool refresh) {
+    if (!refresh || (raster_workers_ && raster_workers_->may_write_scanout()))
+        flush_raster();
     // 565 framebuffer -> host XRGB surface.  It runs from tick() once per
     // frame and from the guest's swapbuffer command; both are Voodoo work.
     PerfScope scope(PerfNode::Voodoo);
     const std::size_t n = std::size_t(width_) * std::size_t(height_);
-    if (output_.size() != n) output_.assign(n, 0xff000000u);
+    const bool resized = output_.size() != n;
+    if (resized) output_.assign(n, 0xff000000u);
+    // A refresh of the same plane may contain direct front-buffer writes.
+    // Compare all pixels, including small changes that a sample could miss.
+    u32 delta = 0;
 
     // Plane spacing locates the start of the displayed buffer; its pixels
     // are contiguous even if the programmed spacing overlaps another plane.
@@ -2493,11 +2562,18 @@ void Voodoo::update_output() {
         for (std::size_t i = 0; i < available; ++i) {
             const u16 v = u16(src[i * 2]) | (u16(src[i * 2 + 1]) << 8);
             const Rgba8 c = expand_565(v);
-            dst[i] = 0xff000000u | pack_rgb(c.r, c.g, c.b);
+            const u32 pixel = 0xff000000u | pack_rgb(c.r, c.g, c.b);
+            if (refresh) delta |= dst[i] ^ pixel;
+            dst[i] = pixel;
         }
     }
     // Unbacked pixels (including any incomplete last word) read as zero.
+    if (refresh) {
+        for (std::size_t i = available; i < n; ++i)
+            delta |= output_[i] ^ 0xff000000u;
+    }
     std::fill(output_.begin() + available, output_.end(), 0xff000000u);
+    if (!refresh || resized || delta != 0) ++scanout_revision_;
 }
 
 VideoFrame Voodoo::frame() const {
