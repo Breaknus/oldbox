@@ -88,6 +88,12 @@ using jit::Reg;
 using jit::Alu;
 using jit::Success;
 
+// Both native hosts are little-endian. AH..BH are byte 1 of the
+// first four GPRs, not the low byte of ESP..EDI.
+constexpr u32 gpr_offset(u8 reg, u8 width) {
+    return width == 1 ? 4 * (reg & 3u) + (reg >> 2) : 4 * reg;
+}
+
 } // namespace
 
 class CpuJit {
@@ -140,7 +146,7 @@ private:
     std::array<std::array<std::unique_ptr<Block>, way_count>, set_count> blocks_{};
     jit::ExecutableArena arena_;
 
-    static Instruction decode_memory16(const u8* code);
+    static void decode_modrm16(const u8* code, Cpu::DecodedInstruction& d);
     static Instruction decode(const u8* code, bool cs16);
     Native compile(Block& block, const u8* code, u32 available, u32 ip, bool cs16, Set& set, unsigned way);
     static u8* ram_address(Context* ctx, u32 offset, u32 access) noexcept;
@@ -172,14 +178,13 @@ private:
 
 // Intel vol. 2, Table 11-1. Unlike CS32, r/m=4 has no SIB and the
 // displacement-only encoding is mod=00, r/m=6.
-CpuJit::Instruction CpuJit::decode_memory16(const u8* code) {
-    Instruction ins;
-    auto& d = ins.decoded;
+void CpuJit::decode_modrm16(const u8* code, Cpu::DecodedInstruction& d) {
     d.opcode = code[0];
     d.mod = code[1] >> 6;
     d.reg = (code[1] >> 3) & 7;
     d.rm = code[1] & 7;
     d.length = 2;
+    if (d.mod == 3) return;
     const bool direct = d.mod == 0 && d.rm == 6;
     if (!direct) {
         // BX+SI, BX+DI, BP+SI, BP+DI, SI, DI, BP, BX.
@@ -195,21 +200,45 @@ CpuJit::Instruction CpuJit::decode_memory16(const u8* code) {
         d.literal = u32(i32(i8(code[2])));
         d.length = 3;
     }
-    ins.op = d.opcode == 0x8d ? Op::lea : Op::copy;
-    ins.address16 = true;
-    ins.width = (d.opcode & 1) ? 2 : 1;
-    ins.reg = d.reg;
-    ins.rm_dest = d.opcode == 0x88 || d.opcode == 0x89;
-    ins.write = ins.rm_dest;
-    return ins;
 }
 
 CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
     Instruction ins;
     const u8 op = code[0];
-    if (cs16 && ((op >= 0x88 && op <= 0x8b) || op == 0x8d) && code[1] < 0xc0)
-        return decode_memory16(code);
     auto& d = ins.decoded;
+    if (cs16) {
+        const bool memory = code[1] < 0xc0;
+        const u8 group = (code[1] >> 3) & 7;
+        const bool move = memory && ((op >= 0x88 && op <= 0x8b) || op == 0x8d);
+        const bool cmp = memory && (op == 0x39 || op == 0x3b);
+        const bool cmp_imm = (op == 0x81 || op == 0x83) && group == 7;
+        const bool test_imm = (op == 0xf6 || op == 0xf7) && group == 0;
+        if (move || cmp || cmp_imm || test_imm) {
+            decode_modrm16(code, d);
+            ins.address16 = true;
+            ins.width = (op & 1) ? 2 : 1;
+            if (move) {
+                ins.op = op == 0x8d ? Op::lea : Op::copy;
+                ins.reg = d.reg;
+                ins.rm_dest = op == 0x88 || op == 0x89;
+                ins.write = ins.rm_dest;
+                return ins;
+            }
+            ins.op = Op::alu;
+            ins.kind = test_imm ? 4 : 7;
+            ins.rm_dest = op != 0x3b; // r/m is the left operand, never written
+            ins.rhs_imm = cmp_imm || test_imm;
+            if (ins.rhs_imm) {
+                if (op == 0x83) ins.immediate = u32(i32(i8(code[d.length++])));
+                else if (op == 0xf6) ins.immediate = code[d.length++];
+                else {
+                    ins.immediate = le16(code + d.length);
+                    d.length += 2;
+                }
+            }
+            return ins;
+        }
+    }
     d = Cpu::decode_ram_instruction(code);
 
     using Decoded = Cpu::DecodedOp;
@@ -393,13 +422,13 @@ void CpuJit::emit_alu(Emitter& a, const Instruction& ins) {
     using enum Reg;
     const auto& d = ins.decoded;
     const bool memory = d.mod != 3;
-    const u32 reg = 4 * d.reg;
-    const u32 rm = 4 * d.rm;
-    if (ins.rm_dest && memory) a.load(arg1, ram, 0);
+    const u32 reg = gpr_offset(d.reg, ins.width);
+    const u32 rm = gpr_offset(d.rm, ins.width);
+    if (ins.rm_dest && memory) a.load(arg1, ram, 0, ins.width);
     else a.load(arg1, state, ins.rm_dest ? rm : reg, ins.width);
 
     if (ins.rhs_imm) a.imm(arg2, ins.immediate);
-    else if (!ins.rm_dest && memory) a.load(arg2, ram, 0);
+    else if (!ins.rm_dest && memory) a.load(arg2, ram, 0, ins.width);
     else a.load(arg2, state, ins.rm_dest ? reg : rm, ins.width);
 
     constexpr Alu alu_ops[]{Alu::add, Alu::or_, Alu::add, Alu::sub, Alu::and_, Alu::sub, Alu::xor_, Alu::sub};
@@ -411,6 +440,7 @@ void CpuJit::emit_alu(Emitter& a, const Instruction& ins) {
     a.load(arg0, context, offsetof(Context, cpu), 8);
     if (ins.kind == 0) a.call(ins.width == 2 ? flags<0, 2> : flags<0, 4>);
     else if (ins.kind == 5 || ins.kind == 7) a.call(ins.width == 2 ? flags<5, 2> : flags<5, 4>);
+    else if (ins.width == 1) a.call(flags<4, 1>);
     else a.call(ins.width == 2 ? flags<4, 2> : flags<4, 4>);
 }
 
@@ -438,19 +468,13 @@ void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsign
         a.imm(arg1, ins.immediate);
         a.store(arg1, state, 4 * ins.reg, ins.width);
         break;
-    case Op::copy: {
-        // Both native hosts are little-endian. AH..BH are byte 1 of the
-        // first four GPRs, not the low byte of ESP..EDI.
-        const auto offset = [width = ins.width](u8 reg) -> u32 {
-            return width == 1 ? 4 * (reg & 3u) + (reg >> 2) : 4 * reg;
-        };
+    case Op::copy:
         if (ins.rhs_imm) a.imm(arg1, ins.immediate);
         else if (memory && !ins.rm_dest) a.load(arg1, ram, 0, ins.width);
-        else a.load(arg1, state, offset(ins.rm_dest ? ins.reg : d.rm), ins.width);
+        else a.load(arg1, state, gpr_offset(ins.rm_dest ? ins.reg : d.rm, ins.width), ins.width);
         if (memory && ins.rm_dest) a.store(arg1, ram, 0, ins.width);
-        else a.store(arg1, state, offset(ins.rm_dest ? d.rm : ins.reg), ins.width);
+        else a.store(arg1, state, gpr_offset(ins.rm_dest ? d.rm : ins.reg, ins.width), ins.width);
         break;
-    }
     case Op::lea:
         emit_offset(a, d);
         a.store(arg1, state, 4 * d.reg, ins.width);
