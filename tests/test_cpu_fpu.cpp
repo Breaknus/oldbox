@@ -675,3 +675,198 @@ TEST(fpu_exact_i64_reset_and_mmx_invalidation) {
         for (const auto& reg : h.state().fpu) CHECK_EQ(reg.ext80_valid, 0u);
     }
 }
+
+namespace {
+constexpr u32 x87_operand = 0x9000;
+constexpr u32 x87_handler = 0x3000;
+
+void setup_x87_segment_fault(CpuHarness& h) {
+    h.cpu.set_jit_enabled(false);
+    h.state().idtr_base = 0x600;
+    h.state().idtr_limit = 0x7ff;
+    for (u32 vector : {6u, 7u, 12u, 13u}) {
+        h.bus.write32(0x600 + 8 * vector, (0x08u << 16) | x87_handler);
+        h.bus.write32(0x604 + 8 * vector, 0x00008e00);
+    }
+    h.bus.write32(x87_handler, 0xcf04c483); // add esp,4; iretd
+    h.set_r(5, x87_operand);
+    auto& s = h.state();
+    // A nonempty stack, exact extended values and nondefault environment.
+    // 2^32 also exercises invalid integer conversion in narrower stores.
+    s.fpu_top = 6;
+    s.fpu[6] = {4294967296.0L, false, 1, 0x401f, 0x8000000000000000ull};
+    s.fpu[7] = {2.0L, false};
+    s.fpu_tag = 0x0fff;
+    s.fpu_control = 0x0740;
+    s.fpu_status = 0x4500;
+    s.fpu_last_ip = 0x2345;
+    s.fpu_last_cs = 0x08;
+    s.fpu_last_op = 0x1e8;
+}
+
+void check_x87_state(const CpuState& actual, const CpuState& expected) {
+    CHECK_EQ(actual.fpu_top, expected.fpu_top);
+    CHECK_EQ(actual.fpu_control, expected.fpu_control);
+    CHECK_EQ(actual.fpu_status, expected.fpu_status);
+    CHECK_EQ(actual.fpu_tag, expected.fpu_tag);
+    CHECK_EQ(actual.fpu_last_ip, expected.fpu_last_ip);
+    CHECK_EQ(actual.fpu_last_cs, expected.fpu_last_cs);
+    CHECK_EQ(actual.fpu_last_op, expected.fpu_last_op);
+    CHECK_EQ(actual.fpu_invalid, expected.fpu_invalid);
+    for (int i = 0; i < 8; ++i) {
+        const auto& a = actual.fpu[i];
+        const auto& b = expected.fpu[i];
+        CHECK(a.value == b.value);
+        CHECK_EQ(a.empty, b.empty);
+        CHECK_EQ(a.ext80_valid, b.ext80_valid);
+        CHECK_EQ(a.ext80_sign_exp, b.ext80_sign_exp);
+        CHECK_EQ(a.ext80_significand, b.ext80_significand);
+    }
+}
+}
+
+TEST(fpu_memory_operand_segment_boundaries) {
+    struct Op { u8 opcode, field; unsigned width; bool write; bool env16 = false; };
+    const Op ops[] = {
+        {0xd8, 0, 4, false},  // FADD m32real
+        {0xd8, 3, 4, false},  // FCOMP m32real
+        {0xd9, 0, 4, false},  // FLD m32real
+        {0xd9, 2, 4, true},   // FST m32real
+        {0xd9, 3, 4, true},   // FSTP m32real
+        {0xd9, 5, 2, false},  // FLDCW
+        {0xd9, 7, 2, true},   // FNSTCW
+        {0xda, 0, 4, false},  // FIADD m32int
+        {0xdb, 0, 4, false},  // FILD m32int
+        {0xdb, 2, 4, true},   // FIST m32int
+        {0xdb, 3, 4, true},   // FISTP m32int
+        {0xdb, 5, 10, false}, // FLD m80real
+        {0xdb, 7, 10, true},  // FSTP m80real
+        {0xdc, 0, 8, false},  // FADD m64real
+        {0xdc, 3, 8, false},  // FCOMP m64real
+        {0xdd, 0, 8, false},  // FLD m64real
+        {0xdd, 2, 8, true},   // FST m64real
+        {0xdd, 3, 8, true},   // FSTP m64real
+        {0xdd, 7, 2, true},   // FNSTSW
+        {0xde, 0, 2, false},  // FIADD m16int
+        {0xde, 3, 2, false},  // FICOMP m16int
+        {0xdf, 0, 2, false},  // FILD m16int
+        {0xdf, 2, 2, true},   // FIST m16int
+        {0xdf, 3, 2, true},   // FISTP m16int
+        {0xdf, 4, 10, false}, // FBLD
+        {0xdf, 5, 8, false},  // FILD m64int
+        {0xdf, 6, 10, true},  // FBSTP
+        {0xdf, 7, 8, true},   // FISTP m64int
+        {0xd9, 4, 14, false, true}, {0xd9, 4, 28, false}, // FLDENV
+        {0xd9, 6, 14, true, true},  {0xd9, 6, 28, true},  // FNSTENV
+        {0xdd, 4, 94, false, true}, {0xdd, 4, 108, false}, // FRSTOR
+        {0xdd, 6, 94, true, true},  {0xdd, 6, 108, true},  // FNSAVE
+    };
+    for (const auto& op : ops) for (bool ds_override : {false, true}) {
+        CpuHarness exact, fault;
+        const auto seg = unsigned(ds_override ? SegReg::ds : SegReg::ss);
+        const u32 last_byte = x87_operand + op.width - 1;
+        // EBP normally selects SS, including for an environment image.
+        // The explicit DS override must use DS instead.
+        for (auto* h : {&exact, &fault}) {
+            setup_x87_segment_fault(*h);
+            if (ds_override) h->emit(0x3e);
+            if (op.env16) h->emit(0x66);
+            h->bytes({op.opcode, u8(0x45 | (op.field << 3)), 0});
+            for (unsigned i = 0; i < op.width; ++i)
+                h->bus.write8(x87_operand + i, op.write ? 0xa5 : 0);
+            // Even the last byte of a reserved environment field counts
+            // toward the memory operand. Keep canaries outside both ends.
+            h->bus.write8(x87_operand - 1, 0x5a);
+            h->bus.write8(last_byte + 1, 0x5a);
+        }
+        exact.state().seg[seg].limit = last_byte;
+        fault.state().seg[seg].limit = last_byte - 1;
+        const auto before = fault.state();
+        exact.cpu.step();
+        CHECK_EQ(exact.cpu.last_exception_vector(), -1);
+        CHECK_EQ(exact.eip(), exact.code);
+        CHECK_EQ(exact.bus.read8(x87_operand - 1), 0x5a);
+        CHECK_EQ(exact.bus.read8(last_byte + 1), 0x5a);
+
+        fault.cpu.step();
+        CHECK_EQ(fault.cpu.last_exception_vector(), ds_override ? 13 : 12);
+        CHECK_EQ(fault.eip(), x87_handler);
+        CHECK_EQ(fault.bus.read32(fault.r(4) + 4), before.eip);
+        check_x87_state(fault.state(), before);
+        for (unsigned i = 0; i < op.width; ++i)
+            CHECK_EQ(fault.bus.read8(x87_operand + i), op.write ? 0xa5 : 0);
+        CHECK_EQ(fault.bus.read8(x87_operand - 1), 0x5a);
+        CHECK_EQ(fault.bus.read8(last_byte + 1), 0x5a);
+
+        // Relax the offending descriptor and restart through the real
+        // exception frame. The instruction must now have the same effect
+        // as one successful execution with its entire operand in bounds.
+        if (fault.eip() != x87_handler) continue;
+        fault.state().seg[seg].limit = last_byte;
+        fault.cpu.clear_last_exception();
+        fault.cpu.step(); // discard error code
+        fault.cpu.step(); // iretd
+        CHECK_EQ(fault.eip(), before.eip);
+        fault.cpu.step();
+        CHECK_EQ(fault.cpu.last_exception_vector(), -1);
+        CHECK_EQ(fault.eip(), exact.eip());
+        CHECK_EQ(fault.r(4), before.gpr[4]);
+        check_x87_state(fault.state(), exact.state());
+        for (unsigned i = 0; i < op.width; ++i)
+            CHECK_EQ(fault.bus.read8(x87_operand + i), exact.bus.read8(x87_operand + i));
+    }
+}
+
+TEST(fpu_memory_operand_checks_access_before_state_changes) {
+    for (bool write : {false, true}) {
+        CpuHarness h;
+        setup_x87_segment_fault(h);
+        h.state().seg[unsigned(SegReg::ds)].access = write ? 0x90 : 0x98;
+        h.bytes({0x3e, 0xdd, u8(write ? 0x5d : 0x45), 0}); // FSTP / FLD m64real
+        h.bus.write64(x87_operand, 0xaabbccdddeadbeefull);
+        const auto before = h.state();
+        h.cpu.step();
+        CHECK_EQ(h.cpu.last_exception_vector(), 13);
+        CHECK_EQ(h.eip(), x87_handler);
+        CHECK_EQ(h.bus.read32(h.r(4) + 4), before.eip);
+        CHECK_EQ(h.bus.read64(x87_operand), 0xaabbccdddeadbeefull);
+        check_x87_state(h.state(), before);
+    }
+}
+
+TEST(fpu_memory_operand_nm_and_invalid_encoding_priority) {
+    const std::pair<u8, u8> invalid[] = {
+        {0xd9, 1}, {0xdb, 1}, {0xdb, 4}, {0xdb, 6},
+        {0xdd, 1}, {0xdd, 5}, {0xdf, 1},
+    };
+    for (const auto& [opcode, field] : invalid) {
+        for (u32 unavailable : {0u, 4u, 8u}) {
+            CpuHarness h;
+            setup_x87_segment_fault(h);
+            h.state().cr0 |= unavailable;
+            h.state().seg[unsigned(SegReg::ss)].limit = x87_operand - 1;
+            h.bytes({opcode, u8(0x45 | (field << 3)), 0});
+            h.bus.write64(x87_operand, 0xaabbccdddeadbeefull);
+            const auto before = h.state();
+            h.cpu.step();
+            CHECK_EQ(h.cpu.last_exception_vector(), unavailable ? 7 : 6);
+            CHECK_EQ(h.eip(), x87_handler);
+            CHECK_EQ(h.bus.read32(h.r(4)), before.eip);
+            CHECK_EQ(h.bus.read64(x87_operand), 0xaabbccdddeadbeefull);
+            check_x87_state(h.state(), before);
+        }
+    }
+    // #NM also precedes a segment fault for a valid memory instruction.
+    for (u32 unavailable : {4u, 8u}) {
+        CpuHarness h;
+        setup_x87_segment_fault(h);
+        h.state().cr0 |= unavailable;
+        h.state().seg[unsigned(SegReg::ss)].limit = x87_operand - 1;
+        h.bytes({0xdd, 0x5d, 0}); // FSTP m64real
+        const auto before = h.state();
+        h.cpu.step();
+        CHECK_EQ(h.cpu.last_exception_vector(), 7);
+        CHECK_EQ(h.bus.read32(h.r(4)), before.eip);
+        check_x87_state(h.state(), before);
+    }
+}

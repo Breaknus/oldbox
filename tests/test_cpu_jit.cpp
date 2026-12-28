@@ -2490,6 +2490,57 @@ TEST(cpu_jit_x87_materializes_tags_on_partial_exit) {
     check_cpu(native, interp);
 }
 
+TEST(cpu_jit_x87_memory_span_fault_after_warm_prefix) {
+    constexpr u32 operand = 0x9000;
+    constexpr u64 sentinel = 0xaabbccdddeadbeefull;
+    for (bool use_ss : {false, true}) {
+        CpuHarness native, interp;
+        interp.cpu.set_jit_enabled(false);
+        const auto seg = unsigned(use_ss ? SegReg::ss : SegReg::ds);
+        const int vector = use_ss ? 12 : 13;
+        for (auto* h : {&native, &interp}) {
+            install_gate(*h, vector);
+            h->state().seg[seg].limit = operand + 7;
+            h->set_r(use_ss ? 5 : 6, operand);
+            h->bytes({0xd9, 0xe8}); // fld1, the retired prefix
+            if (use_ss) h->bytes({0xdd, 0x5d, 0}); // fstp qword [ebp]
+            else h->bytes({0xdd, 0x1e});          // fstp qword [esi]
+            h->emit(0x40); // inc eax
+            h->emit(0xeb); h->emit(u8(0x1000 - (h->code + 1))); // jmp 1000h
+            h->bus.write64(operand, sentinel);
+        }
+        CHECK(!native.cpu.try_jit_block(64)); // first visit
+        check_native_steps(native, interp, 4);
+        CHECK_EQ(native.eip(), 0x1000u);
+        CHECK_EQ(native.cpu.jit_stats().x87, 2u);
+        CHECK_EQ(native.bus.read64(operand), std::bit_cast<u64>(1.0));
+        // The block is already translated. Only its final data byte is
+        // now out of bounds, so the check must use the live segment cache.
+        for (auto* h : {&native, &interp}) {
+            h->state().seg[seg].limit = operand + 6;
+            h->bus.write64(operand, sentinel);
+        }
+        check_native_steps(native, interp, 1);
+        CHECK_EQ(native.eip(), 0x1002u);
+        CHECK_EQ(native.cpu.jit_stats().x87, 3u);
+        CHECK_EQ(native.state().fpu_tag, 0x3fffu);
+        for (auto* h : {&native, &interp}) {
+            h->cpu.step(); // fallback at the rejected FSTP, no partial write or pop
+            CHECK_EQ(h->cpu.last_exception_vector(), vector);
+            CHECK_EQ(h->eip(), 0x1100u);
+            CHECK_EQ(h->bus.read32(h->r(4) + 4), 0x1002u);
+            CHECK_EQ(h->state().fpu_last_ip, 0x1000u);
+            CHECK_EQ(h->state().fpu_last_op, 0x1e8u);
+            CHECK_EQ(h->state().fpu_top, 7);
+            CHECK_EQ(h->state().fpu_tag, 0x3fffu);
+            CHECK(h->cpu.fpu_st(0) == 1.0L);
+            CHECK_EQ(h->bus.read64(operand), sentinel);
+        }
+        check_cpu(native, interp);
+        CHECK_EQ(native.cpu.last_exception_error(), interp.cpu.last_exception_error());
+    }
+}
+
 TEST(cpu_jit_x87_rejected_first_operation_preserves_tags) {
     for (bool integer_prefix : {false, true}) {
         CpuHarness native, interp;

@@ -142,11 +142,32 @@ void to_ext80(const FpuReg& r, u8* p) {
 
 void Cpu::execute_x87(u8 opcode) {
     if ((state_.cr0 & 0x0cu) != 0) throw CpuException{7, 0, false};
-    const ModRm m = decode_modrm(4);
+    const ModRm m = decode_modrm(4, false);
     const bool reg_form = m.mod == 3;
-    if (!reg_form && (opcode == 0xdb || opcode == 0xdd || opcode == 0xdf) && m.reg_field == 1)
-        raise_exception(6); // FISTTP belongs to SSE3, not Pentium II
-    if (!reg_form && opcode == 0xdb && m.reg_field == 4) raise_exception(6);
+    const bool env32 = opsize32_;
+    if (!reg_form) {
+        // Escape opcode and ModR/M.reg select the operand, not the default
+        // integer width. Positive sizes read, negative sizes write, and
+        // zero denotes an undefined memory encoding (including SSE3 FISTTP).
+        static constexpr int sizes[8][8] = {
+            {4, 4,  4,  4,   4,  4,    4,   4}, // D8
+            {4, 0, -4, -4,  28,  2,  -28,  -2}, // D9
+            {4, 4,  4,  4,   4,  4,    4,   4}, // DA
+            {4, 0, -4, -4,   0, 10,    0, -10}, // DB
+            {8, 8,  8,  8,   8,  8,    8,   8}, // DC
+            {8, 0, -8, -8, 108,  0, -108,  -2}, // DD
+            {2, 2,  2,  2,   2,  2,    2,   2}, // DE
+            {2, 0, -2, -2,  10,  8,  -10,  -8}, // DF
+        };
+        const int access = sizes[opcode - 0xd8][m.reg_field];
+        if (!access) raise_exception(6);
+        u32 width = u32(std::abs(access));
+        // 16-bit environment and save images are 14 bytes shorter.
+        if (!env32 && width >= 28) width -= 14;
+        // Validate the entire operand before any transfer or x87 state
+        // change (including last-instruction metadata and TOP).
+        check_segment(m.segment, m.offset, width, access < 0);
+    }
     const bool control = (!reg_form && ((opcode == 0xd9 && m.reg_field >= 4) ||
         (opcode == 0xdd && m.reg_field >= 4))) ||
         (reg_form && ((opcode == 0xdb && m.raw >= 0xe0 && m.raw <= 0xe4) ||
@@ -162,7 +183,6 @@ void Cpu::execute_x87(u8 opcode) {
     // 32-bit operand size.  Real/V86 and protected layouts differ, and the
     // 32-bit real format has no selectors (Intel PRM Vol. 2, Figures 7-13
     // through 7-16).
-    const bool env32 = opsize32_;
     const bool env_protected = state_.mode == CpuMode::protected_mode;
     const u32 env_size = env32 ? 28u : 14u;
     auto write_env = [&](u32 base, SegReg seg) {
