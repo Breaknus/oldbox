@@ -2125,6 +2125,136 @@ TEST(voodoo_async_batches_order_uploads_and_drain_active_work) {
     check_same_frame(reference.voodoo, parallel.voodoo);
 }
 
+TEST(voodoo_refresh_keeps_independent_batches_until_counter_read_or_swap) {
+    Gpu reference(Voodoo::TextureLodLayout::Sst1, 2, 1);
+    Gpu parallel(Voodoo::TextureLodLayout::Sst1, 2);
+    for (Gpu* g : {&reference, &parallel}) {
+        auto& v = g->voodoo;
+        g->swap(); // Physical buffer 1 is displayed.
+        const auto revision = v.scanout_revision();
+        g->triangle(0, 0, 16, 0, 0, 16, 0xff0000);
+        g->fbz(0x0200u); // Change selection after the back draw.
+        v.tick(4'000'000); // Pending only.
+        CHECK_EQ(v.raster_stats().batches, 0u);
+
+        g->fbz(0x4200u);
+        for (unsigned n = 1; n < 128; ++n) v.write_reg(0x080, 0);
+        v.tick(4'000'000); // Active only.
+        CHECK_EQ(v.raster_stats().batches, 0u);
+
+        g->fbz(0x04f0u); // Front selected, depth writes only.
+        g->triangle(0, 0, 16, 0, 0, 16, 0xffffff, 255, 42);
+        v.write32(0x800000u, 0x001f001fu);
+        g->fbz(0x0200u);
+        v.tick(8'000'000); // Both queues, including a texture upload.
+        CHECK_EQ(v.raster_stats().batches, 0u);
+        CHECK_EQ(v.scanout_revision(), revision);
+        CHECK_EQ(v.frames(), 5u);
+    }
+    check_same_frame(reference.voodoo, parallel.voodoo);
+    check_same_counters(reference.voodoo, parallel.voodoo); // First barrier.
+    CHECK_EQ(parallel.voodoo.raster_stats().batches, 2u);
+    CHECK_EQ(parallel.voodoo.raster_stats().worker_pixels, reference.voodoo.read_reg(0x14c));
+    for (Gpu* g : {&reference, &parallel}) {
+        auto& v = g->voodoo;
+        v.write_reg(0x114, 2u << 6);
+        CHECK_EQ(v.read16(0x400000u), 42u);
+        g->fbz(0x4200u);
+        g->set_clip(16, 32, 0, 16);
+        v.write_reg(0x148, 0x00ff00u);
+        v.write_reg(0x124, 0);
+        v.tick(4'000'000);
+        CHECK_EQ(g->pixel(16, 0), 0u);
+        g->swap();
+        CHECK_EQ(g->pixel(0, 0), 0xff0000u);
+        CHECK_EQ(g->pixel(16, 0), 0x00ff00u);
+    }
+    CHECK_EQ(parallel.voodoo.raster_stats().batches, 3u);
+    check_same_frame(reference.voodoo, parallel.voodoo);
+    CHECK_EQ(reference.voodoo.scanout_revision(), parallel.voodoo.scanout_revision());
+    check_same_counters(reference.voodoo, parallel.voodoo);
+    CHECK_EQ(parallel.voodoo.raster_stats().batches, 3u);
+}
+
+TEST(voodoo_refresh_waits_for_front_writes_in_either_batch) {
+    for (bool front_in_active : {false, true}) {
+        Gpu reference(Voodoo::TextureLodLayout::Sst1, 2, 1);
+        Gpu parallel(Voodoo::TextureLodLayout::Sst1, 2);
+        for (Gpu* g : {&reference, &parallel}) {
+            auto& v = g->voodoo;
+            g->swap();
+            if (front_in_active) g->swap(); // Exercise both physical front buffers.
+            const auto revision = v.scanout_revision();
+            g->set_clip(0, 8, 0, 8);
+            v.write_reg(0x148, 0xff0000u);
+            for (unsigned n = 0; n < 128; ++n) {
+                g->fbz(front_in_active && n == 64 ? 0x0200u : 0x4200u);
+                v.write_reg(0x124, 0);
+            }
+            g->fbz(front_in_active ? 0x4200u : 0x0200u);
+            g->triangle(0, 0, 8, 0, 0, 8, 0x00ff00u);
+            g->fbz(0x4000u); // Back selected, RGB now disabled.
+            v.tick(4'000'000);
+            CHECK_EQ(v.scanout_revision(), revision + 1);
+            CHECK_EQ(g->pixel(1, 1), front_in_active ? 0xff0000u : 0x00ff00u);
+        }
+        CHECK_EQ(parallel.voodoo.raster_stats().batches, 2u);
+        check_same_frame(reference.voodoo, parallel.voodoo);
+        check_same_counters(reference.voodoo, parallel.voodoo);
+        for (Gpu* g : {&reference, &parallel}) {
+            g->fbz(0x0200u);
+            g->voodoo.write_reg(0x124, 0); // Only the old front is touched.
+            g->swap(); // Still a barrier even when the new front is independent.
+        }
+        CHECK_EQ(parallel.voodoo.raster_stats().batches, 3u);
+        check_same_frame(reference.voodoo, parallel.voodoo);
+        check_same_counters(reference.voodoo, parallel.voodoo);
+    }
+}
+
+TEST(voodoo_refresh_short_front_and_aliased_color_and_depth) {
+    Gpu reference(Voodoo::TextureLodLayout::Sst1, 2, 1);
+    Gpu parallel(Voodoo::TextureLodLayout::Sst1, 2);
+    for (Gpu* g : {&reference, &parallel}) {
+        auto& v = g->voodoo;
+        v.write_reg(0x20c, (64u << 16) | 64u);
+        v.write_reg(0x218, 511u << 11); // Only 32 rows of plane 1 fit.
+        g->swap();
+        g->triangle(0, 0, 16, 0, 0, 16, 0xff0000);
+        v.tick(4'000'000);
+        CHECK_EQ(v.raster_stats().batches, 0u);
+        v.write32(0x400000u + 4092, 0xf800f800u); // LFB write drains the draw.
+        if (g == &parallel) CHECK_EQ(v.raster_stats().batches, 1u);
+        g->triangle(0, 0, 16, 0, 0, 16, 0x00ff00);
+        const auto revision = v.scanout_revision();
+        v.tick(4'000'000);
+        CHECK_EQ(v.scanout_revision(), revision + 1);
+        CHECK_EQ(g->pixel(63, 31), 0xff0000u);
+        CHECK_EQ(g->pixel(0, 32), 0u);
+    }
+    CHECK_EQ(parallel.voodoo.raster_stats().batches, 1u);
+    check_same_frame(reference.voodoo, parallel.voodoo);
+    for (Gpu* g : {&reference, &parallel}) {
+        auto& v = g->voodoo;
+        v.write_reg(0x218, 1u << 11); // Drain before changing plane spacing.
+        if (g == &parallel) CHECK_EQ(v.raster_stats().batches, 2u);
+        g->set_clip(0, 1, 32, 33);
+        v.write_reg(0x148, 0x0000ffu);
+        v.write_reg(0x124, 0); // Back row 32 aliases front row 0.
+        g->fbz(0x0400u);
+        g->set_clip(0, 1, 0, 1);
+        v.write_reg(0x130, 0x07e0u);
+        v.write_reg(0x124, 0); // Depth row 0 aliases front row 32.
+        v.tick(4'000'000);
+        CHECK_EQ(g->pixel(0, 0), 0x0000ffu);
+        CHECK_EQ(g->pixel(0, 32), 0x00ff00u);
+    }
+    CHECK_EQ(parallel.voodoo.raster_stats().serial_fallbacks, 2u);
+    check_same_frame(reference.voodoo, parallel.voodoo);
+    CHECK_EQ(reference.voodoo.scanout_revision(), parallel.voodoo.scanout_revision());
+    check_same_counters(reference.voodoo, parallel.voodoo);
+}
+
 TEST(voodoo_async_batches_drain_on_physical_init2_writes) {
     Gpu reference(Voodoo::TextureLodLayout::Sst1, 4, 1);
     Gpu parallel(Voodoo::TextureLodLayout::Sst1, 4, 4);
@@ -2255,4 +2385,24 @@ TEST(voodoo_parallel_save_and_load_pending_commands) {
     v.write_reg(0x080, 0); // The restored texture must reach the workers.
     CHECK_EQ(v.read32(0x400000u + 2 * (10 * 640 + 10)), 0xf800f800u);
     CHECK(v.raster_stats().worker_pixels > 0);
+
+    // After restore, a deferred back draw must precede the next texture
+    // upload, even when a refresh separates them and a save drains both.
+    v.write_reg(0x128, 0);
+    v.write_reg(0x110, 0x4200u);
+    v.write32(0x800000, 0x001f001fu);
+    const auto batches = v.raster_stats().batches;
+    for (unsigned n = 0; n < 129; ++n) v.write_reg(0x080, 0);
+    v.tick(4'000'000);
+    CHECK_EQ(v.raster_stats().batches, batches);
+    v.write32(0x800000, 0x07e007e0u);
+    source.save_state(snapshot);
+    CHECK_EQ(v.raster_stats().batches, batches + 2);
+    source.load_state(snapshot);
+    v.write_reg(0x128, 0);
+    CHECK_EQ(v.frame().pixels[10 * 640 + 10], 0xff0000ffu);
+    v.write_reg(0x110, 0x0200u);
+    v.write_reg(0x080, 0);
+    v.tick(4'000'000);
+    CHECK_EQ(v.frame().pixels[10 * 640 + 10], 0xff00ff00u);
 }

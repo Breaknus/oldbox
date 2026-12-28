@@ -489,8 +489,28 @@ struct Voodoo::RasterWorkers {
     [[nodiscard]] bool idle() const { return pending.empty() && active.empty(); }
     [[nodiscard]] bool full() const { return pending.size() == command_limit; }
 
-    // A lane processes commands in guest order. Only this lane reads or writes
-    // its FBI rows, and each lane replays decoded texture uploads into its own
+    [[nodiscard]] bool may_write_scanout() const {
+        if (idle()) return false;
+        // Geometry changes drain both batches. With this spacing the two
+        // color planes and depth are disjoint, even if installed FBI memory
+        // truncates a plane (accesses never wrap).
+        if (device.buffer_stride() < device.color_bytes()) return true;
+        const int front = device.color_buffer(0);
+        const auto writes_front = [front](const Command& command) {
+            if (const auto* draw = std::get_if<Triangle>(&command))
+                return draw->buffer == front && (draw->fbz & (1u << 9));
+            if (const auto* fill = std::get_if<Fill>(&command))
+                return fill->buffer == front && (fill->fbz & (1u << 9));
+            return !std::holds_alternative<TextureUpload>(command);
+        };
+        // Only the device owner changes the vectors. Active commands are
+        // immutable until reap, including their physical target and mask.
+        return std::any_of(active.begin(), active.end(), writes_front) ||
+               std::any_of(pending.begin(), pending.end(), writes_front);
+    }
+
+    // A lane processes commands in guest order. Only this lane writes its
+    // FBI rows, and each lane replays decoded texture uploads into its own
     // copy. The caller owns the canonical TMU bytes used for immediate reads.
     void render_lane(unsigned row) {
         auto& lane = lanes[row];
@@ -2485,7 +2505,8 @@ void Voodoo::swap_buffers() {
 }
 
 void Voodoo::update_output(bool refresh) {
-    flush_raster();
+    if (!refresh || (raster_workers_ && raster_workers_->may_write_scanout()))
+        flush_raster();
     // 565 framebuffer -> host XRGB surface.  It runs from tick() once per
     // frame and from the guest's swapbuffer command; both are Voodoo work.
     PerfScope scope(PerfNode::Voodoo);
