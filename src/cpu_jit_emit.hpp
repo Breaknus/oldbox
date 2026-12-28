@@ -46,8 +46,8 @@ class Emitter : public CodeBuffer {
         return registers[unsigned(reg)];
     }
     void access(u32 read, Reg data, Reg base, u32 offset, unsigned width) {
-        const unsigned scale = width == 8 ? 3 : 2;
-        if ((width != 4 && width != 8) || (offset & (width - 1)) || (offset >> scale) >= 4096) {
+        const unsigned scale = width == 8 ? 3 : width == 4 ? 2 : 1;
+        if ((width != 2 && width != 4 && width != 8) || (offset & (width - 1)) || (offset >> scale) >= 4096) {
             valid = false;
             return;
         }
@@ -147,10 +147,13 @@ class Emitter : public CodeBuffer {
         byte(u8(0xc0 | ((src & 7) << 3) | (dst & 7)));
     }
     void access(u8 opcode, Reg data, Reg base, u32 offset, unsigned width) {
-        if (width != 4 && width != 8) { valid = false; return; }
+        if (width != 2 && width != 4 && width != 8) { valid = false; return; }
         const unsigned r = host_reg(data), b = host_reg(base);
+        const bool load_word = width == 2 && opcode == 0x8b;
+        if (width == 2 && !load_word) byte(0x66); // MOV m16,r16
         rex(width == 8, r, b);
-        byte(opcode);
+        if (load_word) { byte(0x0f); byte(0xb7); } // MOVZX r32,m16
+        else byte(opcode);
         byte(u8(0x80 | ((r & 7) << 3) | (b & 7))); // disp32
         if ((b & 7) == 4) byte(0x24); // R12 base requires a SIB (no index)
         word(offset);

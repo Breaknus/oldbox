@@ -260,6 +260,205 @@ void check_native_steps(CpuHarness& native, CpuHarness& interp, unsigned count) 
 }
 }
 
+TEST(cpu_jit_cs16_register_loop_matches_interpreter) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        h->state().seg[1].flags = 0;
+        h->cpu.set_tsc_mhz(233);
+        h->set_r(0, 0xaaaa1234);
+        h->set_r(1, 0xbbbb0010);
+        h->set_r(4, 0xcccc5678);
+        h->set_r(7, 0xdddd9abc);
+        h->bytes({
+            0xb8, 0xff, 0x7f, // mov ax,7fffh
+            0x89, 0xc4,       // mov sp,ax
+            0x8b, 0xfc,       // mov di,sp
+            0x47,             // inc di
+            0x49,             // dec cx
+            0x75, 0xf5,       // jnz start
+        });
+    }
+    CHECK(!native.cpu.try_jit_block(64));
+    check_native_steps(native, interp, 6);
+    CHECK_EQ(native.r(7), 0xdddd8000u);
+    run_to(native, 192);
+    run_to(interp, 192);
+    check_cpu(native, interp);
+    CHECK_EQ(native.cpu.jit_stats().blocks, 16u);
+    CHECK_EQ(native.r(0), 0xaaaa7fffu);
+    CHECK_EQ(native.r(1), 0xbbbb0000u);
+    CHECK_EQ(native.r(4), 0xcccc7fffu);
+    CHECK_EQ(native.eip(), native.code);
+}
+
+TEST(cpu_jit_cs16_word_flags_and_aliases) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    u32 ip = 0x1000;
+    // Finish each block with the operation under test so no later flag
+    // update can hide an incorrect width, overflow, carry or borrow.
+    for (u8 op : {0x40, 0x48, 0x01, 0x03, 0x09, 0x0b, 0x21, 0x23,
+                  0x29, 0x2b, 0x31, 0x33, 0x39, 0x3b, 0x85}) {
+        const bool unary = op == 0x40 || op == 0x48;
+        for (bool alias : {false, true}) {
+            if (unary && alias) continue;
+            for (auto* h : {&native, &interp}) {
+                h->state().seg[1].flags = 0;
+                h->set_eip(ip);
+                h->bytes({0xbb, 1, 0, op}); // mov bx,1
+                if (!unary) h->emit(alias ? 0xc0 : (op & 2) ? 0xc3 : 0xd8); // ax,ax or ax,bx
+                h->halt();
+            }
+            CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+            for (u32 value : {0u, 1u, 0x7fffu, 0x8000u, 0xffffu}) {
+                for (u32 carry : {0u, 1u}) {
+                    for (auto* h : {&native, &interp}) {
+                        h->state().eip = ip;
+                        h->state().eflags = 2 | carry;
+                        h->set_r(0, 0xaaaa0000 | value);
+                        h->set_r(3, 0x5555ffff);
+                    }
+                    check_native_steps(native, interp, 2);
+                    if (unary) CHECK_EQ(native.flag(CF), carry);
+                    if (op == 0x39 || op == 0x3b || op == 0x85)
+                        CHECK_EQ(native.r(0), 0xaaaa0000 | value);
+                }
+            }
+            ip += 32;
+        }
+    }
+}
+
+TEST(cpu_jit_cs16_cache_separates_both_code_sizes) {
+    for (bool first_word : {false, true}) {
+        CpuHarness native, interp;
+        interp.cpu.set_jit_enabled(false);
+        auto enter = [&](u32 ip, bool word) {
+            for (auto* h : {&native, &interp}) {
+                h->state().eip = ip;
+                h->state().seg[1].flags = word ? 0 : 0x40;
+                h->set_r(0, 0x1234ffff);
+            }
+        };
+        for (auto* h : {&native, &interp}) {
+            h->bytes({0xb8, 0xff, 0xff, 0x40, 0x48, 0x41, 0xf4}); // four vs two instructions
+            h->code = 0x1100;
+            if (first_word) h->bytes({0x40, 0x90, 0xf4}); // NOP is CS32-only here
+            else h->bytes({0xb8, 1, 0, 0x40, 0xf4, 0xf4}); // INC inside imm32
+        }
+        for (bool word : {first_word, !first_word}) {
+            enter(0x1000, word);
+            CHECK(!native.cpu.try_jit_block(100));
+            check_native_steps(native, interp, word ? 4 : 2);
+        }
+        enter(0x1000, first_word);
+        check_native_steps(native, interp, first_word ? 4 : 2);
+        for (auto* h : {&native, &interp}) h->mem().write8(0x1002, 0x11);
+        for (bool word : {first_word, !first_word}) {
+            enter(0x1000, word);
+            CHECK(!native.cpu.try_jit_block(100)); // each entry must revalidate its own bytes
+            check_native_steps(native, interp, word ? 4 : 2);
+        }
+        enter(0x1100, first_word);
+        CHECK(!native.cpu.try_jit_block(100));
+        CHECK(!native.cpu.try_jit_block(100)); // negative cache
+        enter(0x1100, !first_word);
+        CHECK(!native.cpu.try_jit_block(100));
+        check_native_steps(native, interp, 2);
+        enter(0x1100, first_word);
+        CHECK(!native.cpu.try_jit_block(100));
+        check_cpu(native, interp);
+    }
+}
+
+TEST(cpu_jit_cs16_short_branch_and_fallthrough_across_64k) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        auto& cs = h->state().seg[1];
+        cs.flags = 0;
+        cs.base = 0x100; // cross 64 KiB within a single linear page
+        cs.limit = 0x1ffff;
+        h->code = cs.base + 0xfffe;
+        h->bytes({0x40, 0x74, 0x06}); // inc ax; jz 0007h
+        h->state().eip = 0xfffe;
+    }
+    CHECK(!native.cpu.try_jit_block(64));
+    for (bool taken : {false, true}) {
+        for (auto* h : {&native, &interp}) {
+            h->state().eip = 0xfffe;
+            h->set_r(0, taken ? 0xaaaaffff : 0xaaaa0000);
+        }
+        check_native_steps(native, interp, 2);
+        CHECK_EQ(native.eip(), taken ? 7u : 0x10001u);
+    }
+}
+
+TEST(cpu_jit_cs16_stops_before_unsupported_forms_and_faults) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    u32 ip = 0x10000;
+    for (u8 op : {0x66, 0x67, 0x50, 0x8d, 0x11, 0x19, 0x88, 0xeb, 0xd9, 0x0f, 0x8b}) {
+        for (auto* h : {&native, &interp}) {
+            h->state().seg[1].flags = 0;
+            h->set_eip(ip);
+            h->bytes({0x40, 0x41, op});
+            if (op == 0x8b) {
+                h->bytes({0x06, 0x00, 0x30}); // mov ax,[3000h]
+                h->state().seg[3].limit = 0x2fff;
+                install_gate(*h, 13);
+            } else if (op == 0x66 || op == 0x67) h->emit(0x40);
+            else h->emit(op == 0x8d ? 0x00 : 0xc0);
+        }
+        CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+        check_native_steps(native, interp, 2);
+        CHECK_EQ(native.eip(), ip + 2);
+        if (op == 0x66 || op == 0x67 || op == 0x8b) {
+            native.cpu.step();
+            interp.cpu.step();
+            check_cpu(native, interp);
+        }
+        if (op == 0x8b) {
+            CHECK_EQ(native.cpu.last_exception_vector(), 13);
+            CHECK_EQ(native.mem().read32(native.r(4) + 4), ip + 2);
+        }
+        ip += 32;
+    }
+}
+
+TEST(cpu_jit_cs16_respects_budget_mode_and_fetch_guards) {
+    CpuHarness h;
+    h.state().seg[1].flags = 0;
+    h.bytes({0x40, 0x41, 0xf4});
+    CHECK(!h.cpu.try_jit_block(4));
+    CHECK(!h.cpu.try_jit_block(3));
+    CHECK(!h.cpu.try_jit_block(4, 1));
+    h.state().eflags |= TF;
+    CHECK(!h.cpu.try_jit_block(4));
+    h.state().eflags &= ~TF;
+    for (auto mode : {CpuMode::real, CpuMode::virtual86}) {
+        h.state().mode = mode;
+        CHECK(!h.cpu.try_jit_block(4));
+    }
+    h.state().mode = CpuMode::protected_mode;
+    h.state().seg[1].limit = 0x1000;
+    CHECK(!h.cpu.try_jit_block(4));
+    CHECK_EQ(h.state().instructions, 0u);
+    CHECK_EQ(h.eip(), 0x1000u);
+    h.state().seg[1].limit = 0xffff;
+    CHECK(h.cpu.try_jit_block(4, 2));
+    CHECK_EQ(h.state().cycles, 4u);
+    CHECK_EQ(h.state().instructions, 2u);
+    h.set_eip(0x1fff);
+    h.bytes({0x40, 0x41, 0xf4});
+    CHECK(!h.cpu.try_jit_block(8));
+    CHECK(!h.cpu.try_jit_block(8));
+    CHECK_EQ(h.eip(), 0x1fffu);
+    h.cpu.step();
+    CHECK_EQ(h.eip(), 0x2000u);
+}
+
 TEST(cpu_jit_register_arguments_and_address_wrap) {
     CpuHarness native, interp;
     interp.cpu.set_jit_enabled(false);
