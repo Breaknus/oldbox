@@ -287,7 +287,10 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
         break;
     case Decoded::alu:
     case Decoded::test:
-        if (d.size != 4) break;
+        if (d.size == 1) {
+            if (cs16 || (op != 0x84 && op != 0x38 && op != 0x3a)) break;
+            ins.width = 1; // TEST and CMP only, no byte writeback
+        }
         ins.kind = d.op == Decoded::test ? 4 : op >> 3;
         if (ins.kind == 2 || ins.kind == 3) break; // ADC/SBB
         ins.op = Op::alu;
@@ -334,7 +337,18 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
             ins.immediate = op == 0xc2 ? le16(code + 1) : 0;
         } else if (cs16) break; // remaining encodings are CS32 only
         else if (op == 0x90) ins.op = Op::nop;
-        else if (op == 0x81 || op == 0x83 || op == 0xc7) {
+        else if (op == 0x3c || op == 0x80) {
+            if (op == 0x80) {
+                Cpu::decode_ram_modrm(code, d);
+                if (d.reg != 7) break;
+                ins.rm_dest = true;
+            } // 3Ch uses the default register field 0 (AL).
+            ins.op = Op::alu;
+            ins.kind = 7;
+            ins.width = 1;
+            ins.rhs_imm = true;
+            ins.immediate = code[d.length++];
+        } else if (op == 0x81 || op == 0x83 || op == 0xc7) {
             Cpu::decode_ram_modrm(code, d);
             ins.kind = d.reg;
             ins.immediate = op == 0x83 ? u32(i32(i8(code[d.length]))) : le32(code + d.length);
@@ -515,9 +529,9 @@ void CpuJit::emit_alu(Emitter& a, const Instruction& ins) {
         else a.store(arg3, state, ins.rm_dest ? rm : reg, ins.width);
     }
     a.load(arg0, context, offsetof(Context, cpu), 8);
-    if (ins.kind == 0) a.call(ins.width == 2 ? flags<0, 2> : flags<0, 4>);
+    if (ins.width == 1) a.call(ins.kind == 7 ? flags<5, 1> : flags<4, 1>);
+    else if (ins.kind == 0) a.call(ins.width == 2 ? flags<0, 2> : flags<0, 4>);
     else if (ins.kind == 5 || ins.kind == 7) a.call(ins.width == 2 ? flags<5, 2> : flags<5, 4>);
-    else if (ins.width == 1) a.call(flags<4, 1>);
     else a.call(ins.width == 2 ? flags<4, 2> : flags<4, 4>);
 }
 
