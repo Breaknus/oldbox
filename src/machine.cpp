@@ -515,8 +515,14 @@ void Machine::map_bios() {
     if (ram_mb_ > 1)
         bus_.map_ram(0x100000, ram_mb_ * megabyte - 0x100000, bus_.ram_data() + 0x100000);
     const u32 top = u32(0x100000000ull - rom_size);
-    if (flash_) bus_.map_mmio(top, rom_size, flash_.get(), "System BIOS flash");
-    else bus_.map_rom(top, rom_size, rom_data, "System BIOS ROM");
+    if (flash_) {
+        bus_.map_mmio(top, rom_size, flash_.get(), "System BIOS flash");
+        // The 82443BX High BIOS area includes the A20 alias. Both windows
+        // select the same fitted flash at identical offsets (A20M#, A.1.2).
+        bus_.map_mmio(top & ~(1u << 20), rom_size, flash_.get(), "System BIOS flash A20 alias");
+    } else {
+        bus_.map_rom(top, rom_size, rom_data, "System BIOS ROM");
+    }
     // 440BX reset alias: shadow the last 64 KiB at F0000 for the firmware.
     if (rom_size >= 0x10000) {
         const u32 shadow = rom_size >= 0x20000 ? 0x20000 : 0x10000;

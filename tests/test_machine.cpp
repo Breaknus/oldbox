@@ -1,6 +1,8 @@
 #include "tests/test.hpp"
 #include "console.hpp"
 #include "machine.hpp"
+#include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <iterator>
 #include <string>
@@ -27,6 +29,24 @@ std::string screen_text(Machine& machine) {
         text.push_back('\n');
     }
     return text;
+}
+
+Machine machine_with_test_bios(const std::vector<u8>& image) {
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    struct BiosFile {
+        fs::path path;
+        ~BiosFile() { std::error_code ec; fs::remove(path, ec); }
+    } bios{fs::path("temp") / std::format("high-bios-{}.bin", stamp)};
+    fs::create_directories(bios.path.parent_path());
+    write_file(bios.path.string(), image);
+    SystemConfig cfg;
+    cfg.firmware.bios_path = bios.path.string();
+    cfg.headless = true;
+    cfg.no_sdl_audio = true;
+    cfg.audio.enabled = false;
+    cfg.video.voodoo_enabled = false;
+    return Machine(cfg);
 }
 
 } // namespace
@@ -76,6 +96,85 @@ TEST(freedos_boots_to_command_prompt_with_reference_bios) {
         oldbox::test::fail(__FILE__, __LINE__, "FreeDOS did not reach the A:\\> prompt\n" + text);
     }
     CHECK(text.find("FreeDOS kernel") != std::string::npos);
+}
+
+TEST(machine_high_bios_reset_fetch_with_and_without_a20) {
+    std::vector<u8> image(0x40000, 0x3c);
+    image[0x3fff0] = 0x90; // NOP
+    image[0x3fff1] = 0xf4; // HLT
+    for (bool enabled : {true, false}) {
+        auto machine = machine_with_test_bios(image);
+        auto& bus = machine.bus();
+        bus.io_write8(0x92, 0x02);
+        bus.io_write8(0x92, enabled ? 0x02 : 0x00);
+        machine.hard_reset();
+        const auto& cpu = machine.cpu().state();
+        CHECK_EQ(bus.a20(), enabled);
+        CHECK_EQ(cpu.a20m, !enabled);
+        CHECK_EQ(bus.io_read8(0x92) & 2u, enabled ? 2u : 0u);
+        CHECK_EQ(cpu.seg[1].base, 0xffff0000u);
+        CHECK_EQ(cpu.eip, 0xfff0u);
+        CHECK_EQ(bus.read8(0xfffffff0u), 0x90u);
+        CHECK_EQ(bus.read8(0xffeffff0u), 0x90u);
+        u32 fetch = 0;
+        bus.set_access_trace([&](const BusAccess& access) {
+            if (bus.code_fetch() && !fetch) fetch = access.address;
+        });
+        machine.run_instructions(1);
+        bus.set_access_trace({});
+        CHECK_EQ(fetch, enabled ? 0xfffffff0u : 0xffeffff0u);
+        CHECK_EQ(cpu.seg[1].base, 0xffff0000u);
+        CHECK_EQ(cpu.eip, 0xfff1u);
+        CHECK_EQ(bus.a20(), enabled);
+        const auto* chip = machine.flash();
+        CHECK(std::equal(image.begin(), image.end(), chip->data(), chip->data() + chip->size()));
+    }
+}
+
+TEST(machine_high_bios_alias_shares_flash_and_respects_pam) {
+    constexpr u32 top = 0xfffc0000u;
+    constexpr u32 alias = 0xffec0000u;
+    std::vector<u8> image(0x40000, 0x3c);
+    image.front() = 0x12;
+    image[0x23456] = 0x34;
+    image.back() = 0x56;
+    auto machine = machine_with_test_bios(image);
+    auto& bus = machine.bus();
+    for (bool enabled : {true, false}) {
+        bus.io_write8(0x92, enabled ? 0x02 : 0x00);
+        CHECK_EQ(bus.a20(), enabled);
+        for (u32 base : {top, alias}) {
+            for (u32 offset : {0u, 0x23456u, 0x3ffffu}) {
+                CHECK_EQ(bus.read8_raw(base + offset), image[offset]);
+                CHECK_EQ(bus.read8(base + offset), image[offset]);
+            }
+        }
+        for (u32 gap : {0xffe00000u, alias - 1, 0xfff00000u, top - 1}) {
+            CHECK_EQ(bus.read8_raw(gap), 0xffu);
+            CHECK_EQ(bus.read8(gap), 0xffu);
+        }
+    }
+
+    // Split one Winbond product-ID sequence across all three physical windows.
+    bus.io_write8(0x92, 0x02);
+    bus.write8(alias + 0x5555, 0xaa);
+    bus.write8(top + 0x2aaa, 0x55);
+    bus.write8(0xf5555, 0x90);
+    CHECK_EQ(bus.read8(top), 0xdau);
+    CHECK_EQ(bus.read8(alias + 1), 0x45u);
+    CHECK_EQ(bus.read8(0xf0000), 0xdau);
+
+    // PAM0 RE+WE shadows F0000-FFFFF only. INIT preserves the shadow and A20M#.
+    bus.io_write32(0xcf8, 0x80000058u);
+    bus.io_write8(0xcfd, 0x30);
+    bus.write8(0xf0000, 0x78);
+    bus.io_write8(0x92, 0x00);
+    machine.init();
+    CHECK(!bus.a20());
+    CHECK_EQ(bus.read8(0xf0000), 0x78u);
+    CHECK_EQ(bus.read8(0xffff0000u), 0xdau);
+    CHECK_EQ(bus.read8_raw(0xffff0000u), 0xdau);
+    CHECK(!machine.flash()->dirty());
 }
 
 TEST(machine_hard_reset_preserves_dram_and_cmos) {
