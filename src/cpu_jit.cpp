@@ -150,7 +150,9 @@ private:
     static Instruction decode(const u8* code, bool cs16);
     Native compile(Block& block, const u8* code, u32 available, u32 ip, bool cs16, Set& set, unsigned way);
     static u8* ram_address(Context* ctx, u32 offset, u32 access) noexcept;
+    template<unsigned Width>
     static bool push_stack(Context* ctx, u32 value) noexcept;
+    static bool pop_word(Context* ctx, u32 reg) noexcept;
     static u8* stack_read_address(Context* ctx) noexcept;
     static void emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsigned completed,
                                  std::array<unsigned, 2 * max_instructions>& exits, unsigned& exit_count);
@@ -210,13 +212,18 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
         const bool memory = code[1] < 0xc0;
         const u8 group = (code[1] >> 3) & 7;
         const bool move = memory && ((op >= 0x88 && op <= 0x8b) || op == 0x8d);
+        const bool push = memory && op == 0xff && group == 6;
         const bool cmp = memory && (op == 0x39 || op == 0x3b);
         const bool cmp_imm = (op == 0x81 || op == 0x83) && group == 7;
         const bool test_imm = (op == 0xf6 || op == 0xf7) && group == 0;
-        if (move || cmp || cmp_imm || test_imm) {
+        if (move || push || cmp || cmp_imm || test_imm) {
             decode_modrm16(code, d);
             ins.address16 = true;
             ins.width = (op & 1) ? 2 : 1;
+            if (push) {
+                ins.op = Op::push;
+                return ins;
+            }
             if (move) {
                 ins.op = op == 0x8d ? Op::lea : Op::copy;
                 ins.reg = d.reg;
@@ -242,10 +249,10 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
     d = Cpu::decode_ram_instruction(code);
 
     using Decoded = Cpu::DecodedOp;
-    // Only the register forms below share their encoding across code sizes.
     // The common decoder has a full 15-byte window and assumes CS32.
+    // CS16 memory addressing is handled above.
     if (cs16) {
-        if (d.mod != 3 || d.op == Decoded::ordinary || d.op == Decoded::lea) return ins;
+        if (d.mod != 3 || d.op == Decoded::lea) return ins;
         if (d.op == Decoded::mov_imm && d.size == 4) {
             d.length = 3;
             d.literal = u16(d.literal);
@@ -288,16 +295,22 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
         ins.write = d.op == Decoded::alu && ins.kind != 7;
         break;
     case Decoded::ordinary:
-        if (op == 0x90) ins.op = Op::nop;
-        else if (op >= 0x50 && op <= 0x5f) {
+        if (op >= 0x50 && op <= 0x5f) {
             ins.op = op < 0x58 ? Op::push : Op::pop;
             ins.reg = op & 7;
         } else if (op == 0x68 || op == 0x6a) {
             ins.op = Op::push;
             ins.rhs_imm = true;
-            ins.immediate = op == 0x6a ? u32(i32(i8(code[1]))) : le32(code + 1);
-            d.length = op == 0x6a ? 2 : 5;
-        } else if (op == 0xff) {
+            if (op == 0x6a) {
+                ins.immediate = u32(i32(i8(code[1])));
+                d.length = 2;
+            } else {
+                ins.immediate = cs16 ? le16(code + 1) : le32(code + 1);
+                d.length = 1 + ins.width;
+            }
+        } else if (cs16) break; // remaining encodings are CS32 only
+        else if (op == 0x90) ins.op = Op::nop;
+        else if (op == 0xff) {
             Cpu::decode_ram_modrm(code, d);
             if (d.reg == 6) {
                 ins.op = Op::push;
@@ -386,16 +399,36 @@ u8* CpuJit::ram_address(Context* ctx, u32 offset, u32 access) noexcept {
     return bus.plain_ram_span(masked, width);
 }
 
+template<unsigned Width>
 bool CpuJit::push_stack(Context* ctx, u32 value) noexcept {
     auto& cpu = *ctx->cpu;
-    if (!cpu.stack32()) return false;
-    const u32 sp = cpu.state_.gpr[4] - 4;
-    const u32 access = 4 | (u32(SegReg::ss) << 4) | 0x80u;
+    const bool wide = cpu.stack32();
+    if (Width == 4 && !wide) return false;
+    const u32 next = cpu.state_.gpr[4] - Width;
+    const u32 sp = wide ? next : u16(next);
+    const u32 access = Width | (u32(SegReg::ss) << 4) | 0x80u;
     auto* ram = ram_address(ctx, sp, access);
     if (!ram) return false;
     // Commit ESP only once the write can no longer fault or modify this block.
-    put_le32(ram, value);
-    cpu.state_.gpr[4] = sp;
+    if constexpr (Width == 2) {
+        put_le16(ram, u16(value));
+        cpu.set_stack_pointer(sp);
+    } else {
+        put_le32(ram, value);
+        cpu.state_.gpr[4] = sp;
+    }
+    return true;
+}
+
+bool CpuJit::pop_word(Context* ctx, u32 reg) noexcept {
+    auto& cpu = *ctx->cpu;
+    const u32 sp = cpu.stack_pointer();
+    const auto* ram = ram_address(ctx, sp, 2 | (u32(SegReg::ss) << 4));
+    if (!ram) return false;
+    const u16 value = le16(ram);
+    // POP SP preserves any carry into the upper half of a 32-bit pointer.
+    cpu.set_stack_pointer(sp + 2);
+    cpu.set_reg16(reg, value);
     return true;
 }
 
@@ -507,13 +540,13 @@ void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsign
         break;
     case Op::push:
     case Op::call:
-        // In particular PUSH ESP and PUSH [ESP+disp] consume the old ESP.
+        // Capture the source before changing (E)SP, even for overlapping RAM.
         if (ins.op == Op::call) a.imm(arg1, ip + d.length);
         else if (ins.rhs_imm) a.imm(arg1, ins.immediate);
-        else if (memory) a.load(arg1, ram, 0);
-        else a.load(arg1, state, 4 * ins.reg);
+        else if (memory) a.load(arg1, ram, 0, ins.width);
+        else a.load(arg1, state, 4 * ins.reg, ins.width);
         a.move(arg0, context);
-        a.call(push_stack);
+        a.call(ins.width == 2 ? push_stack<2> : push_stack<4>);
         emit_exit(a, Success::boolean, completed, exits, exit_count);
         if (ins.op == Op::call) {
             a.imm(arg0, ip + d.length + d.literal);
@@ -521,6 +554,14 @@ void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsign
         }
         break;
     case Op::pop:
+        if (ins.width == 2) {
+            a.move(arg0, context);
+            a.imm(arg1, ins.reg);
+            a.call(pop_word);
+            emit_exit(a, Success::boolean, completed, exits, exit_count);
+            break;
+        }
+        [[fallthrough]];
     case Op::ret:
         a.move(arg0, context);
         a.call(stack_read_address);
