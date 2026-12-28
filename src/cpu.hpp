@@ -535,6 +535,8 @@ private:
     u32 pop_value(int size);
     [[nodiscard]] u32 read_rm(const ModRm& m, int size);
     void write_rm(const ModRm& m, u32 v, int size);
+    friend struct CpuRamProbe;
+    [[nodiscard]] u8* lookup_operand_ram(u32 offset, u32 size, SegReg seg, bool write) const noexcept;
     [[nodiscard]] u32 read_mem(u32 offset, int size, SegReg seg);
     void write_mem(u32 offset, u32 v, int size, SegReg seg);
     [[nodiscard]] u32 read_reg_field(const ModRm& m, int size);
