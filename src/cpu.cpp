@@ -363,8 +363,11 @@ void Cpu::check_segment(SegReg s, u32 offset, u32 size, bool write) {
     if (size == 0) size = 1;
     const bool code = (sg.access & 0x18) == 0x18;
     if (segment_limit_fault(sg, offset, size)) {
-        if (s == SegReg::ss) exception_ss(sg.selector & ~3u);
-        else exception_gp(sg.selector & ~3u);
+        if (s == SegReg::ss) {
+            // The selector is reported only while building the new privilege
+            // stack frame. A limit violation on the current SS is #SS(0).
+            exception_ss(cpl_override_ >= 0 ? sg.selector & ~3u : 0u);
+        } else exception_gp(sg.selector & ~3u);
         return;
     }
     if (write) {
@@ -603,7 +606,8 @@ void Cpu::resolve_modrm_segment(ModRm& m, SegReg segment, bool check_limit) {
     m.linear = seg.base + m.offset;
     if (check_limit && state_.mode == CpuMode::protected_mode &&
         segment_limit_fault(seg, m.offset, u32(m.size))) {
-        exception_gp(seg.selector & ~3u);
+        if (segment == SegReg::ss) exception_ss(0);
+        else exception_gp(seg.selector & ~3u);
     }
 }
 

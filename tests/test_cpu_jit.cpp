@@ -1937,6 +1937,61 @@ TEST(cpu_jit_memory_alu_retires_before_following_fault) {
     check_cpu(native, interp);
 }
 
+TEST(cpu_jit_current_ss_limit_fallback_preserves_prefix) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    unsigned native_faults = 0, interp_faults = 0;
+    native.cpu.set_exception_hook([&](int, u32, u32, u32, u16) { ++native_faults; });
+    interp.cpu.set_exception_hook([&](int, u32, u32, u32, u16) { ++interp_faults; });
+    for (auto* h : {&native, &interp}) {
+        install_gate(*h, 12);
+        install_gate(*h, 13);
+        h->set_r(4, 0x8000);
+        h->set_r(5, 0x9000);
+        h->bytes({
+            0x40,             // inc eax
+            0x89, 0x45, 0x00, // mov [ebp],eax
+            0xeb, 0xfa,       // jmp 1000h
+        });
+        // First exercise the full block with a valid stack segment.
+        run_to(*h, 96);
+        CHECK_EQ(h->eip(), 0x1000u);
+        CHECK_EQ(h->mem().read32(0x9000), h->r(0));
+        CHECK_EQ(h->cpu.last_exception_vector(), -1);
+        h->state().seg[unsigned(SegReg::ss)].limit = 0x9001; // store straddles limit
+        h->mem().write32(0x9000, 0x12345678);
+    }
+    CHECK(native.cpu.jit_stats().instructions > 0);
+    CHECK_EQ(interp.cpu.jit_stats().instructions, 0u);
+    check_cpu(native, interp);
+    const u32 eax = native.r(0);
+    check_native_steps(native, interp, 1); // JIT stops before MOV, no replay
+    CHECK_EQ(native.eip(), 0x1001u);
+    CHECK_EQ(native.r(0), eax + 1);
+    CHECK_EQ(native.r(4), 0x8000u);
+    CHECK_EQ(native_faults, 0u);
+    CHECK_EQ(interp_faults, 0u);
+    const u32 flags = native.eflags();
+    for (auto* h : {&native, &interp}) {
+        CHECK_EQ(h->mem().read32(0x9000), 0x12345678u);
+        h->cpu.step(); // interpreter delivers the same precise #SS(0)
+        CHECK(!h->state().shutdown);
+        CHECK_EQ(h->cpu.last_exception_vector(), 12);
+        CHECK_EQ(h->cpu.last_exception_error(), 0u);
+        CHECK_EQ(h->eip(), 0x1100u);
+        CHECK_EQ(h->r(0), eax + 1);
+        CHECK_EQ(h->r(4), 0x7ff0u);
+        CHECK_EQ(h->mem().read32(0x7ff0), 0u);
+        CHECK_EQ(h->mem().read32(0x7ff4), 0x1001u);
+        CHECK_EQ(h->mem().read32(0x7ff8), 0x08u);
+        CHECK_EQ(h->mem().read32(0x7ffc), flags);
+        CHECK_EQ(h->mem().read32(0x9000), 0x12345678u);
+    }
+    CHECK_EQ(native_faults, 1u);
+    CHECK_EQ(interp_faults, 1u);
+    check_cpu(native, interp);
+}
+
 TEST(cpu_jit_recreated_cpu_and_disabled_mode) {
     for (u32 value : {0x12345678u, 0x87654321u}) {
         CpuHarness native, interp;
@@ -2553,6 +2608,10 @@ TEST(cpu_jit_stack_pop_exits_before_page_or_segment_fault) {
             CHECK_EQ(h->mem().read32(h->r(4) + 4), 0x1001u);
             CHECK_EQ(h->r(3), 0x89abcdefu);
             if (paging) CHECK_EQ(h->state().cr2, 0x5000u);
+            else {
+                CHECK_EQ(h->cpu.last_exception_error(), 0u);
+                CHECK_EQ(h->mem().read32(h->r(4)), 0u);
+            }
         }
         check_cpu(native, interp);
     }
