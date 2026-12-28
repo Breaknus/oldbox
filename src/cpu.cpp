@@ -734,14 +734,30 @@ void Cpu::set_descriptor_accessed(u16 selector) {
     if ((access & 0x10) && !(access & 0x01)) write_linear8_super(lin, u8(access | 0x01));
 }
 
-Descriptor Cpu::read_descriptor(u32 base, u16 selector) {
-    const u32 off = selector & 0xfff8u;
-    if (off + 7 > (selector & 4 ? 0xffffu : 0xffffu)) {
-        // Limits are checked by callers with the actual table limit.
+const u8* Cpu::descriptor_ram(u32 base, u16 selector) const {
+    const u32 linear = base + (selector & 0xfff8u);
+    if (linear < base || (linear & 0xfffu) > 0xff8u) return nullptr;
+
+    u32 phys = linear;
+    if (state_.cr0 & 0x80000000u) {
+        // Descriptor reads are supervisor accesses even at CPL3. Only a
+        // current hit can skip the page walk and its fault/accessed effects.
+        const u32 tag = linear >> 12;
+        const u32 slot = tag & 0x3ffu;
+        if (!tlb_flags_[slot] || tlb_tag_[slot] != tag) return nullptr;
+        phys = tlb_phys_[slot] | (linear & 0xfffu);
     }
-    const u32 lin = base + off;
-    const u8 b[8] = {read_linear8_super(lin), read_linear8_super(lin + 1), read_linear8_super(lin + 2), read_linear8_super(lin + 3),
-                     read_linear8_super(lin + 4), read_linear8_super(lin + 5), read_linear8_super(lin + 6), read_linear8_super(lin + 7)};
+    return bus_.plain_ram_span(phys & bus_.a20_mask_, 8);
+}
+
+Descriptor Cpu::read_descriptor(u32 base, u16 selector) {
+    u8 b[8];
+    if (const auto* ram = descriptor_ram(base, selector)) [[likely]] {
+        std::memcpy(b, ram, sizeof b);
+    } else {
+        const u32 lin = base + (selector & 0xfff8u);
+        for (u32 i = 0; i < 8; ++i) b[i] = read_linear8_super(lin + i);
+    }
     Descriptor d;
     d.limit = u32(le16(b)) | (u32(b[6] & 0x0f) << 16);
     d.base = u32(le16(b + 2)) | (u32(b[4]) << 16) | (u32(b[7]) << 24);
