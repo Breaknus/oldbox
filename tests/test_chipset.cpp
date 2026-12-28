@@ -1541,6 +1541,60 @@ TEST(pam_window_vga_rom_and_lower_bios_enable) {
     CHECK_EQ(bus.read8(0xf0000), 0xffu);
 }
 
+TEST(flash_program_to_product_id_preserves_array) {
+    const std::vector<u8> image(0x40000, 0x3c);
+    for (bool six_byte : {false, true}) {
+        Flash flash(image, "");
+        auto command = [&](u8 opcode) {
+            flash.write8(0x35555, 0xaa);
+            flash.write8(0x32aaa, 0x55);
+            flash.write8(0x35555, opcode);
+        };
+        // A new unlock ends the data phase even before any byte was programmed.
+        command(0xa0);
+        if (six_byte) command(0x80);
+        command(six_byte ? 0x60 : 0x90);
+        CHECK_EQ(flash.read8(0), 0xdau);
+        CHECK_EQ(flash.read8(0x30001), 0x45u);
+        command(0xf0);
+        CHECK_EQ(flash.read8(0x30000), image[0x30000]);
+        CHECK_EQ(flash.read8(1), image[1]);
+        CHECK(!flash.dirty());
+        CHECK(std::equal(image.begin(), image.end(), flash.data()));
+    }
+}
+
+TEST(flash_repeated_program_and_session_reset) {
+    std::vector<u8> expected(0x40000, 0xff);
+    Flash flash(expected, "");
+    auto command = [&](u8 opcode) {
+        flash.write8(0x0555, 0xaa);
+        flash.write8(0x02aa, 0x55);
+        flash.write8(0x0555, opcode);
+    };
+    command(0xa0);
+    flash.write8(0x1234, 0xaa); // AA outside a command address is still data.
+    flash.write8(0x1235, 0x55);
+    command(0xa0);
+    flash.write8(0x1236, 0x90);
+    command(0xf0);
+    flash.write8(0x1237, 0x5a); // Program mode ended.
+    expected[0x1234] = 0xaa;
+    expected[0x1235] = 0x55;
+    expected[0x1236] = 0x90;
+    CHECK(flash.dirty());
+    CHECK(std::equal(expected.begin(), expected.end(), flash.data()));
+
+    command(0xa0);
+    flash.write8(0x0555, 0xaa);
+    flash.reset_session();
+    flash.write8(0x02aa, 0x55);
+    flash.write8(0x0555, 0xa0);
+    flash.write8(0x1237, 0x5a);
+    CHECK(flash.dirty());
+    CHECK(std::equal(expected.begin(), expected.end(), flash.data()));
+}
+
 TEST(pam_window_flash_write_through) {
     Bus bus(64 * megabyte);
     I440BX nb(bus, 64);

@@ -122,7 +122,11 @@ void Flash::write8(u32 offset, u8 value) {
         erase_unlock_ = 0;
     }
 
-    if (cmd1 && value == 0xaa) { unlock_ = 1; return; }
+    if (cmd1 && value == 0xaa) {
+        program_mode_ = false; // The following 55 and opcode belong to the new command.
+        unlock_ = 1;
+        return;
+    }
     if (unlock_ == 1 && cmd2 && value == 0x55) { unlock_ = 2; return; }
 
     if (unlock_ == 2 && cmd1) {

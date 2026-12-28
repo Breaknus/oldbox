@@ -1,6 +1,7 @@
 #include "tests/test.hpp"
 #include "console.hpp"
 #include "machine.hpp"
+#include <chrono>
 #include <filesystem>
 #include <iterator>
 #include <string>
@@ -103,6 +104,53 @@ TEST(machine_hard_reset_preserves_dram_and_cmos) {
     CHECK_EQ(machine.cpu().state().eip, 0xfff0u);
     CHECK_EQ(machine.bus().read8(0x00200000), 0xa5u);
     CHECK_EQ(machine.cmos(0x30), 0x5au);
+}
+
+TEST(machine_hard_reset_restores_flash_vector_over_pam_shadow) {
+    std::filesystem::create_directories("temp");
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    SystemConfig cfg;
+    cfg.firmware.bios_path = std::format("temp/reset-vector-{}.bin", stamp);
+    cfg.headless = true;
+    cfg.no_sdl_audio = true;
+    cfg.audio.enabled = false;
+    cfg.video.voodoo_enabled = false;
+    std::vector<u8> image(0x40000, 0x3c);
+    image[0x3fff0] = 0x90; // NOP at the reset vector
+    write_file(cfg.firmware.bios_path, image);
+    Machine machine(cfg);
+    std::filesystem::remove(cfg.firmware.bios_path);
+    auto& bus = machine.bus();
+    auto command = [&](u8 opcode) {
+        bus.write8(0xf5555, 0xaa);
+        bus.write8(0xf2aaa, 0x55);
+        bus.write8(0xf5555, opcode);
+    };
+    command(0xa0);
+    command(0x80);
+    command(0x60);
+    CHECK_EQ(bus.read8(0xffff0000), 0xdau);
+    command(0xf0);
+    CHECK_EQ(bus.read8(0xf0000), 0x3cu);
+
+    bus.io_write32(0xcf8, 0x80000058u);
+    bus.io_write8(0xcfd, 0x30); // PAM0: shadow reads and writes
+    bus.write8(0xffff0, 0xf4);
+    CHECK_EQ(bus.read8(0xffff0), 0xf4u);
+    CHECK_EQ(bus.read8(0xfffffff0), 0x90u);
+    machine.set_cmos(0x30, 0x5a);
+    machine.hard_reset();
+    bus.io_write32(0xcf8, 0x80000058u);
+    CHECK_EQ(bus.io_read8(0xcfd), 0u);
+    CHECK_EQ(bus.ram_data()[0xffff0], 0xf4u);
+    CHECK_EQ(machine.cmos(0x30), 0x5au);
+    CHECK_EQ(bus.read8(0xffff0), 0x90u);
+    CHECK_EQ(bus.read8(0xfffffff0), 0x90u);
+    CHECK_EQ(bus.read8(0xf2aaa), 0x3cu);
+    CHECK_EQ(bus.read8(0xffff5555), 0x3cu);
+    CHECK(!machine.flash()->dirty());
+    machine.run_instructions(1);
+    CHECK_EQ(machine.cpu().state().eip, 0xfff1u);
 }
 
 TEST(piix4_iochk_nmi_reaches_the_cpu_lint1_input) {
