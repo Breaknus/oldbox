@@ -1372,6 +1372,42 @@ TEST(voodoo_texture_bilinear_wraps_coordinates_and_texture_memory) {
     }
 }
 
+TEST(voodoo_texture_argb1555_bilinear_straddles_last_word_and_blends_alpha) {
+    constexpr u32 argb1555 = 11u << 8;
+    for (const u32 memory_mb : {3u, 4u}) {
+        Gpu g(Voodoo::TextureLodLayout::Sst1, memory_mb, 1);
+        setup_texture(g, argb1555);
+        g.voodoo.write_reg(0x104, (1u << 27) | 5u); // Texture RGB and alpha.
+        g.voodoo.write_reg(0x114, 1u << 6); // Read back buffer.
+        const auto memory = g.voodoo.texture_memory();
+        g.voodoo.write_reg(0x30c, u32((memory.size() - 8) / 8));
+        const auto put = [&](std::size_t addr, u16 value) {
+            memory[addr] = u8(value);
+            memory[addr + 1] = u8(value >> 8);
+        };
+        put(memory.size() - 2, 0xfc00u); // S=3, opaque red.
+        put(0, 0x03e0u);                // S=4, transparent green.
+        put(510, 0x001fu);              // Next row, transparent blue.
+        put(512, 0xffffu);              // Opaque white.
+        g.set_st(3.75f, 1.125f);
+        textured_triangle(g);
+        CHECK_EQ(g.voodoo.read16(0x400000u), 0xf800u); // Nearest.
+
+        // Weights 9, 3, 15, 5 over 32 yield RGBA (112, 64, 159, 112).
+        g.voodoo.write_reg(0x300, argb1555 | (1u << 2));
+        g.voodoo.write_reg(0x10c, (111u << 24) | 5u); // Reject alpha != 111.
+        textured_triangle(g);
+        CHECK(g.voodoo.read_reg(0x158) > 0u);
+        CHECK_EQ(g.voodoo.read16(0x400000u), 0xf800u);
+        g.voodoo.write_reg(0x10c, (112u << 24) | 5u);
+        textured_triangle(g);
+        CHECK_EQ(g.voodoo.read16(0x400000u), 0x7213u);
+        g.voodoo.write_reg(0x10c, (1u << 4) | (1u << 8)); // Scale RGB by source alpha.
+        textured_triangle(g);
+        CHECK_EQ(g.voodoo.read16(0x400000u), 0x30e8u); // RGB (49, 28, 70).
+    }
+}
+
 #if defined(OLDBOX_VOODOO_NEON) || defined(OLDBOX_VOODOO_SSE2)
 TEST(voodoo_texture_simd_matches_scalar_channels) {
     using namespace voodoo_texture_filter;
@@ -1389,22 +1425,32 @@ TEST(voodoo_texture_simd_matches_scalar_channels) {
         return (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) |
                ((b << 3) | (b >> 2)); // The sampler supplies opaque alpha.
     };
+    const auto argb1555 = [](u16 v) {
+        const auto channel = [](u32 bits) {
+            const u32 c = bits & 31u;
+            return (c << 3) | (c >> 2);
+        };
+        return (v & 0x8000u ? 0xff000000u : 0u) | (channel(v >> 10) << 16) |
+               (channel(v >> 5) << 8) | channel(v);
+    };
     const auto argb4444 = [](u16 v) {
         const u32 a = v >> 12, r = (v >> 8) & 15u, g = (v >> 4) & 15u, b = v & 15u;
         return (a * 17u << 24) | (r * 17u << 16) | (g * 17u << 8) | (b * 17u);
     };
     const auto check_packed = [&](const std::array<u16, 4>& packed, float fu, float fv) {
-        std::array<u32, 4> rgb{}, argb{};
+        std::array<u32, 4> rgb{}, argb1{}, argb4{};
         std::transform(packed.begin(), packed.end(), rgb.begin(), rgb565);
-        std::transform(packed.begin(), packed.end(), argb.begin(), argb4444);
+        std::transform(packed.begin(), packed.end(), argb1.begin(), argb1555);
+        std::transform(packed.begin(), packed.end(), argb4.begin(), argb4444);
         CHECK_EQ(bilinear_bgra(expand_rgb565_taps(packed), fu, fv), reference(rgb, fu, fv));
-        CHECK_EQ(bilinear_bgra(expand_argb4444_taps(packed), fu, fv), reference(argb, fu, fv));
+        CHECK_EQ(bilinear_bgra(expand_argb1555_taps(packed), fu, fv), reference(argb1, fu, fv));
+        CHECK_EQ(bilinear_bgra(expand_argb4444_taps(packed), fu, fv), reference(argb4, fu, fv));
     };
 
     // Every packed texel, and every tap position. The corner phases select
     // each decoded tap directly, so errors cannot be hidden by interpolation.
-    for (unsigned v = 0; v < 65536; v += 4) {
-        const std::array<u16, 4> packed{u16(v), u16(v + 1), u16(v + 2), u16(v + 3)};
+    for (unsigned v = 0; v < 65536; ++v) {
+        const std::array<u16, 4> packed{u16(v), u16(v ^ 0xa53c), u16(v ^ 0x1d6e), u16(v ^ 0xffff)};
         check_packed(packed, 0.0f, 0.0f);
         check_packed(packed, 1.0f, 0.0f);
         check_packed(packed, 0.0f, 1.0f);
@@ -1416,6 +1462,8 @@ TEST(voodoo_texture_simd_matches_scalar_channels) {
     const std::array<u32, 4> half_taps{0, 0x01010101u, 0, 0x01010101u};
     for (float fu : {std::nextafter(0.5f, 0.0f), 0.5f, std::nextafter(0.5f, 1.0f)}) {
         CHECK_EQ(bilinear_bgra(load_bgra_taps(half_taps), fu, 0.5f), reference(half_taps, fu, 0.5f));
+        check_packed({0, 0xffff, 0, 0xffff}, fu, 0.25f);
+        check_packed({0, 0, 0xffff, 0xffff}, 0.75f, fu);
     }
 
     // Repeatable fractional phases and independent BGRA channels, including
@@ -1508,6 +1556,16 @@ TEST(voodoo_texture_bilinear_matches_exact_argb_channels_at_wrapped_borders) {
         check_argb(bilinear_argb4444 | (1u << 6), 0x99336f6fu); // Clamp S.
         check_argb(bilinear_argb4444 | (1u << 7), 0xc44d44a2u); // Clamp T.
         check_argb(bilinear_argb4444 | (3u << 6), 0xee112266u); // Clamp both.
+
+        constexpr u32 bilinear_argb1555 = (11u << 8) | (1u << 2);
+        put(255, 255, 0xfc00u);
+        put(0, 255, 0x03e0u);
+        put(255, 0, 0x001fu);
+        put(0, 0, 0xffffu);
+        check_argb(bilinear_argb1555, 0x80808080u);
+        check_argb(bilinear_argb1555 | (1u << 6), 0x8080ff80u);
+        check_argb(bilinear_argb1555 | (1u << 7), 0x808080ffu);
+        check_argb(bilinear_argb1555 | (3u << 6), 0xffffffffu);
     }
 }
 
