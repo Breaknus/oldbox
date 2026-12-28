@@ -195,6 +195,7 @@ private:
     u64 frames_ = 0;
     u64 tick_acc_ = 0;
     mutable int width_ = 640, height_ = 480;
+    const bool crtc_pacing_; // Host setting retained across reset and snapshot load.
     bool linear_enabled_ = false;
     u32 linear_base_ = 0;
 
