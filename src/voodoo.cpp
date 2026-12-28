@@ -347,15 +347,26 @@ u32 register_write_targets(u32 index) {
     }
 }
 
-enum class ColorPipeline : u8 { General, DirectTexture, ModulatedTexture };
+enum class ColorPipeline : u8 { General, DirectTexture, ModulatedTexture, TextureTimesIterated };
 
 ColorPipeline select_color_pipeline(bool textured, u32 cp, u32 fbz, u32 am, u32 fog) {
+    if (!textured || (cp & 3u) != 1u) return ColorPipeline::General;
+
+    // SST-1 §5.16: both other inputs from TREX, both locals iterated,
+    // no texture-alpha override. Each nine-bit combiner selects only
+    // factor 1 (its own local channel) and reverse_blend (factor + 1).
+    const u32 ccu = (cp >> 8) & 0x1ffu;
+    const u32 acu = (cp >> 17) & 0x1ffu;
+    constexpr u32 scale_by_local = (1u << 2) | (1u << 5);
+    if (((cp >> 2) & 3u) == 1u && ((cp >> 4) & 0xfu) == 0 &&
+        ccu == scale_by_local && acu == scale_by_local) {
+        return ColorPipeline::TextureTimesIterated;
+    }
+
     // With TREX as other_rgb and every CCU control bit clear, the
     // multiplier is 256 and the RGB output equals the sampled texel.
-    constexpr u32 ccu_controls = 0x1ffu << 8;
     constexpr u32 alpha_or_chroma = (1u << 18) | (1u << 13) | (1u << 1);
-    if (!textured || (cp & 3u) != 1u || (cp & ccu_controls) ||
-        (fbz & alpha_or_chroma) || (am & 1u) || (fog & 1u)) {
+    if (ccu || (fbz & alpha_or_chroma) || (am & 1u) || (fog & 1u)) {
         return ColorPipeline::General;
     }
     if (!(am & (1u << 4))) return ColorPipeline::DirectTexture;
@@ -1919,6 +1930,10 @@ Voodoo::Texel Voodoo::RasterContext::sample_texture(const TextureSampler& sample
 
 namespace {
 
+u8 scale_texel(u8 texel, u8 iterated) {
+    return u8((u32(texel) * (u32(iterated) + 1u)) >> 8);
+}
+
 // Both FBI combiners use the same control layout relative to zero_other.
 // In SST-1 §5.16 the factor enters an XOR with inverted reverse_blend,
 // then a +1 stage. The signed product drops eight fractional bits.
@@ -2109,7 +2124,9 @@ bool Voodoo::RasterContext::test_and_write_depth(int x, int screen_y, const Tria
 template<ColorPipeline Pipeline>
 void Voodoo::RasterContext::shade_pixel(int x, int y, int screen_y, const Triangle& draw,
                                        u32& stipple, const TextureSampler* sampler) {
-    constexpr bool direct_texture = Pipeline != ColorPipeline::General;
+    constexpr bool texture_times_iterated = Pipeline == ColorPipeline::TextureTimesIterated;
+    constexpr bool direct_texture = Pipeline == ColorPipeline::DirectTexture ||
+                                    Pipeline == ColorPipeline::ModulatedTexture;
     const Params& p = draw.params;
     const bool subpixel = (draw.color_path & (1u << 26)) != 0;
     const u32 fbz = draw.fbz;
@@ -2152,7 +2169,7 @@ void Voodoo::RasterContext::shade_pixel(int x, int y, int screen_y, const Triang
 
     u8 iter_a = 0;
     u32 iter_rgb = 0;
-    if constexpr (!direct_texture) {
+    if constexpr (Pipeline == ColorPipeline::General) {
         iter_rgb = pack_rgb(color_to_u8(r), color_to_u8(g), color_to_u8(b));
         iter_a = color_to_u8(a);
     }
@@ -2170,7 +2187,8 @@ void Voodoo::RasterContext::shade_pixel(int x, int y, int screen_y, const Triang
     u32 tex_rgb = 0x00ffffffu;
     u8 tex_a = 255;
     const u32 cp = draw.color_path;
-    if (direct_texture || sampler) {
+    const bool textured = Pipeline != ColorPipeline::General || sampler;
+    if (textured) {
         const u32 tmode = sampler->mode;
         float s = sw, t = tw;
         const bool perspective = (tmode & 1u) != 0;
@@ -2230,7 +2248,7 @@ void Voodoo::RasterContext::shade_pixel(int x, int y, int screen_y, const Triang
         // The comparison happens immediately after texture lookup, before the
         // colour combine unit and the fog unit.
         const u32 chroma = draw.chroma_key;
-        const u32 chroma_rgb = sampler ? tex_rgb : iter_rgb;
+        const u32 chroma_rgb = textured ? tex_rgb : iter_rgb;
         if ((fbz & (1u << 1)) &&
             ((chroma_rgb >> 16) & 0xffu) == ((chroma >> 16) & 0xffu) &&
             ((chroma_rgb >> 8) & 0xffu) == ((chroma >> 8) & 0xffu) &&
@@ -2241,19 +2259,30 @@ void Voodoo::RasterContext::shade_pixel(int x, int y, int screen_y, const Triang
 
         // ---- alpha mask and colour / alpha combine ------------------------
         u8 other_alpha = 0;
-        switch ((cp >> 2) & 3u) {
-        case 0: other_alpha = iter_a; break;
-        case 1: other_alpha = tex_a; break;
-        case 2: other_alpha = u8(draw.color1 >> 24); break;
+        if constexpr (texture_times_iterated) {
+            other_alpha = tex_a;
+        } else {
+            switch ((cp >> 2) & 3u) {
+            case 0: other_alpha = iter_a; break;
+            case 1: other_alpha = tex_a; break;
+            case 2: other_alpha = u8(draw.color1 >> 24); break;
+            }
         }
         // The mask checks the a_other selector output before the ACU arithmetic.
         if ((fbz & (1u << 13)) && (other_alpha & 1u) == 0) {
             ++counts.alpha_fail;
             return;
         }
-        const u32 argb = combine(draw, iter_rgb, iter_a, tex_rgb, tex_a, other_alpha, z8);
-        const u32 src_rgb = argb & 0x00ffffffu;
-        src_a = u8(argb >> 24);
+        if constexpr (texture_times_iterated) {
+            // No RGB dependency in the ACU. Defer RGB conversion and
+            // multiplication until the pixel has passed the alpha test.
+            iter_a = color_to_u8(a);
+            src_a = scale_texel(tex_a, iter_a);
+        } else {
+            const u32 argb = combine(draw, iter_rgb, iter_a, tex_rgb, tex_a, other_alpha, z8);
+            before_fog = argb & 0x00ffffffu;
+            src_a = u8(argb >> 24);
+        }
 
         // ---- alpha test ----------------------------------------------------
         if (am & 1u) {
@@ -2276,9 +2305,13 @@ void Voodoo::RasterContext::shade_pixel(int x, int y, int screen_y, const Triang
             }
         }
 
+        if constexpr (texture_times_iterated) {
+            before_fog = pack_rgb(scale_texel(u8(tex_rgb >> 16), color_to_u8(r)),
+                                  scale_texel(u8(tex_rgb >> 8), color_to_u8(g)),
+                                  scale_texel(u8(tex_rgb), color_to_u8(b)));
+        }
         // ---- fog -----------------------------------------------------------
-        before_fog = src_rgb;
-        shaded = apply_fog(draw, src_rgb, iter_a, z8, winv);
+        shaded = apply_fog(draw, before_fog, iter_a, z8, winv);
     }
 
     if constexpr (!direct_texture) {
@@ -2387,6 +2420,8 @@ void Voodoo::RasterContext::render(const Triangle& draw, int row, int step, u32&
         return render_triangle<ColorPipeline::DirectTexture>(draw, row, step, stipple);
     case ColorPipeline::ModulatedTexture:
         return render_triangle<ColorPipeline::ModulatedTexture>(draw, row, step, stipple);
+    case ColorPipeline::TextureTimesIterated:
+        return render_triangle<ColorPipeline::TextureTimesIterated>(draw, row, step, stipple);
     }
 }
 
