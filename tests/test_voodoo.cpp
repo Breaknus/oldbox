@@ -491,10 +491,17 @@ TEST(voodoo_completed_frame_scope_and_refresh_revision) {
         const u64 revision = v.scanout_revision();
         v.tick(4'000'000); // Same scanout must not require a second present.
         CHECK_EQ(v.scanout_revision(), revision);
-        v.write_reg(0x114, 0); // Small front-buffer change outside a sample grid.
-        v.write16(0x400000u + 2u * (32u * 32u - 1u), 0xf800u);
+        v.write_reg(0x114, 0);
+        v.write16(0x400000u + 2u * (32u * 32u - 1u), 0xf800u); // (1023, 0), outside the mode.
+        v.tick(4'000'000);
+        CHECK_EQ(v.scanout_revision(), revision);
+        CHECK_EQ(g.pixel(31, 31), 0u);
+        CHECK_EQ(swaps, 1);
+        // Small front-buffer change outside a sample grid, using the PCI LFB stride.
+        v.write16(0x400000u + 2u * (31u * 1024u + 31u), 0xf800u);
         v.tick(4'000'000);
         CHECK(v.scanout_revision() != revision);
+        CHECK_EQ(g.pixel(31, 31), 0xff0000u);
         CHECK_EQ(swaps, 1);
         const u64 refreshed = v.scanout_revision();
         v.write_reg(0x20c, (32u << 16) | 32u); // Same-size geometry rewrite also clears scanout.
@@ -2663,15 +2670,22 @@ TEST(voodoo_refresh_short_front_and_aliased_color_and_depth) {
         v.write_reg(0x20c, (64u << 16) | 64u);
         v.write_reg(0x218, 511u << 11); // Only 32 rows of plane 1 fit.
         g->swap();
+        const auto initial_revision = v.scanout_revision();
+        v.write32(0x400000u + 4092, 0xf800f800u); // (1022, 1) and (1023, 1), outside the mode.
         g->triangle(0, 0, 16, 0, 0, 16, 0xff0000);
         v.tick(4'000'000);
         CHECK_EQ(v.raster_stats().batches, 0u);
-        v.write32(0x400000u + 4092, 0xf800f800u); // LFB write drains the draw.
+        CHECK_EQ(v.scanout_revision(), initial_revision);
+        CHECK_EQ(g->pixel(62, 31), 0u);
+        CHECK_EQ(g->pixel(63, 31), 0u);
+        // The last backed pair in the PCI LFB. This write also drains the draw.
+        v.write32(0x400000u + 2u * (31u * 1024u + 62u), 0xf80007e0u);
         if (g == &parallel) CHECK_EQ(v.raster_stats().batches, 1u);
         g->triangle(0, 0, 16, 0, 0, 16, 0x00ff00);
         const auto revision = v.scanout_revision();
         v.tick(4'000'000);
         CHECK_EQ(v.scanout_revision(), revision + 1);
+        CHECK_EQ(g->pixel(62, 31), 0x00ff00u);
         CHECK_EQ(g->pixel(63, 31), 0xff0000u);
         CHECK_EQ(g->pixel(0, 32), 0u);
     }

@@ -2154,7 +2154,7 @@ TEST(audit_operand_ram_segment_faults_precede_paging) {
         h.state().cr2 = 0xfeed;
         h.cpu.step();
         CHECK_EQ(h.cpu.last_exception_vector(), seg == SegReg::ss ? 12 : 13);
-        CHECK_EQ(h.cpu.last_exception_error(), 0x10u);
+        CHECK_EQ(h.cpu.last_exception_error(), seg == SegReg::ss ? 0u : 0x10u);
         CHECK_EQ(h.state().cr2, 0xfeedu);
         CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1000u);
     }
