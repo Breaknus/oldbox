@@ -690,6 +690,157 @@ TEST(audit_sgdt_sidt_16bit_operand_masks_base) {
     CHECK_EQ(h.bus.read32(0x3022), 0x12345678u);
 }
 
+TEST(audit_descriptor_supervisor_read_miss_hit_and_tlb_collision) {
+    CpuHarness h;
+    h.enter_flat_protected(true);
+    h.state().gdtr_base = 0x4000;
+    h.state().cr0 |= 0x80000000u;
+    h.state().cr3 = 0x10000;
+    h.bus.write32(0x10000, 0x11007);
+    h.bus.write32(0x11004, 0x01007); // user code
+    h.bus.write32(0x11010, 0x20003); // supervisor GDT
+    segment_desc(h, 0x20020, 0, 0x23456, 0xf2);
+    h.set_r(0, 0x23);
+    h.bytes({0x0f, 0x03, 0xc8, 0x8e, 0xd8, 0x8e, 0xd8}); // LSL ECX,AX; MOV DS,AX twice
+    CHECK(!h.cpu.can_read_descriptor_directly(0x4000, 0x23));
+    CHECK_EQ(h.bus.read32(0x11010), 0x20003u);
+    h.cpu.step();
+    CHECK(h.flag(ZF));
+    CHECK_EQ(h.r(1), 0x23456u);
+    CHECK_EQ(h.bus.read32(0x11010), 0x20023u); // accessed, clean
+    CHECK_EQ(h.bus.read8(0x20025), 0xf2u);
+    CHECK(h.cpu.can_read_descriptor_directly(0x4000, 0x23));
+
+    segment_desc(h, 0x20020, 0x12345678, 0xabcde, 0xf2, 0xc0);
+    h.cpu.step();
+    CHECK_EQ(h.state().seg[3].base, 0x12345678u);
+    CHECK_EQ(h.state().seg[3].limit, 0xabcdefffu);
+    CHECK_EQ(h.bus.read8(0x20025), 0xf3u);
+    CHECK_EQ(h.bus.read32(0x11010), 0x20063u); // setting A dirtied the page
+
+    // A different linear page occupies the same TLB slot.
+    h.bus.write32(0x10004, 0x12007);
+    h.bus.write32(0x12010, 0x31007);
+    CHECK_EQ(h.physical(0x404020), 0x31020u);
+    CHECK(!h.cpu.can_read_descriptor_directly(0x4000, 0x23));
+    h.bus.write32(0x11010, 0x21003);
+    segment_desc(h, 0x21020, 0x76543210, 0xff, 0xf3);
+    h.cpu.step();
+    CHECK_EQ(h.state().seg[3].base, 0x76543210u);
+    CHECK_EQ(h.bus.read32(0x11010), 0x21023u);
+    CHECK_EQ(h.cpu.last_exception_vector(), -1);
+}
+
+TEST(audit_descriptor_ldt_at_end_of_page) {
+    CpuHarness h;
+    h.state().gdtr_limit = 0x2f;
+    segment_desc(h, 0x528, 0x2ff0, 0x0f, 0x82);
+    segment_desc(h, 0x2ff8, 0x89abcdef, 0x12345, 0x92, 0xc0);
+    h.set_r(0, 0x28);
+    h.bytes({0x0f, 0x00, 0xd0, 0x8e, 0xd8}); // LLDT AX; MOV DS,AX
+    h.cpu.step();
+    CHECK_EQ(h.state().ldtr, 0x28u);
+    CHECK(h.cpu.can_read_descriptor_directly(0x2ff0, 0x0c));
+    CHECK(!h.cpu.can_read_descriptor_directly(0x2ff1, 0x0c));
+    CHECK(!h.cpu.can_read_descriptor_directly(0xfffffff8u, 0x0c)); // base + offset wraps
+    h.set_r(0, 0x0c);
+    h.cpu.step();
+    const auto& ds = h.state().seg[3];
+    CHECK_EQ(ds.selector, 0x0cu);
+    CHECK_EQ(ds.base, 0x89abcdefu);
+    CHECK_EQ(ds.limit, 0x12345fffu);
+    CHECK_EQ(ds.flags, 0xc0u);
+    CHECK_EQ(ds.access, 0x92u);
+    CHECK_EQ(h.bus.read8(0x2ffd), 0x93u);
+}
+
+TEST(audit_descriptor_split_page_fault_and_restart) {
+    CpuHarness h;
+    install_idt(h, {14});
+    h.bus.write8(0x3000, 0xcf); // IRETD
+    h.state().gdtr_base = 0x4fdc;
+    h.state().cr0 |= 0x80000000u;
+    h.state().cr3 = 0x10000;
+    h.bus.write32(0x10000, 0x11003);
+    h.bus.write32(0x11000, 0x00003); // IDT
+    h.bus.write32(0x11004, 0x01003); // code
+    h.bus.write32(0x1100c, 0x03003); // handler
+    h.bus.write32(0x11010, 0x20003); // first GDT page only
+    h.bus.write32(0x1101c, 0x07003); // stack
+    segment_desc(h, 0x20fe4, 0, 0xfffff, 0x9b, 0xc0); // handler CS
+    h.bus.write32(0x20ffc, 0x5678bcde);
+    h.bus.write32(0x31000, 0x12ca9234);
+    h.set_r(0, 0x20);
+    h.bytes({0x8e, 0xd8}); // MOV DS,AX
+    h.cpu.step();
+    CHECK_EQ(h.cpu.last_exception_vector(), 14);
+    CHECK_EQ(h.cpu.last_exception_error(), 0u);
+    CHECK_EQ(h.state().cr2, 0x5000u);
+    CHECK_EQ(h.state().seg[3].selector, 0x10u);
+    CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1000u);
+    CHECK_EQ(h.bus.read32(0x11010), 0x20023u);
+    CHECK_EQ(h.bus.read32(0x11014), 0u);
+    CHECK(!h.cpu.can_read_descriptor_directly(0x4fdc, 0x20));
+
+    h.bus.write32(0x11014, 0x31003);
+    h.set_r(4, h.r(4) + 4); // discard the error code
+    h.cpu.step();
+    CHECK_EQ(h.eip(), 0x1000u);
+    h.cpu.step();
+    CHECK_EQ(h.eip(), 0x1002u);
+    CHECK_EQ(h.state().seg[3].base, 0x12345678u);
+    CHECK_EQ(h.state().seg[3].limit, 0xabcdefffu);
+    CHECK_EQ(h.bus.read32(0x11010), 0x20023u);
+    CHECK_EQ(h.bus.read32(0x11014), 0x31063u);
+    CHECK_EQ(h.bus.read8(0x31001), 0x93u);
+}
+
+TEST(audit_descriptor_live_a20_rom_and_mmio_byte_cycles) {
+    CpuHarness h;
+    h.state().gdtr_base = 0x120000;
+    segment_desc(h, 0x120010, 0x1111, 0xffff, 0x93);
+    segment_desc(h, 0x20010, 0x2222, 0xffff, 0x93);
+    h.set_r(0, 0x10);
+    auto load = [&](u32 expected) {
+        h.bytes({0x8e, 0xd8}); // MOV DS,AX
+        h.cpu.step();
+        CHECK_EQ(h.state().seg[3].base, expected);
+    };
+    load(0x1111);
+    h.cpu.drive_a20m(true);
+    load(0x2222);
+    const u8 rom[]{0xff, 0xff, 0x33, 0x33, 0, 0x93, 0, 0};
+    h.bus.map_rom(0x20010, 8, rom, "GDT ROM");
+    CHECK(!h.cpu.can_read_descriptor_directly(0x120000, 0x10));
+    load(0x3333);
+    h.bus.unmap_rom(0x20010, 8, rom);
+
+    struct DescriptorDevice : MemoryDevice {
+        u8 bytes[8]{0xff, 0xff, 0x44, 0x44, 0, 0x92, 0, 0};
+        u8 read8(u32 offset) override { return bytes[offset]; }
+        u16 read16(u32) override { CHECK(false); return 0; }
+        u32 read32(u32) override { CHECK(false); return 0; }
+        void write8(u32 offset, u8 value) override { bytes[offset] = value; }
+    } device;
+    std::vector<BusAccess> trace;
+    h.bus.set_access_trace([&](const BusAccess& cycle) { trace.push_back(cycle); });
+    h.bus.map_mmio(0x20010, 8, &device, "GDT MMIO");
+    CHECK(!h.cpu.can_read_descriptor_directly(0x120000, 0x10));
+    load(0x4444);
+    // Validation and load each read eight bytes, then set the Accessed bit.
+    CHECK_EQ(trace.size(), 18u);
+    for (size_t i = 0; i < trace.size(); ++i) {
+        CHECK(trace[i].space == BusAccess::Space::mmio);
+        CHECK_EQ(trace[i].size, 1u);
+        CHECK_EQ(trace[i].address, 0x20010u + (i < 16 ? i % 8 : 5));
+        CHECK_EQ(trace[i].write, i == 17);
+    }
+    CHECK_EQ(device.bytes[5], 0x93u);
+    h.bus.unmap_device(0x20010, 8, &device);
+    CHECK(h.cpu.can_read_descriptor_directly(0x120000, 0x10));
+    load(0x2222);
+}
+
 TEST(audit_descriptor_accessed_bit_is_set_on_segment_load) {
     CpuHarness h;
     h.enter_flat_protected();
