@@ -1157,6 +1157,130 @@ TEST(s3_linear_modes_8_15_16_24_32) {
     CHECK_EQ(f.s3.read_vram8(a32 + 2), 0x12);
 }
 
+namespace {
+
+void set_rgb565_start(Fix& f, u32 start) {
+    const u32 word = start / 8u;
+    f.crtc(0x69, u8(word >> 16));
+    f.crtc(0x0C, u8(word >> 8));
+    f.crtc(0x0D, u8(word));
+}
+
+void check_rgb565_frame(Fix& f, int width, int height) {
+    const VideoFrame frame = f.s3.frame();
+    CHECK_EQ(frame.width, width);
+    CHECK_EQ(frame.height, height);
+    CHECK_EQ(frame.stride, width);
+    for (int y = 0; y < frame.height; ++y)
+        for (int x = 0; x < frame.width; ++x)
+            CHECK_EQ(frame.pixels[y * frame.stride + x], f.pixel(x, y));
+}
+
+} // namespace
+
+TEST(s3_rgb565_scanout_matches_scalar_at_row_wraps) {
+    for (u32 vram_mb : {3u, 4u, 8u}) {
+        Fix f(vram_mb);
+        const int width = vram_mb == 8u ? 800 : 640;
+        const int height = vram_mb == 8u ? 600 : 480;
+        f.linear_mode(16, width / 4 - 1, height - 1, vram_mb == 8u ? 0x70 : 0x3E);
+        f.crtc(0x50, 0x50); // Two bytes/pixel, four pixels per character.
+        f.crtc(0x09, 0x40);
+        f.crtc(0x18, 0xFF); // No split initially.
+        f.crtc(0x13, u8(width * 2 / 8 - 1)); // Overlapping rows.
+        f.attr(0x13, 7);    // Pan does not shift high-colour pixels.
+        f.w(0x3C6, 0x35);  // DAC mask applies to indexed colours only.
+
+        // Vary both bytes throughout installed VRAM, including each side of
+        // the logical and physical boundaries.
+        for (u32 i = 0; i < vram_mb * MB; ++i)
+            f.s3.write_vram8(i, u8(i * 17u + (i >> 8) * 29u + (i >> 20) * 31u));
+
+        // Exact end and crossing of each reachable boundary.  With 8 MiB
+        // installed, the logical 4 MiB wrap takes precedence over the VRAM end.
+        for (u32 boundary : {3u * MB, 4u * MB, vram_mb * MB}) {
+            for (u32 extra : {0u, 8u}) {
+                set_rgb565_start(f, boundary - u32(width * 2) + extra);
+                check_rgb565_frame(f, width, height);
+            }
+        }
+        // Start above the logical counter, then split to address zero.
+        set_rgb565_start(f, 4u * MB + 0x10000u);
+        f.crtc(0x07, u8(f.crtcr(0x07) & ~0x10u));
+        f.crtc(0x09, 0x00);
+        f.crtc(0x18, 2);
+        check_rgb565_frame(f, width, height);
+
+        // Intermediate channel values require bit replication (e.g. 5-bit
+        // 17 -> 140, 6-bit 37 -> 150). Write little-endian pixels on both
+        // sides of the split and compare the newly rendered frame.
+        constexpr u16 mixed = (17u << 11) | (37u << 5) | 9u;
+        f.s3.write_vram8(0x10000u, u8(mixed));
+        f.s3.write_vram8(0x10001u, u8(mixed >> 8));
+        f.s3.write_vram8(0, 0xFF);
+        f.s3.write_vram8(1, 0xFF);
+        check_rgb565_frame(f, width, height);
+        const VideoFrame frame = f.s3.frame();
+        CHECK_EQ(frame.pixels[0], 0x008C964Au); // 17/37/9 -> 140/150/74.
+        CHECK_EQ(frame.pixels[2 * frame.stride], 0x00FFFFFFu);
+    }
+}
+
+TEST(s3_rgb565_scanout_odd_byte_at_boundary) {
+    for (u32 vram_mb : {3u, 4u, 8u}) {
+        Fix f(vram_mb);
+        f.linear_mode(16, 3, 3, 0);
+        f.crtc(0x50, 0x50);
+        f.crtc(0x13, 0); // Zero pitch register uses one-byte row advance.
+        f.crtc(0x18, 0xFF);
+
+        const u32 boundary = std::min(vram_mb, 4u) * MB;
+        set_rgb565_start(f, boundary - 32u); // Row 0 ends at the boundary.
+        f.s3.write_vram8(boundary - 1u, 0x1F);
+        f.s3.write_vram8(0, 0xF8);
+        if (vram_mb == 8u)
+            f.s3.write_vram8(boundary, 0x07);
+
+        check_rgb565_frame(f, 16, 4);
+        const VideoFrame frame = f.s3.frame();
+        // Row 1 has an odd starting address. The final pixel's second
+        // byte wraps at installed VRAM, but not at the logical counter.
+        CHECK_EQ(frame.pixels[frame.stride + 15],
+                 vram_mb == 8u ? 0x0000E3FFu : 0x00FF00FFu);
+    }
+}
+
+TEST(s3_rgb565_scanout_cursor_and_blanking) {
+    Fix f;
+    f.linear_mode(16, 3, 3, 0);
+    f.crtc(0x50, 0x50);
+    f.crtc(0x18, 0xFF);
+    f.s3.write_vram8(0, 0x00);
+    f.s3.write_vram8(1, 0xF8); // Red background pixel.
+
+    f.crtc(0x45, 0x01);
+    f.crtc(0x4C, 0x00);
+    f.crtc(0x4D, 0x04); // Cursor storage at 4 KiB.
+    f.crtc(0x46, 0x00); f.crtc(0x47, 0x00);
+    f.crtc(0x48, 0x00); f.crtc(0x49, 0x00);
+    f.crtc(0x4E, 0x00); f.crtc(0x4F, 0x00);
+    f.s3.write_vram8(0x1000, 0xFF);
+    f.s3.write_vram8(0x1001, 0xFF);
+    f.s3.write_vram8(0x1002, 0x80); // Invert pixel 0, leave other pixels intact.
+    CHECK_EQ(f.s3.frame().pixels[0], 0x0000FFFFu);
+    CHECK_EQ(f.pixel(0, 0), 0x00FF0000u);
+
+    f.seq(0x01, 0x21); // Screen off overrides both scanout and cursor.
+    CHECK_EQ(f.s3.frame().pixels[0], 0u);
+    f.seq(0x01, 0x01);
+    CHECK_EQ(f.s3.frame().pixels[0], 0x0000FFFFu);
+    f.seq(0x08, 0x06);
+    f.seq(0x0D, 0x50); // DPMS disables picture.
+    CHECK_EQ(f.s3.frame().pixels[0], 0u);
+    f.seq(0x0D, 0);
+    CHECK_EQ(f.s3.frame().pixels[0], 0x0000FFFFu);
+}
+
 TEST(s3_high_color_vbe_scanout_and_timing) {
     // The Trio64 option ROM programs these horizontal timings and pitches
     // for VBE modes 110h/111h and 113h/114h respectively. The vertical totals

@@ -1950,6 +1950,30 @@ void S3Trio64::render_graphics() {
         return;
     }
 
+    if (!m.text && !m.planar && !m.packed4 && !m.mode12 && m.bpp == 16 && m.bytes_pp == 2) {
+        const u32 row_bytes = u32(w) * 2u;
+        const u32 vram_size = u32(vram_.size());
+        const u32 mask = pow2_mask(vram_size);
+        for (int y = 0; y < h; ++y) {
+            const u32 logical = row_base(y) & (m.addr_limit - 1u);
+            const u32 physical = mask ? (logical & mask) : (logical % vram_size);
+            u32* dst = frame_.data() + std::size_t(y) * std::size_t(w);
+            // Both bytes of every pixel must fit before either address wraps.
+            // The scalar sampler handles each byte independently at the edge.
+            if (row_bytes <= m.addr_limit - logical && row_bytes <= vram_size - physical) {
+                const u8* src = vram_.data() + physical;
+                for (int x = 0; x < w; ++x) {
+                    const u32 v = u32(src[2 * x]) | (u32(src[2 * x + 1]) << 8);
+                    const u32 r = (v >> 11) & 31, g = (v >> 5) & 63, b = v & 31;
+                    dst[x] = (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2));
+                }
+            } else {
+                for (int x = 0; x < w; ++x) dst[x] = sample_rgb(x, y);
+            }
+        }
+        return;
+    }
+
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) frame_[std::size_t(y) * std::size_t(w) + std::size_t(x)] = sample_rgb(x, y);
 }
