@@ -1770,10 +1770,21 @@ void Cpu::step() {
         }
     } else {
         bool completed = false;
+        std::optional<CpuException> fault;
         try {
-            execute_instruction();
-            completed = true;
+            completed = execute_instruction() == InstructionResult::completed;
+            if (!completed) fault = CpuException{6, 0, false};
         } catch (const CpuException& e) {
+            fault = e;
+        } catch (const std::exception& ex) {
+            debug_pending_ = 0;
+            logf(LogLevel::error, "cpu", "fatal at {:04x}:{:08x}: {}", state_.seg[unsigned(SegReg::cs)].selector, state_.eip, ex.what());
+            state_.shutdown = true;
+        }
+        // Both returned and thrown guest faults use the same restart and
+        // delivery path. Delivery (including the observer) is outside the
+        // execution try block so an observer failure is not an execution fault.
+        if (fault) {
             // A fault is precise: the instruction has changed no register, so
             // a handler that removes the cause simply returns to it and it
             // runs exactly once.  POP r/m32, for instance, advances ESP before
@@ -1784,13 +1795,8 @@ void Cpu::step() {
             state_.eflags = restart_image_.eflags;
             std::memcpy(state_.seg, restart_image_.seg, sizeof state_.seg);
             state_.mode = restart_image_.mode;
-            handle_exception(e.vector, e.error, e.has_error);
-        } catch (const std::exception& ex) {
-            debug_pending_ = 0;
-            logf(LogLevel::error, "cpu", "fatal at {:04x}:{:08x}: {}", state_.seg[unsigned(SegReg::cs)].selector, state_.eip, ex.what());
-            state_.shutdown = true;
-        }
-        if (completed) {
+            handle_exception(fault->vector, fault->error, fault->has_error);
+        } else if (completed) {
             u32 dbg = debug_pending_;
             debug_pending_ = 0;
             if (trace_tf) dbg |= 0x4000u; // DR6.BS
@@ -1843,15 +1849,14 @@ void Cpu::run_cycles(u64 cycles) {
     while (state_.cycles < end && !state_.shutdown) step();
 }
 
-void Cpu::execute_instruction() {
+Cpu::InstructionResult Cpu::execute_instruction() {
     // First byte of a CS32 instruction. No prefixes or observable bus cycles
     // have been consumed. The probe never walks a page table or touches a device.
     const u32 ip = state_.eip;
     const u8* code = opsize32_ ? lookup_code_ram<8>(ip, state_.seg[1].limit) : nullptr;
     if (!code) [[unlikely]] {
         save_restart_image();
-        execute_one();
-        return;
+        return execute_one();
     }
 
     auto& entry = decode_cache_[(ip ^ (ip >> 12)) & (decode_cache_.size() - 1)];
@@ -1867,8 +1872,7 @@ void Cpu::execute_instruction() {
         save_restart_image();
         ++state_.eip;
         ++instruction_bytes_;
-        execute_opcode(entry.opcode);
-        return;
+        return execute_opcode(entry.opcode);
     }
     decode_cache_hits_ += hit;
     // Guarded register/branch forms cannot access devices or raise a fault;
@@ -1879,6 +1883,7 @@ void Cpu::execute_instruction() {
     last_opcode_ = entry.opcode;
     cycles_ += 2;
     execute_decoded(entry);
+    return InstructionResult::completed;
 }
 
 void Cpu::execute_decoded(const DecodedInstruction& entry) {
@@ -1925,8 +1930,8 @@ void Cpu::execute_decoded(const DecodedInstruction& entry) {
     }
 }
 
-void Cpu::execute_one() {
-    execute_opcode(fetch8());
+Cpu::InstructionResult Cpu::execute_one() {
+    return execute_opcode(fetch8());
 }
 
 void Cpu::execute_alu_modrm(u8 op, int size, const ModRm& m) {
@@ -1952,7 +1957,7 @@ void Cpu::execute_alu_modrm(u8 op, int size, const ModRm& m) {
     }
 }
 
-void Cpu::execute_opcode(u8 op) {
+Cpu::InstructionResult Cpu::execute_opcode(u8 op) {
     last_opcode_ = op;
     cycles_ += 2;
     if (lock_) {
@@ -1961,7 +1966,11 @@ void Cpu::execute_opcode(u8 op) {
         const bool alu_memory = op <= 0x31 && (op & 7) <= 1;
         if (!prefix && !alu_memory && op != 0x0f && op != 0x80 && op != 0x81 && op != 0x82 &&
             op != 0x83 && op != 0x86 && op != 0x87 && op != 0xf6 && op != 0xf7 &&
-            op != 0xfe && op != 0xff) raise_exception(6);
+            op != 0xfe && op != 0xff) {
+            if (op == 0x63 && state_.mode != CpuMode::protected_mode)
+                return InstructionResult::invalid_opcode;
+            raise_exception(6);
+        }
     }
     switch (op) {
     // A prefix marks its attribute as overridden; a repeated prefix of the
@@ -1969,21 +1978,19 @@ void Cpu::execute_opcode(u8 op) {
     // selected by prefix presence, not by parity).
     case 0x66:
         if (!opsize_prefix_seen_) { opsize32_ = !opsize32_; opsize_prefix_seen_ = true; }
-        execute_one();
-        break;
+        return execute_one();
     case 0x67:
         if (!addrsize_prefix_seen_) { addrsize32_ = !addrsize32_; addrsize_prefix_seen_ = true; }
-        execute_one();
-        break;
-    case 0xf0: lock_ = true; execute_one(); break;
-    case 0xf2: rep_ = true; repne_ = true; execute_one(); break;
-    case 0xf3: rep_ = true; repne_ = false; execute_one(); break;
-    case 0x26: seg_override_ = SegReg::es; execute_one(); break;
-    case 0x2e: seg_override_ = SegReg::cs; execute_one(); break;
-    case 0x36: seg_override_ = SegReg::ss; execute_one(); break;
-    case 0x3e: seg_override_ = SegReg::ds; execute_one(); break;
-    case 0x64: seg_override_ = SegReg::fs; execute_one(); break;
-    case 0x65: seg_override_ = SegReg::gs; execute_one(); break;
+        return execute_one();
+    case 0xf0: lock_ = true; return execute_one();
+    case 0xf2: rep_ = true; repne_ = true; return execute_one();
+    case 0xf3: rep_ = true; repne_ = false; return execute_one();
+    case 0x26: seg_override_ = SegReg::es; return execute_one();
+    case 0x2e: seg_override_ = SegReg::cs; return execute_one();
+    case 0x36: seg_override_ = SegReg::ss; return execute_one();
+    case 0x3e: seg_override_ = SegReg::ds; return execute_one();
+    case 0x64: seg_override_ = SegReg::fs; return execute_one();
+    case 0x65: seg_override_ = SegReg::gs; return execute_one();
     // ADD r/m8,r8 ... CMP
     case 0x00: case 0x01: case 0x02: case 0x03:
     case 0x08: case 0x09: case 0x0a: case 0x0b:
@@ -2110,7 +2117,9 @@ void Cpu::execute_opcode(u8 op) {
         break;
     }
     case 0x63: { // ARPL
-        if (state_.mode != CpuMode::protected_mode) raise_exception(6);
+        // Invalid in real and virtual-8086 mode as soon as the opcode is
+        // fetched. Return the fault before decoding ModR/M.
+        if (state_.mode != CpuMode::protected_mode) return InstructionResult::invalid_opcode;
         const ModRm m = decode_modrm(2);
         u32 dst = read_rm(m, 2), src = read_reg_field(m, 2);
         if ((dst & 3) < (src & 3)) { set_flag(ZF, true); dst = (dst & ~3u) | (src & 3); write_rm(m, dst, 2); }
@@ -2371,6 +2380,7 @@ void Cpu::execute_opcode(u8 op) {
         cycles_ += 20;
         break;
     }
+    return InstructionResult::completed;
 }
 
 void Cpu::do_cli() {
