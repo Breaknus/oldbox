@@ -259,6 +259,9 @@ Rgba8 decode_lfb32(u32 v, int format, int lanes) {
 }
 
 u16 dither_565(u8 r, u8 g, u8 b, int x, int y, bool dither, bool mode2x2) {
+    if (!dither)
+        return u16((u32(r >> 3) << 11) | (u32(g >> 2) << 5) | u32(b >> 3));
+
     static constexpr int bayer4[4][4] = {
         { 0,  8,  2, 10},
         {12,  4, 14,  6},
@@ -269,15 +272,30 @@ u16 dither_565(u8 r, u8 g, u8 b, int x, int y, bool dither, bool mode2x2) {
         {0, 2},
         {3, 1},
     };
-    if (dither) {
-        const int m = mode2x2 ? bayer2[y & 1][x & 1] * 4 : bayer4[y & 3][x & 3];
-        const int dr = (m * 8 + 8) / 16;
-        const int dg = (m * 4 + 2) / 16;
-        r = clamp_u8(int(r) + dr);
-        g = clamp_u8(int(g) + dg);
-        b = clamp_u8(int(b) + dr);
-    }
-    return u16((u32(r >> 3) << 11) | (u32(g >> 2) << 5) | u32(b >> 3));
+    // The specification defines the ordered dither modes but no exact
+    // silicon conversion table. Model each channel as
+    // floor(v * maximum / 255 + (rank + 0.5) / ranks).
+    // Generate both matrices' channel lookups at compile time using integers.
+    struct Quantizer {
+        u8 rgb5[256];
+        u8 rgb6[256];
+    };
+    static constexpr auto quantizers = [] {
+        std::array<Quantizer, 20> rows{};
+        for (int i = 0; i < 20; ++i) {
+            const int ranks = i < 16 ? 16 : 4;
+            const int rank = i < 16 ? i : i - 16;
+            const int denominator = 2 * ranks * 255;
+            const int offset = (2 * rank + 1) * 255;
+            for (int v = 0; v < 256; ++v) {
+                rows[i].rgb5[v] = u8((2 * ranks * v * 31 + offset) / denominator);
+                rows[i].rgb6[v] = u8((2 * ranks * v * 63 + offset) / denominator);
+            }
+        }
+        return rows;
+    }();
+    const auto& q = quantizers[mode2x2 ? 16 + bayer2[y & 1][x & 1] : bayer4[y & 3][x & 3]];
+    return u16((u32(q.rgb5[r]) << 11) | (u32(q.rgb6[g]) << 5) | u32(q.rgb5[b]));
 }
 
 inline float fixed_vertex(u32 value) {
@@ -1364,6 +1382,9 @@ void Voodoo::write_depth(int x, int y, u16 value) const {
 // ---------------------------------------------------------------------------
 
 namespace {
+// SST-1 §7: PCI LFB addresses always use 1024 logical pixels per row.
+constexpr u32 lfb_row_pixels = 1024;
+
 inline bool format_32bit(int f) { return f == 4 || f == 5 || f == 12 || f == 13 || f == 14; }
 inline bool format_depth(int f) { return f >= 12 && f <= 15; }
 } // namespace
@@ -1372,8 +1393,8 @@ u8 Voodoo::lfb_read8(u32 offset) const {
     const u32 mode = reg(reg_lfb_mode);
     const int read_sel = int((mode >> 6) & 3u);
     const u32 index = offset / 2u;
-    const int x = int(index % u32(std::max(width_, 1)));
-    const int y = int(index / u32(std::max(width_, 1)));
+    const int x = int(index % lfb_row_pixels);
+    const int y = int(index / lfb_row_pixels);
     u16 v = read_sel == 2 ? read_depth(x, y) : read_color(color_buffer(read_sel), x, y);
     if (mode & (1u << 16)) v = u16((v >> 8) | (v << 8));
     return (offset & 1u) ? u8(v >> 8) : u8(v);
@@ -1383,8 +1404,8 @@ u16 Voodoo::lfb_read16(u32 offset) const {
     const u32 mode = reg(reg_lfb_mode);
     const int read_sel = int((mode >> 6) & 3u);
     const u32 index = offset / 2u;
-    const int x = int(index % u32(std::max(width_, 1)));
-    const int y = int(index / u32(std::max(width_, 1)));
+    const int x = int(index % lfb_row_pixels);
+    const int y = int(index / lfb_row_pixels);
     u16 v = read_sel == 2 ? read_depth(x, y) : read_color(color_buffer(read_sel), x, y);
     if (mode & (1u << 16)) v = u16((v >> 8) | (v << 8));
     return v;
@@ -1394,12 +1415,11 @@ u32 Voodoo::lfb_read32(u32 offset) const {
     const u32 mode = reg(reg_lfb_mode);
     const int read_sel = int((mode >> 6) & 3u);
     const u32 index = offset / 2u;
-    const int w = std::max(width_, 1);
-    const int x0 = int(index % u32(w));
-    const int y0 = int(index / u32(w));
-    const int linear1 = int(index) + 1;
-    const int x1 = linear1 % w;
-    const int y1 = linear1 / w;
+    const int x0 = int(index % lfb_row_pixels);
+    const int y0 = int(index / lfb_row_pixels);
+    const u32 index1 = index + 1u;
+    const int x1 = int(index1 % lfb_row_pixels);
+    const int y1 = int(index1 / lfb_row_pixels);
     u16 a = 0, b = 0;
     if (read_sel == 2) {
         a = read_depth(x0, y0);
@@ -1424,8 +1444,8 @@ void Voodoo::lfb_write8(u32 offset, u8 value) {
     if (format_32bit(format) && format != 15) return;
     const int buffer = color_buffer(int((mode >> 4) & 3u));
     const u32 index = offset / 2u;
-    const int x = int(index % u32(std::max(width_, 1)));
-    const int y = int(index / u32(std::max(width_, 1)));
+    const int x = int(index % lfb_row_pixels);
+    const int y = int(index / lfb_row_pixels);
     if (format == 15) {
         u16 d = read_depth(x, y);
         if (offset & 1u) d = u16((d & 0x00ffu) | (u32(value) << 8));
@@ -1446,8 +1466,8 @@ void Voodoo::lfb_write16(u32 offset, u16 value) {
     const int lanes = int((mode >> 9) & 3u);
     const int buffer = color_buffer(int((mode >> 4) & 3u));
     const u32 index = offset / 2u;
-    const int x = int(index % u32(std::max(width_, 1)));
-    const int y = int(index / u32(std::max(width_, 1)));
+    const int x = int(index % lfb_row_pixels);
+    const int y = int(index / lfb_row_pixels);
     if (format >= 0 && format <= 2) {
         const Rgba8 c = decode_lfb16(value, format, lanes);
         write_color(buffer, x, y, pack_565(c));
@@ -1466,7 +1486,6 @@ void Voodoo::lfb_write32(u32 offset, u32 value) {
     const int lanes = int((mode >> 9) & 3u);
     const bool swap16 = (mode & (1u << 11)) != 0;
     const int buffer = color_buffer(int((mode >> 4) & 3u));
-    const int w = std::max(width_, 1);
 
     if (format >= 0 && format <= 2) {
         const u16 lo = u16(value);
@@ -1474,26 +1493,26 @@ void Voodoo::lfb_write32(u32 offset, u32 value) {
         const u16 left = swap16 ? hi : lo;
         const u16 right = swap16 ? lo : hi;
         const u32 index = offset / 2u;
-        const int x0 = int(index % u32(w));
-        const int y0 = int(index / u32(w));
-        const int linear1 = int(index) + 1;
-        const int x1 = linear1 % w;
-        const int y1 = linear1 / w;
+        const int x0 = int(index % lfb_row_pixels);
+        const int y0 = int(index / lfb_row_pixels);
+        const u32 index1 = index + 1u;
+        const int x1 = int(index1 % lfb_row_pixels);
+        const int y1 = int(index1 / lfb_row_pixels);
         write_color(buffer, x0, y0, pack_565(decode_lfb16(left, format, lanes)));
         write_color(buffer, x1, y1, pack_565(decode_lfb16(right, format, lanes)));
         return;
     }
     if (format == 4 || format == 5) {
         const u32 index = offset / 4u;
-        const int x = int(index % u32(w));
-        const int y = int(index / u32(w));
+        const int x = int(index % lfb_row_pixels);
+        const int y = int(index / lfb_row_pixels);
         write_color(buffer, x, y, pack_565(decode_lfb32(value, format, lanes)));
         return;
     }
     if (format >= 12 && format <= 14) {
         const u32 index = offset / 4u;
-        const int x = int(index % u32(w));
-        const int y = int(index / u32(w));
+        const int x = int(index % lfb_row_pixels);
+        const int y = int(index / lfb_row_pixels);
         const u16 z = swap16 ? u16(value) : u16(value >> 16);
         const u16 color = swap16 ? u16(value >> 16) : u16(value);
         write_color(buffer, x, y, pack_565(decode_lfb16(color, format == 12 ? 0 : format == 13 ? 1 : 2, lanes)));
@@ -1502,12 +1521,12 @@ void Voodoo::lfb_write32(u32 offset, u32 value) {
     }
     if (format == 15) {
         const u32 index = offset / 2u;
-        const int x0 = int(index % u32(w));
-        const int y0 = int(index / u32(w));
-        const int linear1 = int(index) + 1;
+        const int x0 = int(index % lfb_row_pixels);
+        const int y0 = int(index / lfb_row_pixels);
+        const u32 index1 = index + 1u;
         const u16 lo = u16(value), hi = u16(value >> 16);
         write_depth(x0, y0, swap16 ? hi : lo);
-        write_depth(linear1 % w, linear1 / w, swap16 ? lo : hi);
+        write_depth(int(index1 % lfb_row_pixels), int(index1 / lfb_row_pixels), swap16 ? lo : hi);
     }
 }
 
