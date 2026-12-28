@@ -15,7 +15,8 @@ class Voodoo : public PciDevice, public MemoryDevice, public VideoSource {
 public:
     enum class TextureLodLayout { Sst1, Extended28 };
 
-    static constexpr unsigned max_raster_threads = 4;
+    static constexpr unsigned default_raster_threads = 4;
+    static constexpr unsigned max_raster_threads = 8;
 
     struct RasterStats {
         unsigned threads = 1;
@@ -25,7 +26,7 @@ public:
     };
 
     Voodoo(Bus& bus, u32 memory_mb, TextureLodLayout lod_layout = TextureLodLayout::Sst1,
-           unsigned raster_threads = max_raster_threads);
+           unsigned raster_threads = default_raster_threads);
     ~Voodoo() override;
 
     void reset();

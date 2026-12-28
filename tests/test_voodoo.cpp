@@ -26,7 +26,10 @@ struct Gpu {
     Voodoo voodoo;
 
     explicit Gpu(Voodoo::TextureLodLayout lod_layout = Voodoo::TextureLodLayout::Sst1,
-                 u32 memory_mb = 4, unsigned threads = Voodoo::max_raster_threads)
+                 u32 memory_mb = 4)
+        : voodoo(bus, memory_mb, lod_layout) { reset_state(); }
+
+    Gpu(Voodoo::TextureLodLayout lod_layout, u32 memory_mb, unsigned threads)
         : voodoo(bus, memory_mb, lod_layout, threads) { reset_state(); }
 
     void reset_state() {
@@ -126,6 +129,41 @@ u32 scanout_rgb565(u16 value) {
 }
 
 } // namespace
+
+TEST(voodoo_raster_thread_options) {
+    char program[] = "oldbox";
+    char option[] = "--voodoo-threads";
+    char* defaults[] = {program};
+    CHECK_EQ(VideoConfig{}.voodoo_threads, 4u);
+    CHECK_EQ(parse_command_line(1, defaults).config.video.voodoo_threads, 4u);
+    for (unsigned threads = 1; threads <= 8; ++threads) {
+        std::string value = std::to_string(threads);
+        char* argv[] = {program, option, value.data()};
+        CHECK_EQ(parse_command_line(3, argv).config.video.voodoo_threads, threads);
+    }
+}
+
+TEST(voodoo_raster_thread_invalid_options) {
+    char program[] = "oldbox";
+    char option[] = "--voodoo-threads";
+    for (std::string value : {"0", "9", "-1", "8junk", ""}) {
+        char* argv[] = {program, option, value.data()};
+        try {
+            (void)parse_command_line(3, argv);
+            CHECK(false);
+        } catch (const Error& e) {
+            if (value == "0" || value == "9")
+                CHECK_EQ(std::string(e.what()), "--voodoo-threads expects 1..8");
+        }
+    }
+    char* missing[] = {program, option};
+    try {
+        (void)parse_command_line(2, missing);
+        CHECK(false);
+    } catch (const Error& e) {
+        CHECK_EQ(std::string(e.what()), "missing value for --voodoo-threads");
+    }
+}
 
 TEST(voodoo_pci_identity_and_bar) {
     Gpu g;
@@ -491,10 +529,17 @@ TEST(voodoo_completed_frame_scope_and_refresh_revision) {
         const u64 revision = v.scanout_revision();
         v.tick(4'000'000); // Same scanout must not require a second present.
         CHECK_EQ(v.scanout_revision(), revision);
-        v.write_reg(0x114, 0); // Small front-buffer change outside a sample grid.
-        v.write16(0x400000u + 2u * (32u * 32u - 1u), 0xf800u);
+        v.write_reg(0x114, 0);
+        v.write16(0x400000u + 2u * (32u * 32u - 1u), 0xf800u); // (1023, 0), outside the mode.
+        v.tick(4'000'000);
+        CHECK_EQ(v.scanout_revision(), revision);
+        CHECK_EQ(g.pixel(31, 31), 0u);
+        CHECK_EQ(swaps, 1);
+        // Small front-buffer change outside a sample grid, using the PCI LFB stride.
+        v.write16(0x400000u + 2u * (31u * 1024u + 31u), 0xf800u);
         v.tick(4'000'000);
         CHECK(v.scanout_revision() != revision);
+        CHECK_EQ(g.pixel(31, 31), 0xff0000u);
         CHECK_EQ(swaps, 1);
         const u64 refreshed = v.scanout_revision();
         v.write_reg(0x20c, (32u << 16) | 32u); // Same-size geometry rewrite also clears scanout.
@@ -2468,13 +2513,13 @@ TEST(voodoo_parallel_preserves_draw_upload_and_lfb_order) {
     check_same_frame(reference.voodoo, parallel.voodoo);
     check_same_counters(reference.voodoo, parallel.voodoo);
     CHECK_EQ(reference.voodoo.raster_stats().batches, 0u);
-    CHECK_EQ(parallel.voodoo.raster_stats().threads, Voodoo::max_raster_threads);
+    CHECK_EQ(parallel.voodoo.raster_stats().threads, 4u); // Direct constructor default.
     CHECK(parallel.voodoo.raster_stats().worker_pixels > 0);
 }
 
-TEST(voodoo_parallel_bounded_batches_and_order_sensitive_fallbacks) {
+static void check_bounded_batches_and_fallbacks(unsigned threads) {
     Gpu reference(Voodoo::TextureLodLayout::Sst1, 2, 1);
-    Gpu parallel(Voodoo::TextureLodLayout::Sst1, 2);
+    Gpu parallel(Voodoo::TextureLodLayout::Sst1, 2, threads);
     for (Gpu* g : {&reference, &parallel}) {
         // Overlapping triangles and uploads exceed a single command batch.
         setup_texture(*g, 10u << 8);
@@ -2489,6 +2534,7 @@ TEST(voodoo_parallel_bounded_batches_and_order_sensitive_fallbacks) {
     check_same_frame(reference.voodoo, parallel.voodoo);
     check_same_counters(reference.voodoo, parallel.voodoo);
     const auto stats = parallel.voodoo.raster_stats();
+    CHECK_EQ(stats.threads, threads);
     CHECK(stats.batches > 1);
     CHECK(stats.batches < 20); // No per-triangle or per-upload wakes.
     CHECK(stats.worker_pixels > 0);
@@ -2527,9 +2573,14 @@ TEST(voodoo_parallel_bounded_batches_and_order_sensitive_fallbacks) {
     check_same_counters(reference.voodoo, parallel.voodoo);
 }
 
-TEST(voodoo_async_batches_order_uploads_and_drain_active_work) {
+TEST(voodoo_parallel_bounded_batches_and_order_sensitive_fallbacks) {
+    for (unsigned threads = 4; threads <= 8; ++threads)
+        check_bounded_batches_and_fallbacks(threads);
+}
+
+static void check_async_batches_and_row_order(unsigned threads) {
     Gpu reference(Voodoo::TextureLodLayout::Sst1, 2, 1);
-    Gpu parallel(Voodoo::TextureLodLayout::Sst1, 2, 4);
+    Gpu parallel(Voodoo::TextureLodLayout::Sst1, 2, threads);
     constexpr u32 texture = 0x800000u;
     constexpr u32 lfb = 0x400000u;
     for (Gpu* g : {&reference, &parallel}) {
@@ -2561,11 +2612,40 @@ TEST(voodoo_async_batches_order_uploads_and_drain_active_work) {
             g->triangle(128, 0, 160, 0, 128, 32, 0xffffff);
         // The LFB read is itself the first barrier for this active batch.
         CHECK_EQ(g->voodoo.read16(lfb + 2 * (4 * 1024 + 132)), 0x07e0u);
+        g->voodoo.write_reg(0x114, (1u << 6) | (1u << 4)); // Read/write back.
+        g->voodoo.write16(lfb + 2 * (4 * 1024 + 132), 0xf800u);
         g->swap();
+        CHECK_EQ(g->pixel(132, 4), 0xff0000u);
     }
     CHECK_EQ(parallel.voodoo.raster_stats().batches, 3u);
+    CHECK_EQ(parallel.voodoo.raster_stats().threads, threads);
     check_same_counters(reference.voodoo, parallel.voodoo);
     check_same_frame(reference.voodoo, parallel.voodoo);
+
+    // Reuse the same physical rows in opposite directions within one batch.
+    for (Gpu* g : {&reference, &parallel}) {
+        g->voodoo.write_reg(0x21c, 39u << 22);
+        g->triangle(0, 0, 64, 0, 0, 64, 0xffffff);
+        g->fbz((1u << 17) | 0x4200u);
+        g->set_clip(0, 48, 3, 37);
+        g->voodoo.write_reg(0x148, 0xff0000u);
+        g->voodoo.write_reg(0x124, 0);
+        g->voodoo.write32(texture, 0x001f001fu);
+        g->triangle(0, 0, 32, 0, 0, 32, 0xffffff);
+        g->swap();
+        CHECK_EQ(g->pixel(4, 4), 0xff0000u);
+        CHECK_EQ(g->pixel(4, 30), 0x0000ffu);
+        CHECK_EQ(g->pixel(4, 1), 0x00ff00u);
+    }
+    CHECK_EQ(parallel.voodoo.raster_stats().batches, 4u);
+    CHECK_EQ(parallel.voodoo.raster_stats().serial_fallbacks, 0u);
+    check_same_frame(reference.voodoo, parallel.voodoo);
+    check_same_counters(reference.voodoo, parallel.voodoo);
+}
+
+TEST(voodoo_async_batches_order_uploads_and_drain_active_work) {
+    for (unsigned threads = 2; threads <= 8; ++threads)
+        check_async_batches_and_row_order(threads);
 }
 
 TEST(voodoo_refresh_keeps_independent_batches_until_counter_read_or_swap) {
@@ -2663,15 +2743,22 @@ TEST(voodoo_refresh_short_front_and_aliased_color_and_depth) {
         v.write_reg(0x20c, (64u << 16) | 64u);
         v.write_reg(0x218, 511u << 11); // Only 32 rows of plane 1 fit.
         g->swap();
+        const auto initial_revision = v.scanout_revision();
+        v.write32(0x400000u + 4092, 0xf800f800u); // (1022, 1) and (1023, 1), outside the mode.
         g->triangle(0, 0, 16, 0, 0, 16, 0xff0000);
         v.tick(4'000'000);
         CHECK_EQ(v.raster_stats().batches, 0u);
-        v.write32(0x400000u + 4092, 0xf800f800u); // LFB write drains the draw.
+        CHECK_EQ(v.scanout_revision(), initial_revision);
+        CHECK_EQ(g->pixel(62, 31), 0u);
+        CHECK_EQ(g->pixel(63, 31), 0u);
+        // The last backed pair in the PCI LFB. This write also drains the draw.
+        v.write32(0x400000u + 2u * (31u * 1024u + 62u), 0xf80007e0u);
         if (g == &parallel) CHECK_EQ(v.raster_stats().batches, 1u);
         g->triangle(0, 0, 16, 0, 0, 16, 0x00ff00);
         const auto revision = v.scanout_revision();
         v.tick(4'000'000);
         CHECK_EQ(v.scanout_revision(), revision + 1);
+        CHECK_EQ(g->pixel(62, 31), 0x00ff00u);
         CHECK_EQ(g->pixel(63, 31), 0xff0000u);
         CHECK_EQ(g->pixel(0, 32), 0u);
     }
@@ -2752,9 +2839,9 @@ TEST(voodoo_async_batches_reset_and_shutdown_with_work_in_flight) {
     }
 }
 
-TEST(voodoo_parallel_rotating_stipple_on_disjoint_buffers) {
+static void check_rotating_stipple_on_disjoint_buffers(unsigned threads) {
     Gpu reference(Voodoo::TextureLodLayout::Sst1, 4, 1);
-    Gpu parallel(Voodoo::TextureLodLayout::Sst1, 4, 4);
+    Gpu parallel(Voodoo::TextureLodLayout::Sst1, 4, threads);
     for (Gpu* g : {&reference, &parallel}) {
         // Keep the default, non-overlapping color and depth planes. Only the
         // middle triangle depends on the previous pixel's stipple position.
@@ -2774,7 +2861,12 @@ TEST(voodoo_parallel_rotating_stipple_on_disjoint_buffers) {
     CHECK(parallel.voodoo.raster_stats().worker_pixels > 0);
 }
 
-TEST(voodoo_parallel_save_and_load_pending_commands) {
+TEST(voodoo_parallel_rotating_stipple_on_disjoint_buffers) {
+    for (unsigned threads = 4; threads <= 8; ++threads)
+        check_rotating_stipple_on_disjoint_buffers(threads);
+}
+
+static void check_save_and_load_pending_commands(SystemConfig cfg) {
     namespace fs = std::filesystem;
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     struct Files {
@@ -2785,7 +2877,6 @@ TEST(voodoo_parallel_save_and_load_pending_commands) {
     const auto bios = (files.directory / "bios.bin").string();
     const auto snapshot = (files.directory / "state.obx").string();
     write_file(bios, std::vector<u8>(0x10000, 0xff));
-    SystemConfig cfg;
     cfg.firmware.bios_path = bios;
     cfg.memory.size_mb = 16;
     cfg.video.voodoo_memory_mb = 2;
@@ -2808,6 +2899,7 @@ TEST(voodoo_parallel_save_and_load_pending_commands) {
 
     // Save without a read, swap, or tick to make the preceding draws visible.
     source.save_state(snapshot);
+    CHECK_EQ(v.raster_stats().threads, cfg.video.voodoo_threads);
     CHECK(v.raster_stats().worker_pixels > 0);
     v.write_reg(0x128, 0);
     const u64 live_swap_generation = v.display_swap_generation();
@@ -2842,10 +2934,34 @@ TEST(voodoo_parallel_save_and_load_pending_commands) {
     source.save_state(snapshot);
     CHECK_EQ(v.raster_stats().batches, batches + 2);
     source.load_state(snapshot);
-    v.write_reg(0x128, 0);
+    CHECK_EQ(v.raster_stats().threads, cfg.video.voodoo_threads);
+
+    // Resume the same snapshot on a serial machine. Worker count is host-only.
+    cfg.video.voodoo_threads = 1;
+    Machine serial(cfg);
+    serial.load_state(snapshot);
+    auto& reference = *serial.voodoo();
+    for (auto* gpu : {&reference, &v}) gpu->write_reg(0x128, 0);
     CHECK_EQ(v.frame().pixels[10 * 640 + 10], 0xff0000ffu);
-    v.write_reg(0x110, 0x0200u);
-    v.write_reg(0x080, 0);
-    v.tick(4'000'000);
+    check_same_frame(reference, v);
+    for (auto* gpu : {&reference, &v}) {
+        gpu->write_reg(0x110, 0x0200u);
+        gpu->write_reg(0x080, 0);
+        gpu->tick(4'000'000);
+    }
     CHECK_EQ(v.frame().pixels[10 * 640 + 10], 0xff00ff00u);
+    check_same_frame(reference, v);
+    check_same_counters(reference, v);
+    CHECK_EQ(reference.raster_stats().threads, 1u);
+    CHECK(v.raster_stats().worker_pixels > 0);
+}
+
+TEST(voodoo_parallel_save_and_load_pending_commands) {
+    SystemConfig cfg;
+    CHECK_EQ(cfg.video.voodoo_threads, 4u);
+    check_save_and_load_pending_commands(cfg);
+    for (unsigned threads = 5; threads <= 8; ++threads) {
+        cfg.video.voodoo_threads = threads;
+        check_save_and_load_pending_commands(cfg);
+    }
 }

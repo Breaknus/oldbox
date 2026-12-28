@@ -112,7 +112,8 @@ CommandLine parse_command_line(int argc, char** argv, SystemConfig defaults) {
         else if (a == "--voodoo-memory") c.video.voodoo_memory_mb = parse_u32(need(a), "Voodoo memory");
         else if (a == "--voodoo-threads") {
             const u32 n = parse_u32(need(a), "Voodoo threads");
-            if (n < 1 || n > Voodoo::max_raster_threads) throw Error("--voodoo-threads expects 1..4");
+            if (n < 1 || n > Voodoo::max_raster_threads)
+                throw Error(std::format("--voodoo-threads expects 1..{}", Voodoo::max_raster_threads));
             c.video.voodoo_threads = n;
         }
         else if (a == "--no-voodoo") c.video.voodoo_enabled = false;
@@ -277,7 +278,7 @@ void print_usage(const char* argv0) {
         "oldbox %s - 1998 Pentium II reference machine emulator\n"
         "usage: %s [options]\n"
         "       %s                      (no options, or --launcher: open the game library)\n\n"
-        "  --voodoo-threads N     Raster threads, 1..4 (default 4, 1 uses serial rasterization)\n"
+        "  --voodoo-threads N     Raster threads, 1..%u (default %u, 1 uses serial rasterization)\n"
         "  --no-jit               Use the interpreter for all CPU instructions\n"
         "  --cpu 233|333          Pentium II model (Klamath 233 / Deschutes 333)\n"
         "  --memory MiB           SDRAM size, power of two (default 64)\n"
@@ -352,6 +353,6 @@ void print_usage(const char* argv0) {
         "  --log level            trace|debug|info|warn|error\n"
         "  --list-devices         print machine configuration and exit\n"
         "  --selftest             run on-board device self-tests and exit\n",
-        OLDBOX_VERSION, argv0, argv0);
+        OLDBOX_VERSION, argv0, argv0, Voodoo::max_raster_threads, VideoConfig{}.voodoo_threads);
 }
 }
