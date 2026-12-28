@@ -407,17 +407,17 @@ TEST(state_voodoo_keeps_legacy_pitch_when_depth_plane_is_partial) {
 }
 
 namespace {
-struct X87StateFiles {
+struct SyntheticStateFiles {
     const std::filesystem::path dir = std::filesystem::path("temp") /
-        std::format("x87-state-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+        std::format("synthetic-state-{}", std::chrono::steady_clock::now().time_since_epoch().count());
     const std::string bios = (dir / "bios.bin").string();
     const std::string snapshot = (dir / "state.obx").string();
 
-    X87StateFiles() {
+    SyntheticStateFiles() {
         std::filesystem::create_directories(dir);
         write_file(bios, std::vector<u8>(0x10000, 0xff));
     }
-    ~X87StateFiles() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+    ~SyntheticStateFiles() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
     SystemConfig config() const {
         auto cfg = base_config(bios);
         cfg.memory.size_mb = 16;
@@ -471,8 +471,63 @@ std::vector<u8> legacy_x87_cpu_records(std::span<const u8> records) {
 }
 } // namespace
 
+TEST(state_flash_resumes_legacy_unlock_after_program) {
+    const SyntheticStateFiles files;
+    const auto cfg = files.config();
+    Machine source(cfg);
+    Machine target(cfg);
+    auto& flash = *source.flash();
+    auto& restored = *target.flash();
+    flash.write8(0x5555, 0xaa);
+    flash.write8(0x2aaa, 0x55);
+    flash.write8(0x5555, 0xa0);
+    source.save_state(files.snapshot);
+
+    // Without a fresh AA these writes are still program data.
+    target.load_state(files.snapshot);
+    restored.write8(0x2aaa, 0x55);
+    restored.write8(0x5555, 0x90);
+    CHECK(restored.dirty());
+    CHECK_EQ(restored.read8(0x2aaa), 0x55);
+    CHECK_EQ(restored.read8(0x5555), 0x90);
+    CHECK_EQ(restored.read8(0), 0xff);
+
+    for (bool dirty : {false, true}) {
+        if (dirty) {
+            // Preserve even command bytes already programmed by an old build.
+            flash.write8(0x2aaa, 0x55);
+            flash.write8(0x5555, 0xa0);
+            source.save_state(files.snapshot);
+        }
+        // Old builds saved AA after A0 as unlock=1 with program mode still set.
+        auto bytes = read_file(files.snapshot);
+        StateWriter record;
+        record.pod<u64>(flash.size());
+        record.bytes(flash.data(), flash.size());
+        record.pod(dirty);
+        record.pod(false); // ID mode
+        record.pod(true);  // Program mode
+        const auto unlock_offset = record.size();
+        record.pod(0); // Unlock
+        record.pod(0); // Erase unlock
+        const auto match = std::ranges::search(bytes, record.data());
+        if (match.empty()) throw Error("missing flash record in snapshot fixture");
+        const int pending = 1;
+        std::memcpy(&match.begin()[unlock_offset], &pending, sizeof pending);
+        rewrite_state(files.snapshot, bytes, state_version);
+
+        target.load_state(files.snapshot);
+        restored.write8(0x2aaa, 0x55);
+        restored.write8(0x5555, 0x90);
+        CHECK_EQ(restored.read8(0), 0xda);
+        CHECK_EQ(restored.read8(1), 0x45);
+        CHECK_EQ(restored.dirty(), dirty);
+        CHECK(std::equal(flash.data(), flash.data() + flash.size(), restored.data()));
+    }
+}
+
 TEST(state_exact_i64_x87_roundtrip) {
-    const X87StateFiles files;
+    const SyntheticStateFiles files;
     constexpr u64 value = 0x6b926b926b926b92ull;
     const auto cfg = files.config();
     for (bool smm : {false, true}) {
@@ -494,7 +549,7 @@ TEST(state_exact_i64_x87_roundtrip) {
 }
 
 TEST(state_exact_i64_x87_loads_v8_and_rejects_invalid_metadata) {
-    const X87StateFiles files;
+    const SyntheticStateFiles files;
     const auto cfg = files.config();
     Machine source(cfg);
     constexpr u64 value = 12345; // Exactly representable in the v8 host value.

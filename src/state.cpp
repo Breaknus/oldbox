@@ -319,6 +319,9 @@ private:
         r.vec(f.data_);
         r.pod(f.dirty_); r.pod(f.id_mode_); r.pod(f.program_mode_);
         r.pod(f.unlock_); r.pod(f.erase_unlock_);
+        // Older snapshots could retain program mode after a fresh AA.
+        // Resume the pending command without changing the saved array.
+        if (f.unlock_ == 1) f.program_mode_ = false;
     }
 
     static void save_pci_bus(const PciBus& p, StateWriter& w) {
