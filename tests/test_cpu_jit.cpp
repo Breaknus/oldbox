@@ -3144,6 +3144,42 @@ TEST(cpu_jit_unsupported_host_uses_interpreter) {
 #endif
 
 #if defined(OLDBOX_NATIVE_JIT)
+TEST(cpu_jit_x87_single_trig_fallback) {
+    for (u8 modrm : {0xfe, 0xff}) {
+        CpuHarness native, interp;
+        interp.cpu.set_jit_enabled(false);
+        for (auto* h : {&native, &interp}) {
+            h->bus.write64(0x3000, 0x8000000000000000ull);
+            h->bus.write16(0x3008, 0x403e); // 2^63
+            h->bus.write64(0x3010, 0xffffffffffffffffull);
+            h->bus.write16(0x3018, 0x403d); // 2^63 - 0.5
+            for (u32 addr : {0x3000u, 0x3010u}) {
+                h->bytes({0xdb, 0x2d}); h->emit32(addr); // interpreted FLD m80real
+                h->bytes({0xd9, 0xe0, 0x90, 0xd9, modrm}); // native FCHS; NOP; fallback FSIN/FCOS
+                h->bytes({0xdf, 0xe0, 0xdd, 0xd8}); // FNSTSW AX; FSTP ST0
+            }
+        }
+        for (bool outside : {true, false}) {
+            for (auto* h : {&native, &interp}) h->cpu.step();
+            CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+            check_native_steps(native, interp, 2); // FCHS and NOP, exact operand intact
+            CHECK_EQ(native.state().fpu[7].ext80_sign_exp, outside ? 0xc03eu : 0xc03du);
+            CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+            CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+            for (auto* h : {&native, &interp}) {
+                h->cpu.step(); // FSIN/FCOS must execute in the interpreter
+                h->cpu.step(); // FNSTSW AX
+                CHECK_EQ(h->r16(0), outside ? 0x3c00u : 0x3800u);
+                CHECK_EQ(h->state().fpu[7].ext80_valid, outside ? 1u : 0u);
+                h->cpu.step(); // FSTP ST0
+            }
+            check_cpu(native, interp);
+        }
+        CHECK_EQ(native.cpu.jit_stats().x87, 2u);
+        CHECK_EQ(interp.cpu.jit_stats().x87, 0u);
+    }
+}
+
 TEST(cpu_jit_x87_exact_i64_mixed_execution) {
     constexpr u64 value = 0x6b926b926b926b92ull;
     CpuHarness native, interp;
@@ -3169,6 +3205,47 @@ TEST(cpu_jit_x87_exact_i64_mixed_execution) {
         CHECK_EQ(h->bus.read64(0x3010), value);
         CHECK_EQ(h->bus.read64(0x3020), 0u);
         CHECK_EQ(h->state().fpu_tag, 0xffffu);
+    }
+    check_cpu(native, interp);
+}
+
+TEST(cpu_jit_x87_fxam_mixed_execution) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        h->bus.write64(0x3000, 0xffffffffffffffffull);
+        h->bus.write16(0x3008, 0x7ffe); // finite m80real beyond the double range
+        h->bus.write64(0x3010, 0x0000000000000001ull); // smallest subnormal double
+        h->bus.write64(0x3020, std::bit_cast<u64>(1.0));
+        h->bytes({0xdb, 0x2d}); h->emit32(0x3000); // interpreted FLD m80real
+        h->bytes({0xd9, 0xe0, 0xd9, 0xc0}); // native FCHS; FLD ST0
+        h->bytes({0xd9, 0xe5, 0xdf, 0xe0}); // interpreted FXAM; FNSTSW AX
+        h->bytes({0xdd, 0x05}); h->emit32(0x3010); // native FLD m64real
+        h->bytes({0xdc, 0x0d}); h->emit32(0x3020); // native FMUL m64real
+        h->bytes({0xd9, 0xe5, 0xdf, 0xe0}); // interpreted FXAM; FNSTSW AX
+        h->halt();
+        h->cpu.step();
+    }
+    CHECK(!native.cpu.try_jit_block(64)); // first visit
+    check_native_steps(native, interp, 2);
+    CHECK_EQ(native.cpu.jit_stats().x87, 2u);
+    CHECK_EQ(native.eip(), 0x100au);
+    CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+    for (auto* h : {&native, &interp}) {
+        h->run(2);
+        CHECK_EQ(h->r16(0), 0x3600u); // negative normal, TOP=6
+        CHECK_EQ(h->state().fpu[6].ext80_sign_exp, 0xfffeu);
+    }
+    check_cpu(native, interp);
+
+    CHECK(!native.cpu.try_jit_block(native.state().cycles + 64)); // first visit
+    check_native_steps(native, interp, 2);
+    CHECK_EQ(native.cpu.jit_stats().x87, 4u);
+    CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+    for (auto* h : {&native, &interp}) {
+        h->run(2);
+        CHECK_EQ(h->r16(0), 0x2c00u); // positive normal, TOP=5
+        CHECK_EQ(h->state().fpu[5].ext80_valid, 0u);
     }
     check_cpu(native, interp);
 }

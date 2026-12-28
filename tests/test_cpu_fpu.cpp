@@ -1,6 +1,8 @@
 #include "tests/cpu_harness.hpp"
 #include <bit>
 #include <cmath>
+#include <cstring>
+#include <limits>
 
 using namespace oldbox;
 using namespace oldbox::test;
@@ -168,6 +170,97 @@ TEST(fpu_ftst_status_relations) {
         h.halt(); h.run(5);
         CHECK_EQ(h.r16(0) & 0x4500u, c.cc);
         CHECK_EQ((h.r16(0) >> 11) & 7u, 7u);
+    }
+}
+
+TEST(fpu_fxam_exact_extended_classes) {
+    // C3/C2/C0 are the class; C1 is the sign. The cached host value can
+    // overflow to infinity, underflow to zero, or lose the sign of a NaN.
+    struct Case { const char* name; u64 mantissa; u16 exponent; u16 cc; bool empty = false; };
+    constexpr Case cases[] = {
+        {"normal",          0x8000000000000000ull, 0x3fff, 0x0400},
+        {"tiny normal",     0x8000000000000001ull, 0x0001, 0x0400},
+        {"large normal",    0xffffffffffffffffull, 0x7ffe, 0x0400},
+        {"denormal",        0x0000000000000001ull, 0x0000, 0x4400},
+        {"pseudo-denormal", 0x8000000000000001ull, 0x0000, 0x0400},
+        {"quiet NaN",       0xc000000000000001ull, 0x7fff, 0x0100},
+        {"signaling NaN",   0x8000000000000001ull, 0x7fff, 0x0100},
+        {"infinity",        0x8000000000000000ull, 0x7fff, 0x0500},
+        {"zero",            0x0000000000000000ull, 0x0000, 0x4000},
+        {"unnormal",        0x4000000000000000ull, 0x3fff, 0x0000},
+        {"pseudo-zero",     0x0000000000000000ull, 0x3fff, 0x0000},
+        {"pseudo-infinity", 0x0000000000000000ull, 0x7fff, 0x0000},
+        {"pseudo-NaN",      0x4000000000000001ull, 0x7fff, 0x0000},
+        {"empty",           0xc000000000000001ull, 0x7fff, 0x4100, true},
+    };
+    for (const auto& c : cases) for (u16 sign : {0, 0x8000}) {
+        CpuHarness h;
+        h.cpu.set_jit_enabled(false);
+        h.bus.write64(0x3000, c.mantissa);
+        h.bus.write16(0x3008, c.exponent | sign);
+        h.bytes({0xd9, 0xe8}); // FLD1, sentinel below ST(0)
+        h.bytes({0xdb, 0x2d}); h.emit32(0x3000); // FLD m80real
+        if (c.empty) h.bytes({0xdd, 0xc0}); // FFREE ST(0), leaving the bits intact
+        h.bytes({0xd9, 0xe5, 0xd9, 0xe5, 0xdf, 0xe0}); // FXAM twice; FNSTSW AX
+        h.run(c.empty ? 3 : 2);
+
+        auto& s = h.state();
+        const u16 expected = c.cc | (sign ? 0x0200 : 0);
+        s.fpu_status = (expected ^ 0x4700u) | 0x8025u; // invert all four C bits; retain exception flags
+        s.eflags = 0x08d7u;
+        const u16 status = expected | 0x8025u;
+        // Preserve a nonempty special tag too, if one was supplied by the guest.
+        if (!c.empty) s.fpu_tag |= u16(2u << (s.fpu_top * 2));
+        const u16 tag = s.fpu_tag;
+        const FpuReg reg = s.fpu[6];
+        constexpr size_t value_bytes = std::numeric_limits<long double>::digits == 64
+                                       ? 10 : sizeof(long double);
+        for (int i = 0; i < 2; ++i) {
+            h.cpu.step();
+            if (s.fpu_status != status) {
+                oldbox::test::fail(__FILE__, __LINE__, std::format("FXAM {} sign {:#06x}: status {:#06x}, expected {:#06x}",
+                    c.name, sign, s.fpu_status, status));
+            }
+            CHECK_EQ(s.fpu_top, 6);
+            CHECK_EQ(s.fpu_tag, tag);
+            CHECK_EQ(s.eflags, 0x08d7u);
+            CHECK_EQ(s.fpu_control, 0x037fu);
+            CHECK(!s.fpu_invalid);
+            CHECK_EQ(s.fpu[6].empty, c.empty);
+            CHECK_EQ(s.fpu[6].ext80_valid, 1u);
+            CHECK_EQ(s.fpu[6].ext80_sign_exp, c.exponent | sign);
+            CHECK_EQ(s.fpu[6].ext80_significand, c.mantissa);
+            CHECK(std::memcmp(&s.fpu[6].value, &reg.value, value_bytes) == 0);
+            CHECK(!s.fpu[7].empty);
+            CHECK_EQ(s.fpu[7].value, 1.0L);
+        }
+        h.cpu.step();
+        CHECK_EQ(h.r16(0), status | (6u << 11));
+    }
+}
+
+TEST(fpu_fxam_host_values) {
+    struct Case { long double value; u16 cc; };
+    const Case cases[] = {
+        {1.0L, 0x0400}, {0.0L, 0x4000},
+        {std::numeric_limits<long double>::infinity(), 0x0500},
+        {std::numeric_limits<long double>::quiet_NaN(), 0x0100},
+        // A subnormal double is well within the x87 normal exponent range.
+        {std::numeric_limits<double>::denorm_min(), 0x0400},
+        {std::numeric_limits<long double>::denorm_min(),
+            std::numeric_limits<long double>::min_exponent == -16381 ? u16(0x4400) : u16(0x0400)},
+    };
+    for (const auto& c : cases) for (bool negative : {false, true}) for (bool empty : {false, true}) {
+        CpuHarness h;
+        h.state().fpu[0] = {std::copysign(c.value, negative ? -1.0L : 1.0L), empty};
+        h.state().fpu_tag = empty ? 0xffff : 0xfffc;
+        const u16 expected = (empty ? 0x4100 : c.cc) | (negative ? 0x0200 : 0);
+        h.state().fpu_status = expected ^ 0x4700;
+        h.bytes({0xd9, 0xe5, 0xdf, 0xe0}); // FXAM; FNSTSW AX
+        h.run(2);
+        CHECK_EQ(h.r16(0), expected);
+        CHECK_EQ(h.state().fpu[0].empty, empty);
+        CHECK_EQ(h.state().fpu[0].ext80_valid, 0u);
     }
 }
 
@@ -525,6 +618,113 @@ TEST(fpu_fsincos_fptan_and_fxtract) {
     x.emit(0xf4); x.run(8);
     CHECK(std::fabs(read_double(x, 0x3010) - 1.0) < 1e-12);
     CHECK(std::fabs(read_double(x, 0x3018) - 3.0) < 1e-12);
+}
+
+static void check_single_trig_range(u8 modrm) {
+    struct Operand {
+        u64 bits;
+        u16 exponent;
+        bool extended;
+        bool outside;
+    };
+    const Operand operands[] = {
+        {0x8000000000000000ull, 0x403e, true, true},  // 2^63
+        {0x8000000000000001ull, 0x403e, true, true},  // 2^63 + 1
+        {0xffffffffffffffffull, 0x403d, true, false}, // 2^63 - 0.5
+        {0, 0, true, false},                         // extended zero
+        {0x43e0000000000000ull, 0, false, true},      // binary64 2^63
+        {0x43e0000000000001ull, 0, false, true},      // above 2^63
+        {0x43dfffffffffffffull, 0, false, false},     // immediately below 2^63
+        {std::bit_cast<u64>(1.570796012878418), 0, false, false},
+        {0, 0, false, false},                        // binary64 zero
+    };
+    constexpr u64 neighbor_mantissa = 0xabcdef0123456789ull;
+    for (bool negative : {false, true}) {
+        for (const auto& operand : operands) {
+            CpuHarness h;
+            h.cpu.set_jit_enabled(false);
+            const u16 status = u16(0x4300u | (negative ? 0x0005u : 0u));
+            h.state().fpu_status = status;
+            h.state().fpu_invalid = negative;
+            h.state().fpu_control = 0x077f;
+            h.bus.write64(0x3000, neighbor_mantissa);
+            h.bus.write16(0x3008, 0x4001);
+            h.bytes({0xdb, 0x2d}); h.emit32(0x3000); // FLD m80real, preserved ST(1)
+            h.run(1);
+
+            if (!operand.outside) {
+                // C2 must be cleared even after a previous range rejection.
+                h.bus.write64(0x3010, 0x8000000000000000ull);
+                h.bus.write16(0x3018, 0x403e);
+                h.bytes({0xdb, 0x2d}); h.emit32(0x3010);
+                h.bytes({0xd9, modrm, 0xdd, 0xd8}); // FSIN/FCOS; FSTP ST0
+                h.run(3);
+                CHECK_EQ(h.state().fpu_status, u16(status | 0x0400));
+            }
+
+            const u64 bits = operand.bits | (!operand.extended && negative ? (u64(1) << 63) : 0);
+            const u16 se = u16(operand.exponent | (negative ? 0x8000 : 0));
+            h.bus.write64(0x3020, bits);
+            h.bus.write16(0x3028, se);
+            h.bytes({u8(operand.extended ? 0xdb : 0xdd), u8(operand.extended ? 0x2d : 0x05)});
+            h.emit32(0x3020); // FLD m80real or m64real
+            h.run(1);
+            const auto source = h.state().fpu[6];
+            h.bytes({0xd9, modrm, 0xdf, 0xe0}); // FSIN/FCOS; FNSTSW AX
+            h.run(2);
+
+            const u16 expected_status = u16(status | (operand.outside ? 0x0400 : 0));
+            CHECK_EQ(h.state().fpu_status, expected_status);
+            CHECK_EQ(h.r16(0), u16(expected_status | 0x3000));
+            CHECK_EQ(h.state().fpu_top, 6u);
+            CHECK_EQ(h.state().fpu_tag, 0x0fffu);
+            CHECK_EQ(h.state().fpu_control, 0x077fu);
+            CHECK_EQ(h.state().fpu_invalid, negative);
+            const auto& neighbor = h.state().fpu[7];
+            CHECK(!neighbor.empty);
+            CHECK_EQ(neighbor.ext80_valid, 1u);
+            CHECK_EQ(neighbor.ext80_sign_exp, 0x4001u);
+            CHECK_EQ(neighbor.ext80_significand, neighbor_mantissa);
+            const auto& result = h.state().fpu[6];
+            CHECK(!result.empty);
+            if (operand.outside) {
+                CHECK_EQ(result.value, source.value);
+                CHECK_EQ(result.ext80_valid, source.ext80_valid);
+                if (operand.extended) {
+                    h.bytes({0xdb, 0x3d}); h.emit32(0x3030); // FSTP m80real
+                    h.run(1);
+                    CHECK_EQ(h.bus.read64(0x3030), bits);
+                    CHECK_EQ(h.bus.read16(0x3038), se);
+                } else {
+                    h.bytes({0xdd, 0x1d}); h.emit32(0x3030); // FSTP m64real
+                    h.run(1);
+                    CHECK_EQ(h.bus.read64(0x3030), bits);
+                }
+            } else {
+                CHECK_EQ(result.ext80_valid, 0u);
+                CHECK(std::fabs(result.value) <= 1.0L);
+                // Near 2^63, range acceptance is exact but arithmetic may
+                // use a rounded host operand. Check small arguments separately.
+                if (std::fabs(source.value) < 2.0L) {
+                    const double x = double(source.value);
+                    const double expected = modrm == 0xfe ? std::sin(x) : std::cos(x);
+                    CHECK(std::fabs(result.value - expected) < 1e-12L);
+                    if (x == 0.0) {
+                        CHECK_EQ(result.value, modrm == 0xfe ? 0.0L : 1.0L);
+                        CHECK_EQ(std::signbit(result.value), modrm == 0xfe && negative);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(fpu_fsin_range_status) {
+    check_single_trig_range(0xfe);
+}
+
+TEST(fpu_fcos_range_status) {
+    check_single_trig_range(0xff);
 }
 
 TEST(fpu_fcmovnb_uses_eflags_cf) {
