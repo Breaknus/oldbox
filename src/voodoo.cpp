@@ -1829,7 +1829,7 @@ Voodoo::Texel Voodoo::RasterContext::sample_level(const TextureSampler& sampler,
             const u32 bgra = bilinear_bgra(load_bgra_taps(taps), fu, fv);
             return {u8(bgra >> 16), u8(bgra >> 8), u8(bgra), 255};
         }
-        if (sampler.format == 10 || sampler.format == 12) {
+        if (sampler.format >= 10 && sampler.format <= 12) {
             const auto taps = gather([&](std::size_t address) {
                 // The mask preserves the even 16-bit texel address, including
                 // the last texel in RAM. Both SIMD paths are little-endian.
@@ -1838,7 +1838,9 @@ Voodoo::Texel Voodoo::RasterContext::sample_level(const TextureSampler& sampler,
                 return value;
             });
             const bool opaque = sampler.format == 10;
-            const auto channels = opaque ? expand_rgb565_taps(taps) : expand_argb4444_taps(taps);
+            const auto channels = opaque ? expand_rgb565_taps(taps)
+                                : sampler.format == 11 ? expand_argb1555_taps(taps)
+                                                       : expand_argb4444_taps(taps);
             const u32 bgra = bilinear_bgra(channels, fu, fv);
             return {u8(bgra >> 16), u8(bgra >> 8), u8(bgra), opaque ? u8(255) : u8(bgra >> 24)};
         }
