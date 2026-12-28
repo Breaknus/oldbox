@@ -615,7 +615,8 @@ TEST(cpu_jit_cs16_compare_read_only_page_and_fault) {
     check_cpu(native, interp);
 }
 
-TEST(cpu_jit_cs16_compare_budget_observation_and_mmio_retry) {
+namespace {
+void check_compare_budget_observation_and_mmio_retry(bool cs16) {
     struct Device : MemoryDevice {
         unsigned reads = 0, writes = 0;
         u8 read8(u32) override { ++reads; return 0x80; }
@@ -624,14 +625,21 @@ TEST(cpu_jit_cs16_compare_budget_observation_and_mmio_retry) {
     CpuHarness native, interp;
     interp.cpu.set_jit_enabled(false);
     for (auto* h : {&native, &interp}) {
-        h->state().seg[1].flags = 0;
         h->state().seg[3].base = 0x110000;
         h->set_r(6, 0x6000);
         h->mem().write8(0x16000, 0x80);
         h->cpu.drive_a20m(true);
-        h->bytes({0x81, 0xf8, 0, 0, // cmp ax,0
-                  0xf6, 0x04, 0x80, // test byte [si],80h
-                  0xf4});
+        if (cs16) {
+            h->state().seg[1].flags = 0;
+            h->bytes({0x81, 0xf8, 0, 0, // cmp ax,0
+                      0xf6, 0x04, 0x80, // test byte [si],80h
+                      0xf4});
+        } else {
+            h->set_r8(4, 0x80);
+            h->bytes({0x3c, 0,    // cmp al,0
+                      0x84, 0x26, // test [esi],ah
+                      0xf4});
+        }
     }
     CHECK(!native.cpu.try_jit_block(64));
     CHECK(!native.cpu.try_jit_block(3));
@@ -647,7 +655,7 @@ TEST(cpu_jit_cs16_compare_budget_observation_and_mmio_retry) {
         h->bus.map_mmio(0x16000, 1, &devices[index++], "byte test");
     }
     check_native_steps(native, interp, 1);
-    CHECK_EQ(native.eip(), 0x1004u);
+    CHECK_EQ(native.eip(), cs16 ? 0x1004u : 0x1002u);
     CHECK(native.flag(ZF));
     CHECK_EQ(devices[0].reads, 0u);
     native.cpu.step();
@@ -656,6 +664,15 @@ TEST(cpu_jit_cs16_compare_budget_observation_and_mmio_retry) {
     CHECK(native.flag(SF));
     CHECK_EQ(devices[0].reads, 1u);
     CHECK_EQ(devices[0].writes, 0u);
+}
+}
+
+TEST(cpu_jit_cs16_compare_budget_observation_and_mmio_retry) {
+    check_compare_budget_observation_and_mmio_retry(true);
+}
+
+TEST(cpu_jit_cs32_byte_budget_observation_and_mmio_retry) {
+    check_compare_budget_observation_and_mmio_retry(false);
 }
 
 TEST(cpu_jit_cs16_compare_encoding_and_fetch_guards) {
@@ -681,6 +698,12 @@ TEST(cpu_jit_cs16_compare_encoding_and_fetch_guards) {
     fallback({0x83, 0x34, 1});    // XOR
     fallback({0x85, 0x04});       // TEST with memory and register
     fallback({0xf7, 0xc0, 1, 0, 0, 0}, false); // CS32
+    for (u8 op : {0x84, 0x38, 0x3a, 0x3c, 0x80}) {
+        fallback({op, 0xfc, 1}); // byte forms remain interpreted in CS16
+        for (u8 prefix : {0x66, 0x67, 0x26, 0xf3, 0xf0}) fallback({prefix, op, 0xfc, 1}, false);
+    }
+    for (u8 group = 0; group < 7; ++group) fallback({0x80, u8(0xc0 | (group << 3)), 1}, false);
+    for (u8 op : {0x00, 0x02, 0x28, 0x2a, 0x82, 0xf6}) fallback({op, 0xc0, 1}, false);
     for (u8 prefix : {0x66, 0x67, 0x26, 0xf3}) fallback({prefix, 0x83, 0x3c, 1});
     const u32 lock_ip = ip + 2;
     fallback({0xf0, 0x83, 0x3c, 1});
@@ -1652,6 +1675,136 @@ TEST(cpu_jit_register_arguments_and_address_wrap) {
     CHECK_EQ(native.mem().read32(0x7ffc), 0x7fffffffu);
     CHECK_EQ(native.r(4), 0x8000u);
     CHECK(native.eflags() & ZF);
+}
+
+TEST(cpu_jit_cs32_byte_register_flags_and_branches) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    u32 ip = 0x10100;
+    for (u8 op : {0x84, 0x38, 0x3a, 0x3c, 0x80}) {
+        for (u8 jcc = 0x70; jcc <= 0x7f; ++jcc, ip += 32) {
+            const u8 rm = op == 0x3c ? 0 : jcc & 7;
+            const u8 reg = rm ^ 4; // AL/AH, CL/CH, DL/DH, BL/BH in both orders
+            for (auto* h : {&native, &interp}) {
+                h->set_eip(ip);
+                if (op == 0x3c) h->bytes({op, 1}); // cmp al,1
+                else if (op == 0x80) h->bytes({op, u8(0xf8 | rm), 1}); // cmp r8,1
+                else h->bytes({op, u8(0xc0 | (reg << 3) | rm)});
+                h->bytes({jcc, 7});
+            }
+            CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+            bool taken = false, sequential = false;
+            const u8 mask = op == 0x84 ? 0x81 : 1;
+            for (u8 value : {0, 1, 2, 0x10, 0x7f, 0x80, 0x81, 0xff}) {
+                for (auto* h : {&native, &interp}) {
+                    h->state().eip = ip;
+                    h->state().eflags = 0x8d7;
+                    h->set_r(rm & 3, 0xdeadbeef);
+                    h->set_r8(rm, value);
+                    h->set_r8(reg, mask);
+                }
+                check_native_steps(native, interp, 2);
+                CHECK_EQ(native.r8(rm), value);
+                CHECK_EQ(native.r8(reg), mask);
+                const u32 lhs = op == 0x3a ? mask : value;
+                const u32 rhs = op == 0x3a ? value : mask;
+                check_flags(native, op == 0x84 ? ref_logic(lhs & rhs, 1)
+                                               : ref_sub(lhs, rhs, lhs - rhs, 1), __LINE__);
+                taken |= native.eip() == native.code + 7;
+                sequential |= native.eip() == native.code;
+            }
+            if (op == 0x3c) CHECK(taken && sequential);
+        }
+    }
+}
+
+TEST(cpu_jit_cs32_byte_memory_addressing_and_cached_operands) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    u32 ip = 0x1000;
+    auto compare = [&](std::initializer_list<u8> bytes, u32 addr) {
+        for (auto* h : {&native, &interp}) {
+            h->state().seg[2].base = 0x20000;
+            h->state().seg[3].base = 0x30000;
+            h->set_r(0, 0xaaaa8101);
+            h->set_r(1, 4);
+            h->set_r(4, 0x2020);
+            h->set_r(5, 0x1030);
+            h->set_eip(ip);
+            h->nop();
+            h->bytes(bytes);
+            h->halt();
+        }
+        CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+        for (u32 value : {0u, 1u, 0x7fu, 0x80u, 0x81u, 0xffu}) {
+            const u32 data = 0xa55a000f | (value << 8);
+            for (auto* h : {&native, &interp}) {
+                h->state().eip = ip;
+                h->state().eflags = 0x8d7;
+                h->mem().write32(addr - 1, data);
+            }
+            check_native_steps(native, interp, 2);
+            CHECK_EQ(native.eip(), native.code - 1);
+            CHECK_EQ(native.mem().read32(addr - 1), data);
+        }
+        ip += 32;
+    };
+    compare({0x84, 0x64, 0x8d, 0xef}, 0x2102f); // test [ebp+ecx*4-17],ah
+    compare({0x38, 0x44, 0x24, 0xdf}, 0x21fff); // cmp [esp-33],al
+    compare({0x3a, 0x24, 0x6d, 1, 0x20, 1, 0}, 0x44061); // cmp ah,[ebp*2+12001h] (DS)
+    compare({0x80, 0x3c, 0xcd, 0xef, 0, 1, 0, 0x81}, 0x4010f); // cmp byte [ecx*8+100efh],81h
+
+    for (auto* h : {&native, &interp}) {
+        h->state().eip = ip - 32;
+        h->mem().write8(h->code - 2, 0xff); // change only imm8 in the cached block
+    }
+    CHECK(!native.cpu.try_jit_block(native.state().cycles + 64));
+    check_native_steps(native, interp, 2);
+    CHECK(native.flag(ZF));
+}
+
+TEST(cpu_jit_cs32_byte_read_only_page_and_fault) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        h->state().seg[3].access = 0x90;
+        h->state().seg[3].limit = 0x6fff;
+        h->state().cr0 |= 0x80010000u;
+        h->state().cr3 = 0x8000;
+        h->mem().write32(0x8000, 0x9003);
+        h->mem().write32(0x9000, 0x0003);
+        h->mem().write32(0x9004, 0x1003);
+        h->mem().write32(0x9010, 0x4003);
+        h->mem().write32(0x9018, 0x3ff001); // read-only, last page of RAM
+        h->mem().write8(0x3fffff, 0x80);
+        install_gate(*h, 13);
+        h->set_r(6, 0x6fff);
+        h->bytes({0x3c, 0,             // cmp al,0
+                  0x80, 0x3e, 1,       // cmp byte [esi],1
+                  0x84, 0x46, 1,       // test [esi+1],al
+                  0xf4});
+        CHECK_EQ(h->physical(0x1000), 0x1000u);
+    }
+    CHECK(!native.cpu.try_jit_block(64));
+    check_native_steps(native, interp, 1); // cold data TLB
+    CHECK_EQ(native.eip(), 0x1002u);
+    CHECK(native.flag(ZF));
+    for (auto* h : {&native, &interp}) {
+        CHECK_EQ(h->mem().read32(0x9018) & 0x60, 0u);
+        h->cpu.step(); // read the last valid byte and populate the TLB
+        h->state().eip = 0x1000;
+    }
+    check_native_steps(native, interp, 2);
+    CHECK_EQ(native.eip(), 0x1005u);
+    check_flags(native, ref_sub(0x80, 1, 0x7f, 1), __LINE__);
+    for (auto* h : {&native, &interp}) {
+        h->cpu.step();
+        CHECK_EQ(h->cpu.last_exception_vector(), 13);
+        CHECK_EQ(h->mem().read32(h->r(4) + 4), 0x1005u);
+        CHECK_EQ(h->mem().read32(0x9018) & 0x60, 0x20u);
+        CHECK_EQ(h->mem().read8(0x3fffff), 0x80u);
+    }
+    check_cpu(native, interp);
 }
 
 TEST(cpu_jit_memory_incdec_width_flags_and_branch) {
