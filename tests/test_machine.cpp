@@ -1,9 +1,11 @@
 #include "tests/test.hpp"
 #include "console.hpp"
+#include "hdd_format.hpp"
 #include "machine.hpp"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <format>
 #include <iterator>
 #include <string>
 
@@ -205,6 +207,132 @@ TEST(freedos_boots_to_command_prompt_with_reference_bios) {
         oldbox::test::fail(__FILE__, __LINE__, "FreeDOS did not reach the A:\\> prompt\n" + text);
     }
     CHECK(text.find("FreeDOS kernel") != std::string::npos);
+}
+
+namespace {
+
+// Types into the guest through the emulated keyboard controller.  Covers
+// what the boot-path tests need: letters, digits, space, colon and Enter.
+void type_into_machine(Machine& machine, const char* text) {
+    for (const char* p = text; *p; ++p) {
+        const char c = *p;
+        int sdl = -1;
+        bool shift = false;
+        if (c >= 'a' && c <= 'z') sdl = 4 + (c - 'a');
+        else if (c >= '0' && c <= '9') sdl = 30 + (c - '0');
+        else if (c == ' ') sdl = 44;
+        else if (c == '\r') sdl = 40;
+        else if (c == ':') { sdl = 51; shift = true; }
+        else if (c == '.') sdl = 55;
+        if (sdl < 0) continue;
+        if (shift) machine.key_event(225, true);
+        machine.key_event(sdl, true);
+        machine.run_slice(0.03);
+        machine.key_event(sdl, false);
+        machine.run_slice(0.03);
+        if (shift) machine.key_event(225, false);
+        machine.run_slice(0.02);
+    }
+}
+
+std::string make_formatted_hdd(const char* tag) {
+    std::string error;
+    static int counter = 0;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              std::format("oldbox_fmt_{}_{}_{}.img", tag, stamp, ++counter))
+                                 .string();
+    if (!create_formatted_hdd(path, 64ull << 20, error)) {
+        oldbox::test::fail(__FILE__, __LINE__, "create_formatted_hdd failed: " + error);
+        return {};
+    }
+    return path;
+}
+
+void drop_file(const std::string& path) {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+} // namespace
+
+// End-to-end formatter test: a freshly created launcher image already
+// carries the on-disk state a guest FDISK + FORMAT C: pass leaves behind,
+// so FreeDOS mounts C: as an empty FAT volume straight away.
+TEST(formatted_hdd_mounts_as_empty_fat32_in_freedos) {
+    const std::string bios = find_asset("assets/bios/EP-ZXA.bin");
+    const std::string floppy = find_asset("assets/floppy/freedos1440.img");
+    const std::string vga = find_asset("assets/vga/S3Trio64_1_14-04.bin");
+    if (bios.empty() || floppy.empty() || vga.empty()) {
+        std::printf("[ SKIP ] formatted HDD integration: firmware/floppy assets missing\n");
+        return;
+    }
+    const std::string hdd = make_formatted_hdd("freedos");
+    if (hdd.empty()) return;
+
+    SystemConfig cfg;
+    cfg.firmware.bios_path = bios;
+    cfg.firmware.vga_bios_path = vga;
+    cfg.storage.floppy_path = floppy;
+    cfg.storage.hdd_path = hdd;
+    cfg.headless = true;
+    cfg.no_sdl_audio = true;
+    cfg.audio.enabled = false;
+    cfg.video.voodoo_enabled = false;
+
+    Machine machine(cfg);
+    // Full Award POST, IDE detect with the new disk and floppy boot, as in
+    // the reference FreeDOS test above.
+    machine.run_slice(40.0);
+    if (screen_text(machine).find("A:\\>") == std::string::npos) {
+        drop_file(hdd);
+        std::printf("[ SKIP ] formatted HDD integration: no A:\\> prompt (installer floppy)\n");
+        return;
+    }
+
+    type_into_machine(machine, "c:\r"); // switch to the new drive
+    machine.run_slice(3.0);
+    type_into_machine(machine, "dir\r");
+    machine.run_slice(6.0);
+    const std::string text = screen_text(machine);
+    drop_file(hdd);
+    // FreeCOM reads our boot sector (label + serial) and lists an empty
+    // root: the disk is formatted, not blank.
+    if (text.find("Volume in drive C has no label") == std::string::npos ||
+        text.find("File not found") == std::string::npos) {
+        oldbox::test::fail(__FILE__, __LINE__, "FreeDOS did not see the formatted C:\n" + text);
+    }
+}
+
+// The boot code written by the formatter is real machine code: with no
+// other boot device the Award INT 19h loads our MBR, the MBR loads the
+// volume boot sector by CHS and both stubs report that the disk has no OS.
+TEST(formatted_hdd_boots_to_not_bootable_message) {
+    const std::string bios = find_asset("assets/bios/EP-ZXA.bin");
+    const std::string vga = find_asset("assets/vga/S3Trio64_1_14-04.bin");
+    if (bios.empty() || vga.empty()) {
+        std::printf("[ SKIP ] formatted HDD boot integration: firmware assets missing\n");
+        return;
+    }
+    const std::string hdd = make_formatted_hdd("boot");
+    if (hdd.empty()) return;
+
+    SystemConfig cfg;
+    cfg.firmware.bios_path = bios;
+    cfg.firmware.vga_bios_path = vga;
+    cfg.storage.hdd_path = hdd;
+    cfg.headless = true;
+    cfg.no_sdl_audio = true;
+    cfg.audio.enabled = false;
+    cfg.video.voodoo_enabled = false;
+
+    Machine machine(cfg);
+    machine.run_slice(42.0);
+    const std::string text = screen_text(machine);
+    drop_file(hdd);
+    if (text.find("no operating system") == std::string::npos) {
+        oldbox::test::fail(__FILE__, __LINE__, "formatter stubs did not report a non-bootable disk\n" + text);
+    }
 }
 
 TEST(machine_hard_reset_preserves_dram_and_cmos) {
