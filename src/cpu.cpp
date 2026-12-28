@@ -611,7 +611,44 @@ ModRm Cpu::decode_modrm(int operand_size, bool check_limit) {
     return decode_modrm_raw(operand_size, check_limit);
 }
 
+// Only accept accesses that need no page walk, dirty-bit update, debug
+// notification or device cycle. On a miss the original path owns all effects,
+// including the priority and error code of any fault.
+#if __has_cpp_attribute(clang::always_inline)
+[[clang::always_inline]]
+#endif
+u8* Cpu::lookup_operand_ram(u32 offset, u32 size, SegReg seg, bool write) const noexcept {
+    if (!in_protected_mode() || (size != 1 && size != 2 && size != 4) ||
+        (state_.dr[7] & 0xffu) || ((state_.cr0 & 0x40000u) && (state_.eflags & AC)))
+        [[unlikely]] return nullptr;
+
+    const auto& sg = state_.seg[unsigned(seg)];
+    if (!sg.valid || (sg.access & 0x18u) != 0x10u || (write && !(sg.access & 2u)) ||
+        segment_limit_fault(sg, offset, size)) [[unlikely]] return nullptr;
+
+    const u32 linear = sg.base + offset;
+    if ((linear & 0xfffu) > 0x1000u - size) [[unlikely]] return nullptr;
+    u32 phys = linear;
+    if (state_.cr0 & 0x80000000u) {
+        const u32 tag = linear >> 12;
+        const u32 slot = tag & 0x3ffu;
+        const u32 flags = tlb_flags_[slot];
+        const bool user = cpl() == 3;
+        if (!flags || tlb_tag_[slot] != tag || (user && !(flags & 4u))) [[unlikely]] return nullptr;
+        if (write && !(flags & 16u)) [[unlikely]] return nullptr;
+        if (write && !(flags & 2u) && (user || (state_.cr0 & 0x10000u))) [[unlikely]] return nullptr;
+        phys = tlb_phys_[slot] | (linear & 0xfffu);
+    }
+    if (write && bus_.write_slow_required()) [[unlikely]] return nullptr;
+    return bus_.plain_ram_span(phys & bus_.a20_mask_, size);
+}
+
 u32 Cpu::read_mem(u32 offset, int size, SegReg seg) {
+    if (const auto* ram = lookup_operand_ram(offset, u32(size), seg, false)) [[likely]] {
+        if (size == 1) return *ram;
+        if (size == 2) return le16(ram);
+        return le32(ram);
+    }
     check_segment(seg, offset, u32(size), false);
     const u32 lin = state_.seg[unsigned(seg)].base + offset;
     if (size > 1 && (state_.cr0 & 0x40000u) && (state_.eflags & AC) && cpl() == 3 &&
@@ -623,6 +660,12 @@ u32 Cpu::read_mem(u32 offset, int size, SegReg seg) {
     return read_linear32(lin);
 }
 void Cpu::write_mem(u32 offset, u32 v, int size, SegReg seg) {
+    if (auto* ram = lookup_operand_ram(offset, u32(size), seg, true)) [[likely]] {
+        if (size == 1) *ram = u8(v);
+        else if (size == 2) put_le16(ram, u16(v));
+        else put_le32(ram, v);
+        return;
+    }
     check_segment(seg, offset, u32(size), true);
     const u32 lin = state_.seg[unsigned(seg)].base + offset;
     if (size > 1 && (state_.cr0 & 0x40000u) && (state_.eflags & AC) && cpl() == 3 &&
