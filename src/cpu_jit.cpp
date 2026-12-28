@@ -212,18 +212,13 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
         const bool memory = code[1] < 0xc0;
         const u8 group = (code[1] >> 3) & 7;
         const bool move = memory && ((op >= 0x88 && op <= 0x8b) || op == 0x8d);
-        const bool push = memory && op == 0xff && group == 6;
         const bool cmp = memory && (op == 0x39 || op == 0x3b);
         const bool cmp_imm = (op == 0x81 || op == 0x83) && group == 7;
         const bool test_imm = (op == 0xf6 || op == 0xf7) && group == 0;
-        if (move || push || cmp || cmp_imm || test_imm) {
+        if (move || cmp || cmp_imm || test_imm) {
             decode_modrm16(code, d);
             ins.address16 = true;
             ins.width = (op & 1) ? 2 : 1;
-            if (push) {
-                ins.op = Op::push;
-                return ins;
-            }
             if (move) {
                 ins.op = op == 0x8d ? Op::lea : Op::copy;
                 ins.reg = d.reg;
@@ -250,7 +245,7 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
 
     using Decoded = Cpu::DecodedOp;
     // The common decoder has a full 15-byte window and assumes CS32.
-    // CS16 memory addressing is handled above.
+    // CS16 memory forms use decode_modrm16, including group 5 below.
     if (cs16) {
         if (d.mod != 3 || d.op == Decoded::lea) return ins;
         if (d.op == Decoded::mov_imm && d.size == 4) {
@@ -308,15 +303,22 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
                 ins.immediate = cs16 ? le16(code + 1) : le32(code + 1);
                 d.length = 1 + ins.width;
             }
-        } else if (cs16) break; // remaining encodings are CS32 only
-        else if (op == 0x90) ins.op = Op::nop;
-        else if (op == 0xff) {
-            Cpu::decode_ram_modrm(code, d);
-            if (d.reg == 6) {
+        } else if (op == 0xff) {
+            if (cs16) {
+                decode_modrm16(code, d);
+                ins.address16 = true;
+            } else Cpu::decode_ram_modrm(code, d);
+            if (d.mod != 3 && d.reg <= 1) {
+                ins.op = Op::incdec;
+                ins.kind = 8 + d.reg;
+                ins.write = true;
+            } else if (d.reg == 6 && (!cs16 || d.mod != 3)) {
                 ins.op = Op::push;
                 ins.reg = d.rm;
             }
-        } else if (op == 0xe8) {
+        } else if (cs16) break; // remaining encodings are CS32 only
+        else if (op == 0x90) ins.op = Op::nop;
+        else if (op == 0xe8) {
             ins.op = Op::call;
             d.length = 5;
             d.literal = le32(code + 1);
@@ -482,7 +484,8 @@ void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsign
     using enum Reg;
     const auto& d = ins.decoded;
     const bool memory = d.mod != 3;
-    if (memory && (ins.op == Op::copy || ins.op == Op::alu || ins.op == Op::x87 || ins.op == Op::push)) {
+    if (memory && (ins.op == Op::copy || ins.op == Op::alu || ins.op == Op::incdec ||
+                   ins.op == Op::x87 || ins.op == Op::push)) {
         emit_offset(a, d);
         if (ins.address16) {
             // Wrap the complete effective offset before segment and page checks.
@@ -513,15 +516,20 @@ void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsign
         a.store(arg1, state, 4 * d.reg, ins.width);
         break;
     case Op::alu: emit_alu(a, ins); break;
-    case Op::incdec:
-        a.load(arg1, state, 4 * ins.reg, ins.width);
+    case Op::incdec: {
+        // Writable plain RAM also permits the read. Use the same checked
+        // pointer for both accesses, before publishing any flag changes.
+        const auto base = memory ? ram : state;
+        const u32 offset = memory ? 0 : 4 * ins.reg;
+        a.load(arg1, base, offset, ins.width);
         a.imm(arg2, 1);
         a.alu(ins.kind == 8 ? Alu::add : Alu::sub, arg3, arg1, arg2);
-        a.store(arg3, state, 4 * ins.reg, ins.width);
+        a.store(arg3, base, offset, ins.width);
         a.load(arg0, context, offsetof(Context, cpu), 8);
         if (ins.kind == 8) a.call(ins.width == 2 ? flags<8, 2> : flags<8, 4>);
         else a.call(ins.width == 2 ? flags<9, 2> : flags<9, 4>);
         break;
+    }
     case Op::branch: {
         // Like near_ip(), truncate only the taken target. Sequential
         // execution in protected mode retains all 32 bits of EIP.
