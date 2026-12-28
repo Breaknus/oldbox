@@ -513,7 +513,10 @@ private:
     int opsize() const { return opsize32_ ? 4 : 2; }
 
     ModRm decode_modrm(int operand_size, bool check_limit = true);
-    ModRm decode_modrm_raw(int operand_size, bool check_limit = true);
+    friend struct CpuModRmProbe;
+    [[nodiscard]] const u8* lookup_modrm_ram() const;
+    template<bool FromRam>
+    ModRm decode_modrm_raw(int operand_size, bool check_limit, const u8* code);
     void resolve_modrm_segment(ModRm& m, SegReg segment, bool check_limit);
     void execute_alu_modrm(u8 opcode, int size, const ModRm& m);
     u32 modrm_offset_16(u8 rm);

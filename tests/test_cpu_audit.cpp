@@ -1145,6 +1145,271 @@ TEST(audit_pii_decode_cache_restores_flags_on_cached_write_fault) {
     CHECK_EQ(h.bus.read32(h.r(4) + 12), 2u);
 }
 
+namespace oldbox {
+struct CpuModRmProbe {
+    static const u8* lookup(Cpu& cpu, bool addr32 = true, unsigned used = 1, bool lock = false) {
+        cpu.addrsize32_ = addr32;
+        cpu.instruction_bytes_ = used;
+        cpu.lock_ = lock;
+        return cpu.lookup_modrm_ram();
+    }
+    static unsigned length(const Cpu& cpu) { return cpu.instruction_bytes_; }
+};
+}
+
+TEST(audit_modrm_ram_window_uses_address_size_and_exact_bounds) {
+    for (bool addr32 : {false, true}) {
+        CpuHarness h;
+        const unsigned width = addr32 ? 6 : 3;
+        auto& cs = h.state().seg[1];
+        cs.base = 3;
+        cs.limit = 0x10ffc; // last linear byte is 10fffh
+        h.set_eip(cs.limit + 1 - width);
+        const auto* bytes = h.bus.ram_data() + 0x11000 - width;
+        CHECK(CpuModRmProbe::lookup(h.cpu, addr32, 15 - width) == bytes);
+        CHECK_EQ(CpuModRmProbe::length(h.cpu), 15 - width);
+        CHECK_EQ(h.eip(), h.code);
+        CHECK(!CpuModRmProbe::lookup(h.cpu, addr32, 16 - width));
+        CHECK(!CpuModRmProbe::lookup(h.cpu, addr32, 2, true));
+        --cs.limit;
+        CHECK(!CpuModRmProbe::lookup(h.cpu, addr32));
+        cs.limit += 2;
+        ++h.state().eip;
+        CHECK(!CpuModRmProbe::lookup(h.cpu, addr32)); // crosses only the page
+        h.reset_real();
+        h.set_eip(0x1000);
+        CHECK(!CpuModRmProbe::lookup(h.cpu, addr32));
+        enter_v86(h);
+        CHECK(!CpuModRmProbe::lookup(h.cpu, addr32));
+    }
+}
+
+TEST(audit_modrm_ram_probe_never_walks_page_tables) {
+    CpuHarness h;
+    h.state().cr0 |= 0x80000000u;
+    h.state().cr3 = 0x10000;
+    h.state().cr2 = 0xdeadbeef;
+    h.bus.write32(0x10000, 0x11007);
+    h.bus.write32(0x11004, 0x20003); // supervisor only
+    h.bus.write8(0x20000, 0x90);
+    CHECK(!CpuModRmProbe::lookup(h.cpu));
+    CHECK_EQ(h.bus.read32(0x10000), 0x11007u);
+    CHECK_EQ(h.bus.read32(0x11004), 0x20003u);
+    h.cpu.step(); // warm the code translation
+    CHECK(CpuModRmProbe::lookup(h.cpu) == h.bus.ram_data() + 0x20001);
+    h.state().seg[1].access = 0xfa; // CPL3
+    CHECK(!CpuModRmProbe::lookup(h.cpu));
+    CHECK_EQ(h.bus.read32(0x11004), 0x20023u);
+    CHECK_EQ(h.state().cr2, 0xdeadbeefu);
+}
+
+TEST(audit_modrm_ram_sib_segments_and_pop) {
+    CpuHarness h;
+    h.state().seg[2].base = 0x10000;
+    h.state().seg[3].base = 0x20000;
+    h.set_r(1, 2);
+    h.set_r(5, 0x100);
+    h.bus.write32(0x10104, 11);
+    h.bus.write32(0x20104, 13);
+    h.bytes({0x6b, 0x44, 0x8d, 0xfc, 3}); // IMUL EAX,[EBP+ECX*4-4],3 (SS)
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 33u);
+    CHECK_EQ(h.eip(), h.code);
+    h.bytes({0x3e, 0x8b, 0x84, 0x8d, 0xfc, 0xff, 0xff, 0xff}); // DS override, disp32
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 13u);
+    CHECK_EQ(h.eip(), h.code);
+    h.bytes({0x6b, 0x04, 0x8d, 0xfc, 0, 0, 0, 5}); // no base, DS:[ECX*4+fch]
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 65u);
+    CHECK_EQ(h.eip(), h.code);
+    h.bus.write32(0x18000, 0xabcdef01);
+    h.bytes({0x8f, 0x44, 0x24, 8}); // POP [ESP+8] uses the incremented ESP
+    h.cpu.step();
+    CHECK_EQ(h.r(4), 0x8004u);
+    CHECK_EQ(h.bus.read32(0x1800c), 0xabcdef01u);
+    CHECK_EQ(h.eip(), h.code);
+}
+
+TEST(audit_modrm_ram_address16_wrap_and_full_protected_eip) {
+    CpuHarness h;
+    h.state().seg[2].base = 0x10000;
+    h.state().seg[3].base = 0x20000;
+    h.set_r(5, 0xabcdffff);
+    h.set_r(6, 5);
+    h.bus.write32(0x10002, 0x11223344);
+    h.bus.write16(0x20002, 0x5678);
+    h.bytes({0x67, 0x8b, 0x42, 0xfe}); // MOV EAX,[BP+SI-2] (SS)
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 0x11223344u);
+    CHECK_EQ(h.eip(), h.code);
+    h.state().seg[1].flags &= ~0x40u;
+    h.set_eip(0x11000);
+    h.state().seg[1].limit = 0x11003;
+    h.bytes({0x8b, 0x06, 2, 0}); // MOV AX,[disp16] (DS)
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 0x11225678u);
+    CHECK_EQ(h.eip(), h.code);
+}
+
+TEST(audit_modrm_ram_register_reads_live_code_and_a20) {
+    CpuHarness h;
+    h.set_r(1, 7);
+    h.set_r(3, 11);
+    h.bytes({0x6b, 0xc1, 3}); // IMUL EAX,ECX,3
+    h.set_eip(0x101000);
+    h.bytes({0x6b, 0xc3, 3}); // IMUL EAX,EBX,3
+    auto run = [&](u32 expected) {
+        h.state().eip = 0x101000;
+        h.cpu.step();
+        CHECK_EQ(h.r(0), expected);
+        CHECK_EQ(h.eip(), h.code);
+        CHECK_EQ(CpuModRmProbe::length(h.cpu), 3u);
+    };
+    run(33);
+    h.cpu.drive_a20m(true);
+    run(21);
+    h.bus.write8_raw(0x1001, 0xc3);
+    run(33);
+}
+
+TEST(audit_modrm_ram_fetches_immediate_after_mmio_operand) {
+    CpuHarness h;
+    struct Operand : MemoryDevice {
+        Cpu& cpu;
+        unsigned reads = 0;
+        explicit Operand(Cpu& c) : cpu(c) {}
+        u32 read32(u32) override {
+            CHECK_EQ(cpu.state().eip, 0x101002u);
+            CHECK(!cpu.bus().code_fetch());
+            ++reads;
+            cpu.drive_a20m(true); // subsequent code fetches see the low alias
+            return 11;
+        }
+        u8 read8(u32) override { CHECK(false); return 0; }
+        void write8(u32, u8) override { CHECK(false); }
+    } operand(h.cpu);
+    h.bus.map_mmio(0x20000, 4, &operand, "operand");
+    h.set_r(3, 0x20000);
+    h.bus.write8(0x1002, 7);
+    h.set_eip(0x101000);
+    h.bytes({0x6b, 0x03, 3}); // IMUL EAX,[EBX],imm8
+    h.cpu.step();
+    CHECK_EQ(operand.reads, 1u);
+    CHECK_EQ(h.r(0), 77u);
+    CHECK_EQ(h.eip(), h.code);
+}
+
+TEST(audit_modrm_ram_mmio_code_reads_only_consumed_bytes) {
+    CpuHarness h;
+    struct Code : MemoryDevice {
+        Cpu& cpu;
+        unsigned reads = 0;
+        explicit Code(Cpu& c) : cpu(c) {}
+        u8 read8(u32 offset) override {
+            CHECK(cpu.bus().code_fetch());
+            CHECK_EQ(cpu.state().eip, 0x1000u + offset);
+            CHECK_EQ(offset, reads);
+            ++reads;
+            return offset == 0 ? 0x8b : 0xc3; // MOV EAX,EBX
+        }
+        u16 read16(u32) override { CHECK(false); return 0; }
+        u32 read32(u32) override { CHECK(false); return 0; }
+        void write8(u32, u8) override { CHECK(false); }
+    } code(h.cpu);
+    h.bus.map_mmio(0x1000, 8, &code, "code");
+    h.set_r(3, 42);
+    CHECK(!CpuModRmProbe::lookup(h.cpu));
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 42u);
+    CHECK_EQ(h.eip(), 0x1002u);
+    CHECK_EQ(code.reads, 2u);
+}
+
+TEST(audit_modrm_ram_page_fault_priority_and_restart) {
+    for (u32 start : {0x1ffdu, 0x1fffu}) for (bool limit_fault : {false, true}) {
+        CpuHarness h;
+        install_idt(h, {13, 14});
+        h.state().cr0 |= 0x80000000u;
+        h.state().cr3 = 0x10000;
+        h.state().cr2 = 0xdeadbeef;
+        h.bus.write32(0x10000, 0x11003);
+        for (u32 page : {0u, 1u, 3u, 7u}) h.bus.write32(0x11000 + page * 4, (page << 12) | 3);
+        h.bus.write8(0x3000, 0xcf); // IRETD
+        h.set_r(3, 42);
+        h.set_eip(0x1ffe);
+        h.bytes({0x8b, 0xc3}); // MOV EAX,EBX fits even though the window does not
+        if (limit_fault) h.state().seg[1].limit = 0x1fff;
+        h.cpu.step();
+        CHECK_EQ(h.cpu.last_exception_vector(), -1);
+        CHECK_EQ(h.r(0), 42u);
+        CHECK_EQ(h.eip(), 0x2000u);
+        // LEA EAX,[disp32] first needs the missing page for disp32 or ModR/M.
+        h.set_eip(start);
+        h.bytes({0x8d, 0x05, 0x78, 0x56, 0x34, 0x12});
+        h.cpu.step();
+        CHECK_EQ(h.cpu.last_exception_vector(), limit_fault ? 13 : 14);
+        CHECK_EQ(h.cpu.last_exception_error(), 0u);
+        CHECK_EQ(h.state().cr2, limit_fault ? 0xdeadbeefu : 0x2000u);
+        CHECK_EQ(h.r(0), 42u);
+        CHECK_EQ(h.bus.read32(h.r(4) + 4), start);
+        CHECK_EQ(h.bus.read32(0x11004), 0x1023u);
+        CHECK_EQ(h.bus.read32(0x11008), 0u);
+        h.bus.write32(0x11008, 0x2003);
+        h.set_r(4, h.r(4) + 4);
+        h.cpu.step();
+        CHECK_EQ(h.eip(), start);
+        h.cpu.step();
+        CHECK_EQ(h.r(0), 0x12345678u);
+        CHECK_EQ(h.eip(), h.code);
+        CHECK_EQ(h.bus.read32(0x11008), 0x2023u);
+    }
+}
+
+TEST(audit_modrm_ram_length_counts_only_decoded_bytes) {
+    for (bool sib : {false, true}) {
+        CpuHarness h;
+        install_idt(h, {13});
+        h.set_r(3, 0x4001);
+        h.bus.write32(0x4000, 11);
+        for (int i = 0; i < 8; ++i) h.emit(0x3e);
+        h.emit(0x69); // IMUL EAX,[EBX-1],imm32; exactly six bytes remain
+        if (sib) h.bytes({0x44, 0x23}); else h.emit(0x43);
+        h.emit(0xff);
+        h.emit32(3);
+        h.cpu.step();
+        CHECK_EQ(CpuModRmProbe::length(h.cpu), 15u);
+        CHECK_EQ(h.cpu.last_exception_vector(), sib ? 13 : -1);
+        CHECK_EQ(h.r(0), sib ? 0u : 33u);
+        if (sib) CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1000u);
+        else CHECK_EQ(h.eip(), h.code);
+    }
+
+    CpuHarness h;
+    install_idt(h, {13});
+    h.state().seg[3].limit = 0x100;
+    h.bytes({0x69, 0x84, 0x23, 0, 2, 0, 0}); // DS fault precedes the immediate
+    h.cpu.step();
+    CHECK_EQ(h.cpu.last_exception_vector(), 13);
+    CHECK_EQ(h.cpu.last_exception_error(), 0x10u);
+    CHECK_EQ(CpuModRmProbe::length(h.cpu), 7u);
+    CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1000u);
+}
+
+TEST(audit_modrm_ram_real_and_v86_wrap_ip) {
+    for (bool v86 : {false, true}) {
+        CpuHarness h;
+        if (v86) enter_v86(h); else h.reset_real();
+        h.set_eip(0xfffd);
+        h.bytes({0x8b, 0x06, 0x34}); // MOV AX,[disp16], high byte at IP=0
+        h.bus.write8(0, 0x12);
+        h.bus.write16(0x1234, 0xabcd);
+        h.cpu.step();
+        CHECK_EQ(h.r(0), 0xabcdu);
+        CHECK_EQ(h.eip(), 1u);
+    }
+}
+
 TEST(audit_pii_fetch_page_split_fault_priority_and_restart) {
     for (bool limit_fault : {false, true}) {
         CpuHarness h;

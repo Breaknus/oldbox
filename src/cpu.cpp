@@ -525,13 +525,40 @@ u32 Cpu::modrm_offset_16(u8 rm) {
     return 0;
 }
 
-ModRm Cpu::decode_modrm_raw(int operand_size, bool check_limit) {
+const u8* Cpu::lookup_modrm_ram() const {
+    if (state_.mode != CpuMode::protected_mode || lock_) return nullptr;
+    // Bound only the addressing bytes: ModR/M, optional SIB and displacement.
+    const u32 limit = state_.seg[unsigned(SegReg::cs)].limit;
+    if (addrsize32_) return instruction_bytes_ <= 15 - 6 ? lookup_code_ram<6>(state_.eip, limit) : nullptr;
+    return instruction_bytes_ <= 15 - 3 ? lookup_code_ram<3>(state_.eip, limit) : nullptr;
+}
+
+template<bool FromRam>
+ModRm Cpu::decode_modrm_raw(int operand_size, bool check_limit, const u8* code) {
+    // The RAM window cannot fault or invoke a device. Commit just the consumed
+    // bytes before any segment check. Ordinary fetches advance as they happen.
+    unsigned used = 0;
+    auto take = [&](unsigned width) {
+        const u8* p = code + used;
+        used += width;
+        return p;
+    };
+    auto next8 = [&] { return FromRam ? *take(1) : fetch8(); };
+    auto next16 = [&] { return FromRam ? le16(take(2)) : fetch16(); };
+    auto next32 = [&] { return FromRam ? le32(take(4)) : fetch32(); };
+    auto finish = [&] {
+        if constexpr (FromRam) {
+            state_.eip += used;
+            instruction_bytes_ += used;
+        }
+    };
+
     ModRm m;
-    m.raw = fetch8();
+    m.raw = next8();
     m.mod = m.raw >> 6;
     m.reg_field = (m.raw >> 3) & 7;
     m.rm = m.raw & 7;
-    if (lock_) {
+    if (!FromRam && lock_) {
         const u32 op = last_opcode_;
         const bool group1 = op == 0x80 || op == 0x81 || op == 0x82 || op == 0x83;
         const bool group3 = op == 0xf6 || op == 0xf7;
@@ -548,6 +575,7 @@ ModRm Cpu::decode_modrm_raw(int operand_size, bool check_limit) {
     if (m.mod == 3) {
         m.is_register = true;
         m.offset = m.rm;
+        finish();
         return m;
     }
     m.is_register = false;
@@ -557,42 +585,43 @@ ModRm Cpu::decode_modrm_raw(int operand_size, bool check_limit) {
         off = modrm_offset_16(m.rm);
         if (m.rm == 2 || m.rm == 3 || m.rm == 6) default_seg = SegReg::ss;
         if (m.mod == 0 && m.rm == 6) {
-            off = fetch16();
+            off = next16();
             default_seg = SegReg::ds;
         } else if (m.mod == 1) {
-            off = (off + u32(i32(i8(fetch8())))) & 0xffffu;
+            off = (off + u32(i32(i8(next8())))) & 0xffffu;
         } else if (m.mod == 2) {
-            off = (off + u32(fetch16())) & 0xffffu;
+            off = (off + u32(next16())) & 0xffffu;
         }
     } else {
         if (m.rm == 4) {
-            const u8 sib = fetch8();
+            const u8 sib = next8();
             const u8 scale = sib >> 6;
             const u8 index = (sib >> 3) & 7;
             const u8 base = sib & 7;
             u32 idx = (index == 4) ? 0 : state_.gpr[index];
             idx <<= scale;
             if (base == 5 && m.mod == 0) {
-                off = fetch32() + idx;
+                off = next32() + idx;
                 default_seg = SegReg::ds;
             } else {
                 off = state_.gpr[base] + idx;
                 default_seg = (base == 4 || base == 5) ? SegReg::ss : SegReg::ds;
                 if (base == 4) m.esp_base = true;
-                if (m.mod == 1) off += u32(i32(i8(fetch8())));
-                else if (m.mod == 2) off += fetch32();
+                if (m.mod == 1) off += u32(i32(i8(next8())));
+                else if (m.mod == 2) off += next32();
             }
         } else if (m.rm == 5 && m.mod == 0) {
-            off = fetch32();
+            off = next32();
             default_seg = SegReg::ds;
         } else {
             off = state_.gpr[m.rm];
             default_seg = (m.rm == 4 || m.rm == 5) ? SegReg::ss : SegReg::ds;
-            if (m.mod == 1) off += u32(i32(i8(fetch8())));
-            else if (m.mod == 2) off += fetch32();
+            if (m.mod == 1) off += u32(i32(i8(next8())));
+            else if (m.mod == 2) off += next32();
         }
     }
     m.offset = off;
+    finish();
     resolve_modrm_segment(m, seg_override_.value_or(default_seg), check_limit);
     return m;
 }
@@ -608,7 +637,9 @@ void Cpu::resolve_modrm_segment(ModRm& m, SegReg segment, bool check_limit) {
 }
 
 ModRm Cpu::decode_modrm(int operand_size, bool check_limit) {
-    return decode_modrm_raw(operand_size, check_limit);
+    if (const auto* code = lookup_modrm_ram()) [[likely]]
+        return decode_modrm_raw<true>(operand_size, check_limit, code);
+    return decode_modrm_raw<false>(operand_size, check_limit, nullptr);
 }
 
 u32 Cpu::read_mem(u32 offset, int size, SegReg seg) {
