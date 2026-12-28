@@ -815,13 +815,17 @@ int run_sdl_frontend(Machine& machine) {
             [&] {
                 const auto* voodoo = machine.voodoo();
                 const u64 swap_before = voodoo ? voodoo->display_swap_generation() : 0;
+                const u64 begin = SDL_GetTicksNS();
                 machine.run_frame();
+                const u64 end = SDL_GetTicksNS();
+                const u64 run_ns = end >= begin ? end - begin : 0;
                 push_audio(st, machine);
                 if (voodoo && machine.active_video() == voodoo) {
-                    return voodoo->display_swap_generation() != swap_before
+                    const auto display = voodoo->display_swap_generation() != swap_before
                         ? SdlGuestStep::VoodooSwap : SdlGuestStep::Voodoo;
+                    return SdlStepResult{display, run_ns};
                 }
-                return SdlGuestStep::S3;
+                return SdlStepResult{SdlGuestStep::S3, run_ns};
             }, SDL_GetTicksNS);
         if (running()) {
             render_frame(st, machine);

@@ -11,6 +11,9 @@ struct GuestBatch {
     SdlFramePacing pacing;
     u64 ticks = 0;
     u64 step_ns = 0;
+    u64 first_step_ns = 0;
+    u64 first_poll_ns = 0;
+    bool measure_step = true;
     int polls = 0;
     bool running = true;
     bool paused = false;
@@ -28,7 +31,7 @@ struct GuestBatch {
     int run() {
         result = run_sdl_guest_frames(pacing,
             [&] {
-                ++polls;
+                if (++polls == 1) ticks += first_poll_ns;
                 for (const Event event : pending) {
                     if (event == Event::Pause) paused = true;
                     else if (event == Event::Quit) running = false;
@@ -38,7 +41,8 @@ struct GuestBatch {
             },
             [&] { return running; }, [&] { return paused; },
             [&] {
-                ticks += step_ns;
+                const u64 duration = input_at_step.empty() && first_step_ns ? first_step_ns : step_ns;
+                ticks += duration;
                 input_at_step.push_back(dispatched);
                 if (input_at_step.size() == 1) {
                     pending.swap(arriving_during_first_step);
@@ -46,10 +50,11 @@ struct GuestBatch {
                 } else if (input_at_step.size() == 2) {
                     pending.swap(arriving_during_second_step);
                 }
-                if (input_at_step.size() == present_after_step) return SdlGuestStep::VoodooSwap;
-                if (input_at_step.size() <= step_displays.size())
-                    return step_displays[input_at_step.size() - 1];
-                return default_display;
+                auto display = default_display;
+                if (input_at_step.size() == present_after_step) display = SdlGuestStep::VoodooSwap;
+                else if (input_at_step.size() <= step_displays.size())
+                    display = step_displays[input_at_step.size() - 1];
+                return SdlStepResult{display, measure_step ? duration : 0};
             },
             [&] { return ticks; });
         return result.frames_run;
@@ -392,6 +397,7 @@ TEST(sdl_frame_loop_resyncs_single_stall_above_deferred_allowance_with_prior_lag
         GuestBatch batch;
         slow_swaps(batch, 4);
         const u64 deadline = batch.pacing.next_frame + sdl_frame_ns;
+        batch.measure_step = false; // Unmeasured stalls retain the original limits.
         batch.step_ns = sdl_frame_ns + 100'000'000ull + 2 * sdl_frame_ns + excess;
         CHECK_EQ(batch.run(), 1);
         CHECK_EQ(batch.pacing.next_frame, deadline);
@@ -406,6 +412,7 @@ TEST(sdl_frame_loop_resyncs_long_stall_before_rendering_with_prior_lag) {
         GuestBatch batch;
         slow_swaps(batch, 4);
         const u64 deadline = batch.pacing.next_frame + sdl_frame_ns;
+        batch.measure_step = false; // Unmeasured stalls retain the original limits.
         batch.step_ns = sdl_frame_ns + 500'000'000ull + excess;
         CHECK_EQ(batch.run(), 1);
         CHECK_EQ(batch.pacing.next_frame, excess ? batch.ticks : deadline);
@@ -523,5 +530,123 @@ TEST(sdl_frame_loop_active_audio_uses_absolute_long_stall_limit_before_render) {
         CHECK_EQ(batch.result.deferred_frames, excess ? 0 : 2);
         CHECK_EQ(batch.render_and_wait(), 0u);
         CHECK_EQ(batch.pacing.next_frame, batch.ticks);
+    }
+}
+
+TEST(sdl_frame_loop_recovers_one_delayed_step_on_the_original_timeline) {
+    for (auto display : {SdlGuestStep::VoodooSwap, SdlGuestStep::S3, SdlGuestStep::Voodoo}) {
+        GuestBatch batch;
+        batch.default_display = display;
+        batch.first_step_ns = 156'000'000ull;
+        batch.step_ns = 10'000'000ull;
+        batch.arriving_during_first_step = {Event::KeyDown};
+        batch.arriving_during_second_step = {Event::KeyUp};
+        const int limit = display == SdlGuestStep::VoodooSwap ? 1 : display == SdlGuestStep::S3 ? 2 : 3;
+        u64 delay = 0;
+        while (delay == 0 && batch.polls < 22) {
+            CHECK(batch.ticks >= batch.pacing.next_frame);
+            const int remaining = 22 - batch.polls;
+            CHECK_EQ(batch.run(), std::min(limit, remaining));
+            delay = batch.render_and_wait();
+            CHECK_EQ(batch.pacing.next_frame, batch.input_at_step.size() * sdl_frame_ns);
+        }
+        CHECK_EQ(batch.polls, 22);
+        CHECK_EQ(batch.input_at_step.size(), 22u);
+        CHECK_EQ(delay, 22 * sdl_frame_ns - 366'000'000ull);
+        CHECK_EQ(batch.ticks, 22 * sdl_frame_ns);
+        CHECK(batch.input_at_step.front().empty());
+        CHECK(batch.input_at_step.at(1) == std::vector{Event::KeyDown});
+        for (std::size_t i = 2; i < batch.input_at_step.size(); ++i)
+            CHECK((batch.input_at_step[i] == std::vector{Event::KeyDown, Event::KeyUp}));
+    }
+}
+
+TEST(sdl_frame_loop_equally_slow_host_or_audio_steps_still_resync) {
+    enum class Delay { Poll, ActiveAudio, Render, Unmeasured };
+    for (auto cause : {Delay::Poll, Delay::ActiveAudio, Delay::Render, Delay::Unmeasured}) {
+        GuestBatch batch;
+        batch.default_display = SdlGuestStep::VoodooSwap;
+        batch.first_poll_ns = cause == Delay::Poll ? 156'000'000ull : 0;
+        batch.pacing.audio_active = cause == Delay::ActiveAudio;
+        batch.measure_step = cause != Delay::Unmeasured;
+        if (cause == Delay::ActiveAudio || cause == Delay::Unmeasured)
+            batch.first_step_ns = 156'000'000ull;
+        CHECK_EQ(batch.run(), 1);
+        CHECK_EQ(batch.render_and_wait(cause == Delay::Render ? 156'000'000ull : 0), 0u);
+        CHECK_EQ(batch.pacing.next_frame, 156'000'000ull);
+        CHECK_EQ(batch.pacing.carried_lag, 0u);
+        batch.step_ns = 10'000'000ull;
+        CHECK_EQ(batch.run(), 1);
+        CHECK_EQ(batch.render_and_wait(), sdl_frame_ns - batch.step_ns);
+        CHECK_EQ(batch.polls, 2);
+    }
+}
+
+TEST(sdl_frame_loop_measured_step_has_a_hard_duration_limit) {
+    for (u64 duration : {499'999'999ull, 500'000'000ull, 500'000'001ull, 5'000'000'000ull}) {
+        GuestBatch batch;
+        slow_swaps(batch, 72);
+        const u64 deadline = batch.pacing.next_frame + sdl_frame_ns;
+        batch.step_ns = duration;
+        CHECK_EQ(batch.run(), 1);
+        CHECK_EQ(batch.render_and_wait(), 0u);
+        if (duration > 500'000'000ull) {
+            CHECK_EQ(batch.pacing.next_frame, batch.ticks);
+            CHECK_EQ(batch.pacing.carried_lag, 0u);
+        } else {
+            CHECK(batch.ticks - deadline > sdl_max_recoverable_lag_ns);
+            CHECK_EQ(batch.pacing.next_frame, batch.ticks - sdl_max_recoverable_lag_ns);
+        }
+    }
+}
+
+TEST(sdl_frame_loop_measured_step_never_covers_independent_host_stalls) {
+    for (bool poll : {true, false}) {
+        for (u64 excess : {0ull, 1ull}) {
+            GuestBatch batch;
+            batch.default_display = SdlGuestStep::VoodooSwap;
+            batch.step_ns = 156'000'000ull;
+            const u64 host_ns = 100'000'000ull + 2 * sdl_frame_ns + excess;
+            batch.first_poll_ns = poll ? host_ns : 0;
+            CHECK_EQ(batch.run(), 1);
+            CHECK_EQ(batch.render_and_wait(poll ? 0 : host_ns), 0u);
+            CHECK_EQ(batch.pacing.next_frame, excess ? batch.ticks : sdl_frame_ns);
+        }
+    }
+}
+
+TEST(sdl_frame_loop_fast_followup_steps_reduce_measured_overrun) {
+    for (u64 excess : {0ull, 1ull}) {
+        GuestBatch batch;
+        batch.first_step_ns = 156'000'000ull;
+        batch.step_ns = 5'000'000ull;
+        batch.first_poll_ns = 60'000'000ull;
+        CHECK_EQ(batch.run(), 3);
+        CHECK_EQ(batch.render_and_wait(40'000'000ull + excess), 0u);
+        CHECK_EQ(batch.pacing.next_frame, excess ? batch.ticks : 3 * sdl_frame_ns);
+    }
+}
+
+TEST(sdl_frame_loop_measured_lag_is_discarded_on_pause_or_quit) {
+    for (auto event : {Event::Pause, Event::Quit}) {
+        GuestBatch batch;
+        batch.first_step_ns = 156'000'000ull;
+        batch.present_after_step = 1;
+        batch.arriving_during_first_step = {event};
+        CHECK_EQ(batch.run(), 1);
+        CHECK_EQ(batch.render_and_wait(), 0u);
+        CHECK_EQ(batch.pacing.carried_lag, batch.ticks - sdl_frame_ns);
+        CHECK_EQ(batch.run(), 0);
+        CHECK_EQ(batch.polls, 2);
+        CHECK_EQ(batch.input_at_step.size(), 1u);
+        CHECK_EQ(batch.pacing.carried_lag, 0u);
+        if (event == Event::Quit) {
+            CHECK(!batch.running);
+        } else {
+            CHECK_EQ(batch.render_and_wait(1'000'000'000ull), 0u);
+            batch.paused = false;
+            CHECK_EQ(batch.run(), 1);
+            CHECK_EQ(batch.render_and_wait(), sdl_frame_ns);
+        }
     }
 }
