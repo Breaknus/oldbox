@@ -56,7 +56,7 @@ Machine::Machine(SystemConfig cfg)
                   ? std::make_unique<Voodoo>(bus_, cfg_.video.voodoo_memory_mb,
                                              Voodoo::TextureLodLayout::Sst1, cfg_.video.voodoo_threads)
                   : nullptr),
-      ata_(bus_, [this](int irq, bool level) { piix4_.pic().set_line(irq, level); }),
+      ata_(bus_, [this](int irq, bool level) { piix4_.pic().set_line(irq, level); }, sched_mhz_),
       floppy_(bus_, piix4_.dma(), [this](int irq, bool level) { piix4_.pic().set_line(irq, level); }),
       usb_(bus_, &piix4_) {
     cpu_.set_jit_enabled(!cfg_.no_jit);
@@ -71,6 +71,7 @@ Machine::Machine(SystemConfig cfg)
     // Guest cycles -> emulated seconds for the performance counters.
     perf().set_guest_hz(u64(sched_mhz_) * 1'000'000ull);
     piix4_.pit().set_cycle_source([this]() { return cpu_.state().cycles; });
+    ata_.set_cd_cycle_source([this]() { return cpu_.state().cycles; });
     // Slot 1 wiring, pin for pin (see specs/pentium2-pinout.md):
     // - INTA bus cycles go to the PIC inside the PIIX4, which returns the
     //   vector of the highest-priority in-service IRQ;
@@ -570,6 +571,7 @@ void Machine::reset() {
             std::memcpy(bus_.ram_data() + 0x100000 - shadow, flash_->data() + rom_size - shadow, shadow);
     }
     cpu_.reset();
+    ata_.rebase_cd_clock();
     // The PIIX4 owns the A20 gate (port 92h FAST_A20 + 8042 A20GATE); after
     // its reset update_a20() re-drives the CPU A20M# pin, so the CPU mask
     // and the bus mask agree again without touching them here.
@@ -638,6 +640,7 @@ void Machine::hard_reset() {
     speaker_.reset();
     if (apic_) apic_->reset();
     cpu_.reset();
+    ata_.rebase_cd_clock();
     start_cycles_ = cpu_.state().cycles;
     log(LogLevel::info, "machine", "hard reset; CPU starts at F000:FFF0 (DRAM and CMOS preserved)");
 }
@@ -647,7 +650,9 @@ void Machine::init() {
     // 4.2.7.4), so DRAM, CMOS, PCI configuration, PAM and the device models
     // keep their state.  The 8042 reset command (RCIN#) and port 92h
     // FAST_INIT request exactly this; the CPU restarts at F000:FFF0.
+    ata_.sync_cd_clock();
     cpu_.reset();
+    ata_.rebase_cd_clock();
     start_cycles_ = cpu_.state().cycles;
     log(LogLevel::info, "machine", "INIT; CPU starts at F000:FFF0 (memory and CMOS preserved)");
 }
@@ -673,22 +678,19 @@ void Machine::run_slice(double seconds) {
 }
 
 void Machine::run_instructions(u64 count) {
-    const u64 end = cpu_.instruction_count() + count;
+    u64 end = cpu_.instruction_count() + count;
     while (running_ && cpu_.instruction_count() < end) {
         cpu_.step();
-        // Service the latched INIT#/RESET# pins at a safe point.
-        if (cpu_.state().reset_pending) {
-            cpu_.state().reset_pending = false;
-            hard_reset();
-            continue;
-        }
-        if (cpu_.state().init_pending) {
-            cpu_.state().init_pending = false;
-            init();
+        if (cpu_.state().reset_pending || cpu_.state().init_pending) {
+            // Both resets clear the instruction counter and consume the pins.
+            end -= cpu_.instruction_count();
+            if (cpu_.state().reset_pending) hard_reset();
+            else init();
             continue;
         }
         if (cpu_.state().shutdown) break;
     }
+    ata_.sync_cd_clock();
 }
 
 void Machine::tick_devices(u64 cycles) {
@@ -745,20 +747,19 @@ void Machine::run_to(u64 target_cycles) {
             std::min(target_cycles - cpu_.state().cycles, 512 - (cpu_.state().cycles - last_tick));
         if (!cpu_.try_jit_block(deadline, cfg_.max_instructions))
             cpu_.step();
-        // Service the latched INIT#/RESET# pins at a safe point.
-        if (cpu_.state().reset_pending) {
-            cpu_.state().reset_pending = false;
-            hard_reset();
-            last_tick = cpu_.state().cycles;
-            continue;
-        }
-        if (cpu_.state().init_pending) {
-            cpu_.state().init_pending = false;
-            init();
-            last_tick = cpu_.state().cycles;
-            continue;
-        }
         const u64 now = cpu_.state().cycles;
+        if (cpu_.state().reset_pending || cpu_.state().init_pending) {
+            // Finish the old device interval before PCIRST# can reset devices.
+            // The triggering instruction may have crossed the cycle deadline.
+            perf().end_cpu_phase();
+            if (now != last_tick) tick_devices(now - last_tick);
+            perf().begin_cpu_phase();
+            target_cycles = now < target_cycles ? target_cycles - now : 0;
+            if (cpu_.state().reset_pending) hard_reset();
+            else init();
+            last_tick = cpu_.state().cycles;
+            continue;
+        }
         if (now - last_tick >= 512) {
             const u64 d = now - last_tick;
             last_tick = now;
@@ -796,7 +797,7 @@ void Machine::render_audio(std::span<i16> out, u32 host_rate) {
     // timeline on top.  Synthesis itself runs in Awe64::tick (AWE64 node).
     PerfScope scope(PerfNode::AudioMix);
     if (audio_) {
-        if (ata_.cdrom_audio_playing()) {
+        if (ata_.cdrom_audio_pending()) {
             cd_audio_buffer_.assign(out.size(), 0);
             ata_.render_cd_audio(cd_audio_buffer_, host_rate);
             audio_->render(out, host_rate, std::span<const i16>(cd_audio_buffer_));

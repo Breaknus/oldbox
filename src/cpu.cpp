@@ -363,8 +363,11 @@ void Cpu::check_segment(SegReg s, u32 offset, u32 size, bool write) {
     if (size == 0) size = 1;
     const bool code = (sg.access & 0x18) == 0x18;
     if (segment_limit_fault(sg, offset, size)) {
-        if (s == SegReg::ss) exception_ss(sg.selector & ~3u);
-        else exception_gp(sg.selector & ~3u);
+        if (s == SegReg::ss) {
+            // The selector is reported only while building the new privilege
+            // stack frame. A limit violation on the current SS is #SS(0).
+            exception_ss(cpl_override_ >= 0 ? sg.selector & ~3u : 0u);
+        } else exception_gp(sg.selector & ~3u);
         return;
     }
     if (write) {
@@ -603,7 +606,8 @@ void Cpu::resolve_modrm_segment(ModRm& m, SegReg segment, bool check_limit) {
     m.linear = seg.base + m.offset;
     if (check_limit && state_.mode == CpuMode::protected_mode &&
         segment_limit_fault(seg, m.offset, u32(m.size))) {
-        exception_gp(seg.selector & ~3u);
+        if (segment == SegReg::ss) exception_ss(0);
+        else exception_gp(seg.selector & ~3u);
     }
 }
 
@@ -611,7 +615,44 @@ ModRm Cpu::decode_modrm(int operand_size, bool check_limit) {
     return decode_modrm_raw(operand_size, check_limit);
 }
 
+// Only accept accesses that need no page walk, dirty-bit update, debug
+// notification or device cycle. On a miss the original path owns all effects,
+// including the priority and error code of any fault.
+#if __has_cpp_attribute(clang::always_inline)
+[[clang::always_inline]]
+#endif
+u8* Cpu::lookup_operand_ram(u32 offset, u32 size, SegReg seg, bool write) const noexcept {
+    if (!in_protected_mode() || (size != 1 && size != 2 && size != 4) ||
+        (state_.dr[7] & 0xffu) || ((state_.cr0 & 0x40000u) && (state_.eflags & AC)))
+        [[unlikely]] return nullptr;
+
+    const auto& sg = state_.seg[unsigned(seg)];
+    if (!sg.valid || (sg.access & 0x18u) != 0x10u || (write && !(sg.access & 2u)) ||
+        segment_limit_fault(sg, offset, size)) [[unlikely]] return nullptr;
+
+    const u32 linear = sg.base + offset;
+    if ((linear & 0xfffu) > 0x1000u - size) [[unlikely]] return nullptr;
+    u32 phys = linear;
+    if (state_.cr0 & 0x80000000u) {
+        const u32 tag = linear >> 12;
+        const u32 slot = tag & 0x3ffu;
+        const u32 flags = tlb_flags_[slot];
+        const bool user = cpl() == 3;
+        if (!flags || tlb_tag_[slot] != tag || (user && !(flags & 4u))) [[unlikely]] return nullptr;
+        if (write && !(flags & 16u)) [[unlikely]] return nullptr;
+        if (write && !(flags & 2u) && (user || (state_.cr0 & 0x10000u))) [[unlikely]] return nullptr;
+        phys = tlb_phys_[slot] | (linear & 0xfffu);
+    }
+    if (write && bus_.write_slow_required()) [[unlikely]] return nullptr;
+    return bus_.plain_ram_span(phys & bus_.a20_mask_, size);
+}
+
 u32 Cpu::read_mem(u32 offset, int size, SegReg seg) {
+    if (const auto* ram = lookup_operand_ram(offset, u32(size), seg, false)) [[likely]] {
+        if (size == 1) return *ram;
+        if (size == 2) return le16(ram);
+        return le32(ram);
+    }
     check_segment(seg, offset, u32(size), false);
     const u32 lin = state_.seg[unsigned(seg)].base + offset;
     if (size > 1 && (state_.cr0 & 0x40000u) && (state_.eflags & AC) && cpl() == 3 &&
@@ -623,6 +664,12 @@ u32 Cpu::read_mem(u32 offset, int size, SegReg seg) {
     return read_linear32(lin);
 }
 void Cpu::write_mem(u32 offset, u32 v, int size, SegReg seg) {
+    if (auto* ram = lookup_operand_ram(offset, u32(size), seg, true)) [[likely]] {
+        if (size == 1) *ram = u8(v);
+        else if (size == 2) put_le16(ram, u16(v));
+        else put_le32(ram, v);
+        return;
+    }
     check_segment(seg, offset, u32(size), true);
     const u32 lin = state_.seg[unsigned(seg)].base + offset;
     if (size > 1 && (state_.cr0 & 0x40000u) && (state_.eflags & AC) && cpl() == 3 &&
@@ -734,14 +781,30 @@ void Cpu::set_descriptor_accessed(u16 selector) {
     if ((access & 0x10) && !(access & 0x01)) write_linear8_super(lin, u8(access | 0x01));
 }
 
-Descriptor Cpu::read_descriptor(u32 base, u16 selector) {
-    const u32 off = selector & 0xfff8u;
-    if (off + 7 > (selector & 4 ? 0xffffu : 0xffffu)) {
-        // Limits are checked by callers with the actual table limit.
+const u8* Cpu::descriptor_ram(u32 base, u16 selector) const {
+    const u32 linear = base + (selector & 0xfff8u);
+    if (linear < base || (linear & 0xfffu) > 0xff8u) return nullptr;
+
+    u32 phys = linear;
+    if (state_.cr0 & 0x80000000u) {
+        // Descriptor reads are supervisor accesses even at CPL3. Only a
+        // current hit can skip the page walk and its fault/accessed effects.
+        const u32 tag = linear >> 12;
+        const u32 slot = tag & 0x3ffu;
+        if (!tlb_flags_[slot] || tlb_tag_[slot] != tag) return nullptr;
+        phys = tlb_phys_[slot] | (linear & 0xfffu);
     }
-    const u32 lin = base + off;
-    const u8 b[8] = {read_linear8_super(lin), read_linear8_super(lin + 1), read_linear8_super(lin + 2), read_linear8_super(lin + 3),
-                     read_linear8_super(lin + 4), read_linear8_super(lin + 5), read_linear8_super(lin + 6), read_linear8_super(lin + 7)};
+    return bus_.plain_ram_span(phys & bus_.a20_mask_, 8);
+}
+
+Descriptor Cpu::read_descriptor(u32 base, u16 selector) {
+    u8 b[8];
+    if (const auto* ram = descriptor_ram(base, selector)) [[likely]] {
+        std::memcpy(b, ram, sizeof b);
+    } else {
+        const u32 lin = base + (selector & 0xfff8u);
+        for (u32 i = 0; i < 8; ++i) b[i] = read_linear8_super(lin + i);
+    }
     Descriptor d;
     d.limit = u32(le16(b)) | (u32(b[6] & 0x0f) << 16);
     d.base = u32(le16(b + 2)) | (u32(b[4]) << 16) | (u32(b[7]) << 24);
@@ -1723,10 +1786,21 @@ void Cpu::step() {
         }
     } else {
         bool completed = false;
+        std::optional<CpuException> fault;
         try {
-            execute_instruction();
-            completed = true;
+            completed = execute_instruction() == InstructionResult::completed;
+            if (!completed) fault = CpuException{6, 0, false};
         } catch (const CpuException& e) {
+            fault = e;
+        } catch (const std::exception& ex) {
+            debug_pending_ = 0;
+            logf(LogLevel::error, "cpu", "fatal at {:04x}:{:08x}: {}", state_.seg[unsigned(SegReg::cs)].selector, state_.eip, ex.what());
+            state_.shutdown = true;
+        }
+        // Both returned and thrown guest faults use the same restart and
+        // delivery path. Delivery (including the observer) is outside the
+        // execution try block so an observer failure is not an execution fault.
+        if (fault) {
             // A fault is precise: the instruction has changed no register, so
             // a handler that removes the cause simply returns to it and it
             // runs exactly once.  POP r/m32, for instance, advances ESP before
@@ -1737,13 +1811,8 @@ void Cpu::step() {
             state_.eflags = restart_image_.eflags;
             std::memcpy(state_.seg, restart_image_.seg, sizeof state_.seg);
             state_.mode = restart_image_.mode;
-            handle_exception(e.vector, e.error, e.has_error);
-        } catch (const std::exception& ex) {
-            debug_pending_ = 0;
-            logf(LogLevel::error, "cpu", "fatal at {:04x}:{:08x}: {}", state_.seg[unsigned(SegReg::cs)].selector, state_.eip, ex.what());
-            state_.shutdown = true;
-        }
-        if (completed) {
+            handle_exception(fault->vector, fault->error, fault->has_error);
+        } else if (completed) {
             u32 dbg = debug_pending_;
             debug_pending_ = 0;
             if (trace_tf) dbg |= 0x4000u; // DR6.BS
@@ -1796,15 +1865,14 @@ void Cpu::run_cycles(u64 cycles) {
     while (state_.cycles < end && !state_.shutdown) step();
 }
 
-void Cpu::execute_instruction() {
+Cpu::InstructionResult Cpu::execute_instruction() {
     // First byte of a CS32 instruction. No prefixes or observable bus cycles
     // have been consumed. The probe never walks a page table or touches a device.
     const u32 ip = state_.eip;
     const u8* code = opsize32_ ? lookup_code_ram<8>(ip, state_.seg[1].limit) : nullptr;
     if (!code) [[unlikely]] {
         save_restart_image();
-        execute_one();
-        return;
+        return execute_one();
     }
 
     auto& entry = decode_cache_[(ip ^ (ip >> 12)) & (decode_cache_.size() - 1)];
@@ -1820,8 +1888,7 @@ void Cpu::execute_instruction() {
         save_restart_image();
         ++state_.eip;
         ++instruction_bytes_;
-        execute_opcode(entry.opcode);
-        return;
+        return execute_opcode(entry.opcode);
     }
     decode_cache_hits_ += hit;
     // Guarded register/branch forms cannot access devices or raise a fault;
@@ -1832,6 +1899,7 @@ void Cpu::execute_instruction() {
     last_opcode_ = entry.opcode;
     cycles_ += 2;
     execute_decoded(entry);
+    return InstructionResult::completed;
 }
 
 void Cpu::execute_decoded(const DecodedInstruction& entry) {
@@ -1878,8 +1946,8 @@ void Cpu::execute_decoded(const DecodedInstruction& entry) {
     }
 }
 
-void Cpu::execute_one() {
-    execute_opcode(fetch8());
+Cpu::InstructionResult Cpu::execute_one() {
+    return execute_opcode(fetch8());
 }
 
 void Cpu::execute_alu_modrm(u8 op, int size, const ModRm& m) {
@@ -1905,7 +1973,7 @@ void Cpu::execute_alu_modrm(u8 op, int size, const ModRm& m) {
     }
 }
 
-void Cpu::execute_opcode(u8 op) {
+Cpu::InstructionResult Cpu::execute_opcode(u8 op) {
     last_opcode_ = op;
     cycles_ += 2;
     if (lock_) {
@@ -1914,7 +1982,11 @@ void Cpu::execute_opcode(u8 op) {
         const bool alu_memory = op <= 0x31 && (op & 7) <= 1;
         if (!prefix && !alu_memory && op != 0x0f && op != 0x80 && op != 0x81 && op != 0x82 &&
             op != 0x83 && op != 0x86 && op != 0x87 && op != 0xf6 && op != 0xf7 &&
-            op != 0xfe && op != 0xff) raise_exception(6);
+            op != 0xfe && op != 0xff) {
+            if (op == 0x63 && state_.mode != CpuMode::protected_mode)
+                return InstructionResult::invalid_opcode;
+            raise_exception(6);
+        }
     }
     switch (op) {
     // A prefix marks its attribute as overridden; a repeated prefix of the
@@ -1922,21 +1994,19 @@ void Cpu::execute_opcode(u8 op) {
     // selected by prefix presence, not by parity).
     case 0x66:
         if (!opsize_prefix_seen_) { opsize32_ = !opsize32_; opsize_prefix_seen_ = true; }
-        execute_one();
-        break;
+        return execute_one();
     case 0x67:
         if (!addrsize_prefix_seen_) { addrsize32_ = !addrsize32_; addrsize_prefix_seen_ = true; }
-        execute_one();
-        break;
-    case 0xf0: lock_ = true; execute_one(); break;
-    case 0xf2: rep_ = true; repne_ = true; execute_one(); break;
-    case 0xf3: rep_ = true; repne_ = false; execute_one(); break;
-    case 0x26: seg_override_ = SegReg::es; execute_one(); break;
-    case 0x2e: seg_override_ = SegReg::cs; execute_one(); break;
-    case 0x36: seg_override_ = SegReg::ss; execute_one(); break;
-    case 0x3e: seg_override_ = SegReg::ds; execute_one(); break;
-    case 0x64: seg_override_ = SegReg::fs; execute_one(); break;
-    case 0x65: seg_override_ = SegReg::gs; execute_one(); break;
+        return execute_one();
+    case 0xf0: lock_ = true; return execute_one();
+    case 0xf2: rep_ = true; repne_ = true; return execute_one();
+    case 0xf3: rep_ = true; repne_ = false; return execute_one();
+    case 0x26: seg_override_ = SegReg::es; return execute_one();
+    case 0x2e: seg_override_ = SegReg::cs; return execute_one();
+    case 0x36: seg_override_ = SegReg::ss; return execute_one();
+    case 0x3e: seg_override_ = SegReg::ds; return execute_one();
+    case 0x64: seg_override_ = SegReg::fs; return execute_one();
+    case 0x65: seg_override_ = SegReg::gs; return execute_one();
     // ADD r/m8,r8 ... CMP
     case 0x00: case 0x01: case 0x02: case 0x03:
     case 0x08: case 0x09: case 0x0a: case 0x0b:
@@ -2063,7 +2133,9 @@ void Cpu::execute_opcode(u8 op) {
         break;
     }
     case 0x63: { // ARPL
-        if (state_.mode != CpuMode::protected_mode) raise_exception(6);
+        // Invalid in real and virtual-8086 mode as soon as the opcode is
+        // fetched. Return the fault before decoding ModR/M.
+        if (state_.mode != CpuMode::protected_mode) return InstructionResult::invalid_opcode;
         const ModRm m = decode_modrm(2);
         u32 dst = read_rm(m, 2), src = read_reg_field(m, 2);
         if ((dst & 3) < (src & 3)) { set_flag(ZF, true); dst = (dst & ~3u) | (src & 3); write_rm(m, dst, 2); }
@@ -2324,6 +2396,7 @@ void Cpu::execute_opcode(u8 op) {
         cycles_ += 20;
         break;
     }
+    return InstructionResult::completed;
 }
 
 void Cpu::do_cli() {
