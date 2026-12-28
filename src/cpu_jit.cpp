@@ -107,6 +107,7 @@ private:
         u8 kind = 0;
         u8 reg = 0;
         u8 width = 0;
+        bool address16 = false;
         bool rhs_imm = false;
         bool rm_dest = false;
         bool write = false;
@@ -139,6 +140,7 @@ private:
     std::array<std::array<std::unique_ptr<Block>, way_count>, set_count> blocks_{};
     jit::ExecutableArena arena_;
 
+    static Instruction decode_memory16(const u8* code);
     static Instruction decode(const u8* code, bool cs16);
     Native compile(Block& block, const u8* code, u32 available, u32 ip, bool cs16, Set& set, unsigned way);
     static u8* ram_address(Context* ctx, u32 offset, u32 access) noexcept;
@@ -168,9 +170,45 @@ private:
     }
 };
 
+// Intel vol. 2, Table 11-1. Unlike CS32, r/m=4 has no SIB and the
+// displacement-only encoding is mod=00, r/m=6.
+CpuJit::Instruction CpuJit::decode_memory16(const u8* code) {
+    Instruction ins;
+    auto& d = ins.decoded;
+    d.opcode = code[0];
+    d.mod = code[1] >> 6;
+    d.reg = (code[1] >> 3) & 7;
+    d.rm = code[1] & 7;
+    d.length = 2;
+    const bool direct = d.mod == 0 && d.rm == 6;
+    if (!direct) {
+        // BX+SI, BX+DI, BP+SI, BP+DI, SI, DI, BP, BX.
+        constexpr u8 bases[]{3, 3, 5, 5, 6, 7, 5, 3};
+        d.base = bases[d.rm];
+        if (d.rm < 4) d.index = 6 + (d.rm & 1);
+        if (d.base == 5) d.segment = u8(SegReg::ss);
+    }
+    if (direct || d.mod == 2) {
+        d.literal = le16(code + 2);
+        d.length = 4;
+    } else if (d.mod == 1) {
+        d.literal = u32(i32(i8(code[2])));
+        d.length = 3;
+    }
+    ins.op = d.opcode == 0x8d ? Op::lea : Op::copy;
+    ins.address16 = true;
+    ins.width = (d.opcode & 1) ? 2 : 1;
+    ins.reg = d.reg;
+    ins.rm_dest = d.opcode == 0x88 || d.opcode == 0x89;
+    ins.write = ins.rm_dest;
+    return ins;
+}
+
 CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
     Instruction ins;
     const u8 op = code[0];
+    if (cs16 && ((op >= 0x88 && op <= 0x8b) || op == 0x8d) && code[1] < 0xc0)
+        return decode_memory16(code);
     auto& d = ins.decoded;
     d = Cpu::decode_ram_instruction(code);
 
@@ -383,6 +421,11 @@ void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsign
     const bool memory = d.mod != 3;
     if (memory && (ins.op == Op::copy || ins.op == Op::alu || ins.op == Op::x87 || ins.op == Op::push)) {
         emit_offset(a, d);
+        if (ins.address16) {
+            // Wrap the complete effective offset before segment and page checks.
+            a.imm(scratch, 0xffff);
+            a.alu(Alu::and_, arg1, arg1, scratch);
+        }
         a.move(arg0, context);
         a.imm(arg2, u32(ins.width) | (u32(d.segment) << 4) |
                     (ins.write && (ins.op != Op::alu || ins.rm_dest) ? 0x80u : 0));
@@ -395,16 +438,22 @@ void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsign
         a.imm(arg1, ins.immediate);
         a.store(arg1, state, 4 * ins.reg, ins.width);
         break;
-    case Op::copy:
+    case Op::copy: {
+        // Both native hosts are little-endian. AH..BH are byte 1 of the
+        // first four GPRs, not the low byte of ESP..EDI.
+        const auto offset = [width = ins.width](u8 reg) -> u32 {
+            return width == 1 ? 4 * (reg & 3u) + (reg >> 2) : 4 * reg;
+        };
         if (ins.rhs_imm) a.imm(arg1, ins.immediate);
-        else if (memory && !ins.rm_dest) a.load(arg1, ram, 0);
-        else a.load(arg1, state, 4 * (ins.rm_dest ? ins.reg : d.rm), ins.width);
-        if (memory && ins.rm_dest) a.store(arg1, ram, 0);
-        else a.store(arg1, state, 4 * (ins.rm_dest ? d.rm : ins.reg), ins.width);
+        else if (memory && !ins.rm_dest) a.load(arg1, ram, 0, ins.width);
+        else a.load(arg1, state, offset(ins.rm_dest ? ins.reg : d.rm), ins.width);
+        if (memory && ins.rm_dest) a.store(arg1, ram, 0, ins.width);
+        else a.store(arg1, state, offset(ins.rm_dest ? d.rm : ins.reg), ins.width);
         break;
+    }
     case Op::lea:
         emit_offset(a, d);
-        a.store(arg1, state, 4 * d.reg);
+        a.store(arg1, state, 4 * d.reg, ins.width);
         break;
     case Op::alu: emit_alu(a, ins); break;
     case Op::incdec:
