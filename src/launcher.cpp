@@ -5,6 +5,7 @@
 
 #include "disk_inspect.hpp"
 #include "game_library.hpp"
+#include "hdd_format.hpp"
 #include "icon_rgba.inc"
 #include "launch_plan.hpp"
 #include "scan_process.hpp"
@@ -2927,7 +2928,7 @@ void render_hdd_create_overlay(App& app) {
     add_hotspot(app, Rect{0.0f, 0.0f, kWidth, kHeight}, "hdd_create_close");
     fill_panel(app.renderer, panel, 0.0f, kPanel, kAccentDark, true);
     add_hotspot(app, panel, "noop");
-    app.text.draw(17, panel.x + 24.0f, panel.y + 14.0f, "Новый пустой жёсткий диск", kAccent, true);
+    app.text.draw(17, panel.x + 24.0f, panel.y + 14.0f, "Новый жёсткий диск", kAccent, true);
     draw_button(app, Rect{panel.x + panel.w - 52.0f, panel.y + 12.0f, 36.0f, 34.0f}, "×", 2, false,
                 "hdd_create_close");
 
@@ -2946,17 +2947,22 @@ void render_hdd_create_overlay(App& app) {
     // Same translation the ATA layer and the Award BIOS autodetect use:
     // 16 heads, 63 sectors per track, cylinders = ceil(sectors / 1008),
     // capped at 16383 cylinders — the classic BIOS CHS barrier.
+    const std::uint64_t bytes = std::uint64_t(app.hdd_create_mb) * 1024 * 1024;
     const std::uint64_t sectors = std::uint64_t(app.hdd_create_mb) * 2048;
     const std::uint64_t cylinders = std::min<std::uint64_t>(16383, (sectors + 1007) / 1008);
+    const HddFormatPlan plan = plan_hdd_format(bytes);
     app.text.draw(11, row_x, y,
-                  "BIOS определит: CHS " + std::to_string(cylinders) + "×16×63 (LBA)", kMuted);
+                  "BIOS определит: CHS " + std::to_string(cylinders) + "×16×63 (LBA) · " +
+                      (plan.valid ? plan.filesystem : "—"),
+                  kMuted);
     y += 26.0f;
     draw_edit_field(app, Rect{row_x, y, row_w, 46.0f}, "Имя файла", FIELD_HDD_NAME, "oldbox-hdd-512mb");
     y += 60.0f;
     draw_wrapped_text(app,
-                      "Образ будет пустым: разметьте и отформатируйте диск в гостевой ОС "
-                      "(FDISK, FORMAT C:). Файл сохраняется в assets\\hdd и сразу "
-                      "появляется в списке выше.",
+                      "Диск сразу размечен и отформатирован, как после FDISK + FORMAT C: — "
+                      "карточка показывает свободное место, игры ставятся без FDISK/FORMAT. "
+                      "Меньше 48 МБ — FAT16: по спецификации FAT32 нужно 65525 кластеров. "
+                      "Файл сохраняется в assets\\hdd и сразу появляется в списке выше.",
                       10, row_x, y, row_w, kMuted, panel.y + panel.h - 66.0f);
     draw_button(app, Rect{row_x, panel.y + panel.h - 58.0f, 170.0f, 38.0f}, "Создать", 1, false,
                 "hdd_create_confirm");
@@ -3127,8 +3133,9 @@ void confirm_hdd_create(App& app) {
         return;
     }
     const std::string path = (fs::path(hdd_dir) / final_name).string();
+    const std::uint64_t bytes = std::uint64_t(app.hdd_create_mb) * 1024 * 1024;
     std::string error;
-    if (!create_blank_hdd(path, std::uint64_t(app.hdd_create_mb) * 1024 * 1024, error)) {
+    if (!create_formatted_hdd(path, bytes, error)) {
         set_toast(app, error.empty() ? "Не удалось создать образ " + final_name : error, true);
         return;
     }
@@ -3141,7 +3148,8 @@ void confirm_hdd_create(App& app) {
             break;
         }
     }
-    set_toast(app, "Создан " + final_name + " (" + format_mb(app.hdd_create_mb) + ")");
+    set_toast(app, "Создан " + final_name + " (" + format_mb(app.hdd_create_mb) + ", " +
+                       plan_hdd_format(bytes).filesystem + ")");
 }
 
 void dispatch_action(App& app, const std::string& action, int index) {
