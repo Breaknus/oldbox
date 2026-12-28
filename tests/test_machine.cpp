@@ -1,6 +1,8 @@
 #include "tests/test.hpp"
 #include "console.hpp"
 #include "machine.hpp"
+#include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <iterator>
 #include <string>
@@ -29,7 +31,134 @@ std::string screen_text(Machine& machine) {
     return text;
 }
 
+struct ResetRom {
+    const std::filesystem::path path = std::filesystem::path("temp") /
+        std::format("reset-{}.bin", std::chrono::steady_clock::now().time_since_epoch().count());
+
+    explicit ResetRom(u8 request = 0) {
+        std::vector<u8> rom(0x40000, 0xff); // W29C020
+        if (!request) {
+            rom[0x3fff0] = 0xfa; // CLI
+            rom[0x3fff1] = 0xf4; // HLT
+        } else {
+            // The DRAM countdown bounds the number of resets even with a
+            // broken scheduler. After that, spin without HLT for debugger steps.
+            rom[0x3fff0] = 0xeb;
+            rom[0x3fff1] = 0xce; // JMP FFC0
+            const u8 code[] = {
+                0xfe, 0x0e, 0x00, 0x02, // DEC byte [0200]
+                0x78, 0x0e,             // JS spin
+                0xb9, 0x00, 0x01,       // MOV CX,256
+                0xe2, 0xfe,             // LOOP $ (cross a 512-cycle device tick)
+                0xba, 0xf9, 0x0c,       // MOV DX,CF9h
+                0xb0, 0x00, 0xee,       // MOV AL,0 / OUT DX,AL (rearm RCPU)
+                0xb0, request, 0xee,    // MOV AL,request / OUT DX,AL
+                0xeb, 0xfe,             // spin: JMP $
+            };
+            std::copy(std::begin(code), std::end(code), rom.begin() + 0x3ffc0);
+        }
+        std::filesystem::create_directories(path.parent_path());
+        write_file(path.string(), rom);
+    }
+
+    ~ResetRom() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+
+    SystemConfig config() const {
+        SystemConfig cfg;
+        cfg.firmware.bios_path = path.string();
+        cfg.headless = cfg.no_sdl_audio = cfg.no_jit = true;
+        cfg.audio.enabled = cfg.video.voodoo_enabled = false;
+        cfg.memory.size_mb = 16;
+        cfg.sched_mhz = 1; // one scheduler cycle per microsecond
+        return cfg;
+    }
+
+    // From the vector through the second OUT, including both I/O costs.
+    static constexpr u64 instructions = 256 + 9;
+    static constexpr u64 cycles = instructions * 2 + 2 * 24;
+};
+
 } // namespace
+
+TEST(machine_reset_budget_frame_and_slice_ignore_prior_uptime) {
+    ResetRom rom;
+    for (u8 request : {0x04, 0x06}) {
+        for (bool frame : {false, true}) {
+            for (int warmup : {1, 4}) {
+                Machine m(rom.config());
+                m.bus().io_write8(0x92, 0x02); // FAST_A20
+                for (int i = 0; i < warmup; ++i) m.run_frame();
+                CHECK(m.cpu().state().halted);
+                CHECK_EQ(m.cpu().state().cycles, warmup * (1'000'000 / 60));
+                m.bus().write8(0x200000, 0xa5);
+                m.set_cmos(0x30, 0x5a);
+                m.bus().io_write8(0xcf9, request);
+                if (frame) m.run_frame();
+                else m.run_slice(0.001);
+                // One halted cycle elapses before the latched pin is serviced.
+                CHECK_EQ(m.cpu().state().cycles, (frame ? 1'000'000 / 60 : 1000) - 1);
+                CHECK(m.cpu().state().halted);
+                CHECK_EQ(m.bus().read8(0x200000), 0xa5u);
+                CHECK_EQ(m.cmos(0x30), 0x5au);
+            }
+        }
+    }
+}
+
+TEST(machine_reset_budget_guest_out_charges_devices_and_remaining_cycles) {
+    for (u8 request : {0x04, 0x06}) {
+        ResetRom rom(request);
+        // End just inside the second OUT, exactly on it, or in the final spin.
+        constexpr u64 two_resets = 2 * ResetRom::cycles;
+        for (u64 budget : {two_resets - 1, two_resets, two_resets + 16}) {
+            Machine m(rom.config());
+            m.bus().io_write8(0x92, 0x02);
+            m.bus().write8(0x200, 2);
+            const u64 elapsed = std::max(two_resets, budget);
+            const u64 after = elapsed - two_resets;
+            // The RTC survives both pin types. Put its next update exactly
+            // one cycle beyond the expected elapsed time to detect lost or
+            // double-counted tick batches on either side of a reset.
+            auto& rtc = m.piix4().rtc();
+            rtc.set_cmos(0, 0);
+            rtc.tick(1'000'000 - elapsed - 1);
+            m.run_slice((double(budget) + 0.5) / 1'000'000);
+            CHECK_EQ(m.cpu().state().cycles, after);
+            CHECK_EQ(rtc.cmos(0), 0u);
+            rtc.tick(1);
+            CHECK_EQ(rtc.cmos(0), 1u);
+            // PCIRST# clears the PIT, INIT leaves it counting.
+            const u64 pit_cycles = request == 0x06 ? after : elapsed;
+            CHECK_EQ(m.piix4().pit().channel_ticks(0), pit_cycles * 1'193'182 / 1'000'000);
+            m.run_slice(0.000016);
+            CHECK_EQ(m.cpu().state().cycles, after + 16);
+            CHECK_EQ(m.bus().read8(0x200), 0xffu);
+        }
+    }
+}
+
+TEST(machine_reset_budget_debugger_counts_instructions_across_repeated_resets) {
+    for (u8 request : {0x04, 0x06}) {
+        ResetRom rom(request);
+        for (u64 tail : {0, 8}) {
+            Machine m(rom.config());
+            m.bus().io_write8(0x92, 0x02);
+            m.bus().write8(0x200, 2);
+            m.run_instructions(100);
+            CHECK_EQ(m.cpu().instruction_count(), 100u);
+            m.run_instructions(2 * ResetRom::instructions - 100 + tail);
+            CHECK_EQ(m.cpu().instruction_count(), tail);
+            CHECK_EQ(m.cpu().state().cycles, 2 * tail);
+            m.run_instructions(8);
+            CHECK_EQ(m.cpu().instruction_count(), tail + 8);
+            CHECK_EQ(m.bus().read8(0x200), 0xffu);
+            CHECK_EQ(m.piix4().pit().channel_ticks(0), 0u);
+        }
+    }
+}
 
 // End-to-end firmware test: the reference Award image boots the FreeDOS floppy
 // and the shell reaches its command prompt.  This is the regression that caught
