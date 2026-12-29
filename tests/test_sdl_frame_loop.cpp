@@ -533,6 +533,75 @@ TEST(sdl_frame_loop_active_audio_uses_absolute_long_stall_limit_before_render) {
     }
 }
 
+TEST(sdl_voodoo_presentation_controls_and_source_changes) {
+    SdlVoodooPresentation display;
+    std::vector<int> shown;
+    const auto render = [&](int image) { shown.push_back(image); return true; };
+    display.begin_iteration();
+    display.finish(1, true, [&] { return render(1); }); // No swap.
+    display.begin_iteration();
+    display.swap(2, [&] { return render(2); });
+    display.finish(2, true, [&] { return render(2); }); // No duplicate.
+    display.begin_iteration();
+    display.swap(3, [&] { return render(3); });
+    display.finish(4, true, [&] { return render(4); }); // Tick changed pixels.
+    display.begin_iteration();
+    display.swap(5, [&] { return render(5); });
+    display.finish(std::nullopt, true, [&] { return render(6); }); // S3 selected.
+    display.begin_iteration();
+    display.finish(7, true, [&] { return render(7); }); // Restored/other state.
+    display.begin_iteration();
+    display.finish(7, false, [&] { return render(8); }); // Stopping.
+    CHECK((shown == std::vector{1, 2, 3, 4, 5, 6, 7}));
+    CHECK_EQ(display.stats().swaps, 3u);
+    CHECK_EQ(display.stats().presented, 3u);
+    CHECK_EQ(display.stats().dropped, 0u);
+}
+
+TEST(sdl_voodoo_presentation_bounds_overload_and_recovers_latest) {
+    SdlVoodooPresentation display;
+    std::vector<u64> shown;
+    display.begin_iteration();
+    for (u64 i = 1; i <= 100; ++i)
+        display.swap(i, [&] { shown.push_back(i); return true; });
+    display.finish(100, true, [&] { shown.push_back(100); return true; });
+    CHECK((shown == std::vector<u64>{1, 2, 100}));
+    CHECK_EQ(display.stats().swaps, 100u);
+    CHECK_EQ(display.stats().presented, 3u);
+    CHECK_EQ(display.stats().dropped, 97u);
+    display.begin_iteration();
+    display.swap(101, [&] { shown.push_back(101); return true; });
+    display.finish(101, true, [&] { shown.push_back(101); return true; });
+    CHECK_EQ(shown.size(), 4u);
+    CHECK_EQ(shown.back(), 101u);
+}
+
+TEST(sdl_voodoo_presentation_failure_and_invalidation) {
+    SdlVoodooPresentation display;
+    display.begin_iteration();
+    display.swap(1, [] { return false; });
+    display.finish(1, true, [] { return true; }); // Recovery is not a drop.
+    CHECK_EQ(display.stats().presented, 1u);
+    CHECK_EQ(display.stats().dropped, 0u);
+    display.begin_iteration();
+    display.swap(2, [] { return false; });
+    display.swap(3, [] { return false; });
+    display.swap(4, [] { CHECK(false); return true; });
+    display.finish(std::nullopt, true, [] { return true; }); // Switch to S3.
+    CHECK_EQ(display.stats().dropped, 3u);
+    display.begin_iteration();
+    display.swap(5, [] { return false; });
+    display.finish(5, true, [] { return false; });
+    CHECK_EQ(display.stats().dropped, 4u);
+    CHECK_EQ(display.stats().failed_attempts, 5u);
+    display.begin_iteration();
+    display.swap(6, [] { return false; });
+    display.finish(6, false, [] { CHECK(false); return true; }); // Stop, no stale retry.
+    CHECK_EQ(display.stats().swaps, 6u);
+    CHECK_EQ(display.stats().presented, 1u);
+    CHECK_EQ(display.stats().dropped, 5u);
+}
+
 TEST(sdl_frame_loop_recovers_one_delayed_step_on_the_original_timeline) {
     for (auto display : {SdlGuestStep::VoodooSwap, SdlGuestStep::S3, SdlGuestStep::Voodoo}) {
         GuestBatch batch;

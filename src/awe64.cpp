@@ -1182,6 +1182,14 @@ void Awe64::tick(u64 cpu_cycles) {
     }
 }
 
+void Awe64::set_cpu_mhz(u32 mhz) {
+    mhz = mhz ? mhz : 1;
+    if (mhz == cpu_mhz_) return;
+    tick_acc_ = tick_acc_ * u64(mhz) / u64(cpu_mhz_);
+    cpu_mhz_ = mhz;
+    opl3_.set_cpu_mhz(mhz);
+}
+
 void Awe64::render(std::span<i16> out, u32 host_rate, std::span<const i16> cd_in) {
     if (out.size() < 2) return;
     const u32 frames = u32(out.size() / 2);

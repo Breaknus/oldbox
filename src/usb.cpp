@@ -14,6 +14,13 @@ u16 le16_at(const std::vector<u8>& d, std::size_t off) {
 
 Uhci::Uhci(Bus& bus, u32 cpu_mhz) : bus_(bus), cpu_mhz_(cpu_mhz ? cpu_mhz : 1) { reset(); }
 
+void Uhci::set_cpu_mhz(u32 mhz) {
+    mhz = mhz ? mhz : 1;
+    if (mhz == cpu_mhz_) return;
+    ns_rem_ = rescale_clock_remainder(ns_rem_, cpu_mhz_, mhz);
+    cpu_mhz_ = mhz;
+}
+
 void Uhci::reset() {
     command_ = 0;
     status_ = kStsHalted;
