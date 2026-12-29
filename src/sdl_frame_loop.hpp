@@ -12,6 +12,72 @@ struct SdlGuestBatch {
 
 enum class SdlGuestStep { S3, Voodoo, VoodooSwap };
 
+// Track synchronous Voodoo submissions during one host iteration. Keep only
+// revision numbers: the device owns the pixels, so overload cannot accumulate
+// a queue or hold a frame across reset, source changes or console commands.
+class SdlVoodooPresentation {
+public:
+    static constexpr unsigned max_inline_attempts = 2;
+    struct Stats {
+        u64 swaps = 0;
+        u64 presented = 0;
+        u64 dropped = 0;
+        u64 failed_attempts = 0;
+    };
+
+    void begin_iteration() {
+        inline_attempts_ = 0;
+        presented_.reset();
+        pending_.reset();
+    }
+
+    // Each revision represents the surface of one active swap. At most two
+    // inline submissions plus the usual final present can block on vsync.
+    template <typename Render>
+    void swap(u64 revision, Render render) {
+        if (pending_) ++stats_.dropped;
+        pending_ = revision;
+        ++stats_.swaps;
+        if (inline_attempts_ == max_inline_attempts) return;
+        ++inline_attempts_;
+        if (render()) {
+            presented_ = revision;
+            pending_.reset();
+            ++stats_.presented;
+        } else {
+            ++stats_.failed_attempts;
+        }
+    }
+
+    // No Voodoo revision means S3 is selected; always draw that current
+    // source. A failed or skipped latest swap is recovered only if its
+    // borrowed surface is still current and the final render succeeds.
+    template <typename Render>
+    void finish(std::optional<u64> revision, bool running, Render render) {
+        if (running && (!revision || presented_ != revision)) {
+            const bool rendered = render();
+            if (pending_ && pending_ == revision) {
+                if (rendered) {
+                    ++stats_.presented;
+                    pending_.reset();
+                } else {
+                    ++stats_.failed_attempts;
+                }
+            }
+        }
+        if (pending_) ++stats_.dropped;
+        pending_.reset();
+    }
+
+    [[nodiscard]] const Stats& stats() const { return stats_; }
+
+private:
+    unsigned inline_attempts_ = 0;
+    std::optional<u64> presented_;
+    std::optional<u64> pending_;
+    Stats stats_;
+};
+
 // Run the guest portion of one frontend iteration. The step callback submits
 // the audio for that frame and reports the active video output after the step.
 template <typename ServiceEvents, typename Running, typename Paused,
