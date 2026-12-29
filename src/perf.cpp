@@ -361,7 +361,7 @@ std::string Perf::report() const {
 std::string Perf::summary_line() const {
     const PerfStats s = stats();
     if (s.frames == 0) {
-        return std::format("Perf    collecting ({} profiler) - F3 opens the performance panel",
+        return std::format("Perf    collecting ({} profiler) - open the HUD profiler tab for the panel",
                            enabled_ ? "on" : "OFF");
     }
     // Four busiest nodes, idle called out separately: that is enough to see at

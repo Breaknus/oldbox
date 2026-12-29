@@ -71,12 +71,16 @@ struct SystemConfig {
     bool no_sdl_audio = false;
     // Command console: by default stdin is read only when it is a terminal
     // (interactive launch); --console forces it even for a pipe, --no-console
-    // disables it.  The in-window console (F2) is independent of these.
+    // disables it.  The in-window console (HUD tab) is independent of these.
     bool console = false;
     bool no_console = false;
-    // Performance counters and the F3 overlay.  Collection is on by default
-    // (it costs well under 1% of the host frame); --no-perf removes even that,
-    // --perf opens the panel at startup / prints the report on exit.
+    // HUD hotkey in the console "key combo" syntax (default Ctrl+F1).  The
+    // value is validated and stored in canonical form by parse_command_line.
+    std::string hud_key = "ctrl+f1";
+    // Performance counters and the HUD profiler tab.  Collection is on by
+    // default (it costs well under 1% of the host frame); --no-perf removes
+    // even that, --perf opens the profiler tab at startup / prints the report
+    // on exit.
     bool perf = false;
     bool no_perf = false;
     int width = 800;

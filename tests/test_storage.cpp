@@ -3,6 +3,8 @@
 #include "storage.hpp"
 #include "disk_inspect.hpp"
 #include "dma.hpp"
+#include "machine.hpp"
+#include "state.hpp"
 #include "tests/test.hpp"
 #include <algorithm>
 #include <array>
@@ -155,6 +157,72 @@ void append_audio_sector(std::vector<u8>& image, const i16* frames, u32 count) {
         image[off + size_t(i) * 4 + 2] = u8(r);
         image[off + size_t(i) * 4 + 3] = u8(r >> 8);
     }
+}
+
+struct CddaDisc {
+    const std::string stem = unique_stem("cdda transport");
+    const std::string cue = stem + ".cue";
+    const std::string bin = stem + ".bin";
+    const std::string bios = stem + ".bios";
+    const std::string snapshot = stem + ".obx";
+    std::vector<i16> pcm;
+
+    explicit CddaDisc(u32 audio_sectors = 2) : pcm(size_t(audio_sectors) * 588 * 2) {
+        std::vector<u8> image;
+        append_mode1_sector(image, 0, std::vector<u8>(2048, 0));
+        append_mode1_sector(image, 1, std::vector<u8>(2048, 0));
+        for (size_t i = 0; i < pcm.size(); ++i) pcm[i] = i16(1 + i % 30000);
+        for (u32 i = 0; i < audio_sectors; ++i)
+            append_audio_sector(image, pcm.data() + size_t(i) * 588 * 2, 588);
+        write_file(bin, image);
+        const auto sheet = std::format(
+            "FILE \"{}\" BINARY\n"
+            "  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n"
+            "  TRACK 02 AUDIO\n    INDEX 01 00:00:02\n", fs::path(bin).filename().string());
+        write_file(cue, std::vector<u8>(sheet.begin(), sheet.end()));
+        // The integration fixture halts the CPU without executing firmware.
+        write_file(bios, std::vector<u8>(0x10000, 0xFF));
+    }
+
+    ~CddaDisc() {
+        for (const auto& path : {cue, bin, bios, snapshot}) drop(path);
+    }
+
+    SystemConfig config(u32 mhz, bool output = false) const {
+        SystemConfig cfg;
+        cfg.firmware.bios_path = bios;
+        cfg.storage.cdrom_path = cue;
+        cfg.memory.size_mb = 16;
+        cfg.video.voodoo_enabled = false;
+        cfg.sched_mhz = mhz;
+        cfg.headless = true;
+        cfg.no_sdl_audio = !output;
+        cfg.audio.enabled = output;
+        return cfg;
+    }
+};
+
+void play_audio(Bus& bus, u8 start = 2, u8 sectors = 2) {
+    ata_select(bus, 0x170, 0xA0);
+    atapi_packet(bus, 0x170, {0x45, 0, 0, 0, 0, start, 0, 0, sectors, 0, 0, 0});
+}
+
+void pause_audio(Bus& bus, bool pause) {
+    atapi_packet(bus, 0x170, {0x4B, 0, 0, 0, 0, 0, 0, 0, u8(!pause), 0, 0, 0});
+}
+
+void check_audio_position(Bus& bus, u8 status, u32 lba) {
+    atapi_packet(bus, 0x170, {0x42, 0, 0, 1, 0, 0, 0, 0, 16, 0, 0, 0});
+    const auto sub = atapi_read(bus, 0x170, 16);
+    CHECK_EQ(sub[1], status);
+    CHECK_EQ((u32(sub[8]) << 24) | (u32(sub[9]) << 16) | (u32(sub[10]) << 8) | sub[11], lba);
+}
+
+void advance_cdda_machine(Machine& machine, u64 cycles) {
+    machine.cpu().state().halted = true;
+    const auto before = machine.cpu().state().cycles;
+    machine.run_slice((double(cycles) + 0.125) / (machine.sched_mhz() * 1'000'000.0));
+    CHECK_EQ(machine.cpu().state().cycles - before, cycles);
 }
 
 } // namespace
@@ -954,20 +1022,25 @@ TEST(cue_bin_mode1_and_cdda_playback) {
     CHECK(ata.cdrom_audio_playing());
     CHECK_EQ(ata.cdrom_audio_lba(), 2u);
     std::vector<i16> rendered(1176 * 2);
+    ata.tick(2 * 640'000); // two exact sectors at the controller's default 48 MHz
+    CHECK(!ata.cdrom_audio_playing()); // completion precedes consumption
     ata.render_cd_audio(rendered, 44100);
     CHECK_EQ(std::memcmp(rendered.data(), pcm.data(), pcm.size() * sizeof(i16)), 0);
-    CHECK(ata.cdrom_audio_playing());
-    ata.render_cd_audio(rendered, 44100); // observes the end of the play range
-    CHECK(!ata.cdrom_audio_playing());
+    ata.render_cd_audio(rendered, 44100);
+    CHECK(std::all_of(rendered.begin(), rendered.end(), [](i16 v) { return v == 0; }));
 
     // PAUSE/RESUME freezes and restarts the transport position.
     atapi_packet(bus, 0x170, {0x45, 0, 0, 0, 0, 2, 0, 0, 2, 0, 0, 0});
     std::vector<i16> part(100 * 2);
+    ata.tick((100ull * 48'000'000 + 44099) / 44100);
     ata.render_cd_audio(part, 44100);
+    CHECK(std::equal(part.begin(), part.end(), pcm.begin()));
     const u32 before_pause = ata.cdrom_audio_lba();
     atapi_packet(bus, 0x170, {0x4B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
     CHECK(ata.cdrom_audio_paused());
+    ata.tick(2 * 640'000);
     ata.render_cd_audio(part, 44100);
+    CHECK(std::all_of(part.begin(), part.end(), [](i16 v) { return v == 0; }));
     CHECK_EQ(ata.cdrom_audio_lba(), before_pause);
 
     // READ SUB-CHANNEL reports "play in progress" and the current track.
@@ -1001,6 +1074,294 @@ TEST(cue_bin_mode1_and_cdda_playback) {
     CHECK(!ata.cdrom_media_present());
     drop(cue_path);
     drop(bin_path);
+}
+
+
+TEST(cdda_guest_time_machine_transport) {
+    CddaDisc disc;
+    // Sound card absent, sound card present without host pulls, and live mixer.
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        const bool output = mode == 2;
+        auto cfg = disc.config(6, output);
+        cfg.audio.enabled = mode != 0;
+        Machine machine(cfg);
+        auto& bus = machine.bus();
+        auto& ata = machine.ata();
+        constexpr u64 sector_cycles = 80'000; // 6 MHz / 75 sectors per second
+        play_audio(bus);
+        check_audio_position(bus, 0x11, 2);
+        std::vector<i16> block(588 * 2);
+        if (output) {
+            machine.render_audio(block, 44100);
+            CHECK(std::all_of(block.begin(), block.end(), [](i16 v) { return v == 0; }));
+            check_audio_position(bus, 0x11, 2);
+        }
+
+        advance_cdda_machine(machine, sector_cycles - 1);
+        CHECK_EQ(ata.cdrom_audio_lba(), 2u);
+        advance_cdda_machine(machine, 1);
+        CHECK_EQ(ata.cdrom_audio_lba(), 3u);
+        check_audio_position(bus, 0x11, 3);
+        if (output) {
+            machine.render_audio(block, 44100);
+            CHECK(std::equal(block.begin(), block.end(), disc.pcm.begin()));
+            machine.render_audio(block, 44100);
+            CHECK(std::all_of(block.begin(), block.end(), [](i16 v) { return v == 0; }));
+            check_audio_position(bus, 0x11, 3);
+        }
+
+        pause_audio(bus, true);
+        advance_cdda_machine(machine, 2 * sector_cycles);
+        CHECK(ata.cdrom_audio_paused());
+        check_audio_position(bus, 0x12, 3);
+        pause_audio(bus, false);
+        advance_cdda_machine(machine, sector_cycles - 1);
+        CHECK(ata.cdrom_audio_playing());
+        CHECK_EQ(ata.cdrom_audio_lba(), 3u);
+        advance_cdda_machine(machine, 1);
+        CHECK(!ata.cdrom_audio_playing());
+        check_audio_position(bus, 0x13, 4);
+        if (output) {
+            // The last sector must still reach the mixer after transport completion.
+            machine.render_audio(block, 44100);
+            CHECK(std::equal(block.begin(), block.end(), disc.pcm.begin() + block.size()));
+            machine.render_audio(block, 44100);
+            CHECK(std::all_of(block.begin(), block.end(), [](i16 v) { return v == 0; }));
+            check_audio_position(bus, 0x13, 4);
+        }
+        // A short play may start and finish entirely before a host pull.
+        play_audio(bus, 2, 1);
+        advance_cdda_machine(machine, sector_cycles);
+        check_audio_position(bus, 0x13, 3);
+        if (output) {
+            machine.render_audio(block, 44100);
+            CHECK(std::equal(block.begin(), block.end(), disc.pcm.begin()));
+        }
+    }
+}
+
+TEST(cdda_fractional_clock_and_resampling) {
+    CddaDisc disc;
+    for (const u32 mhz : {4u, 7u, 48u, 184u, 1024u}) {
+        Bus bus(2u * 1024 * 1024);
+        IrqLog irq;
+        AtaController ata(bus, irq.ata(), mhz);
+        CHECK(ata.mount_cdrom(disc.cue));
+        play_audio(bus);
+        const u64 hz = u64(mhz) * 1'000'000;
+        const u64 sector_cycles = (hz + 74) / 75;
+        ata.tick(137);
+        ata.tick(sector_cycles - 138);
+        check_audio_position(bus, 0x11, 2);
+        std::vector<i16> prefix(587 * 2);
+        ata.render_cd_audio(std::span(prefix).first(137 * 2), 44100);
+        ata.render_cd_audio(std::span(prefix).subspan(137 * 2), 44100);
+        CHECK(std::equal(prefix.begin(), prefix.end(), disc.pcm.begin()));
+        pause_audio(bus, true);
+        ata.tick(hz);
+        check_audio_position(bus, 0x12, 2);
+        pause_audio(bus, false);
+        ata.tick(1); // one remaining cycle completes an exact audio sector
+        check_audio_position(bus, 0x11, 3);
+        std::array<i16, 2> last{};
+        ata.render_cd_audio(last, 44100);
+        CHECK_EQ(last[0], disc.pcm[prefix.size()]);
+        CHECK_EQ(last[1], disc.pcm[prefix.size() + 1]);
+
+        const u64 end_cycles = (2 * hz + 74) / 75;
+        ata.tick(end_cycles - sector_cycles);
+        check_audio_position(bus, 0x13, 4);
+        std::vector<i16> resampled(640 * 2);
+        // 588 source frames become exactly 640 host frames at 48 kHz.
+        ata.render_cd_audio(std::span(resampled).first(317 * 2), 48000);
+        ata.render_cd_audio(std::span(resampled).subspan(317 * 2), 48000);
+        for (size_t i = 0; i < 640; ++i) {
+            const auto source = (588 + i * 44100 / 48000) * 2;
+            CHECK_EQ(resampled[i * 2], disc.pcm[source]);
+            CHECK_EQ(resampled[i * 2 + 1], disc.pcm[source + 1]);
+        }
+        ata.render_cd_audio(resampled, 48000);
+        CHECK(std::all_of(resampled.begin(), resampled.end(), [](i16 v) { return v == 0; }));
+    }
+}
+
+
+TEST(cdda_packet_edges_and_play_ranges) {
+    CddaDisc disc(4);
+    // Two adjacent audio tracks and a data track immediately after them.
+    const auto cue = std::format(
+        "FILE \"{}\" BINARY\n"
+        "  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n"
+        "  TRACK 02 AUDIO\n    INDEX 01 00:00:02\n"
+        "  TRACK 03 AUDIO\n    INDEX 01 00:00:03\n"
+        "  TRACK 04 MODE1/2352\n    INDEX 01 00:00:04\n", fs::path(disc.bin).filename().string());
+    write_file(disc.cue, std::vector<u8>(cue.begin(), cue.end()));
+    Bus bus(2u * 1024 * 1024);
+    IrqLog irq;
+    AtaController ata(bus, irq.ata());
+    u64 cpu_cycle = 0;
+    ata.set_cd_cycle_source([&] { return cpu_cycle; });
+    CHECK(ata.mount_cdrom(disc.cue));
+    ata_select(bus, 0x170, 0xA0);
+    constexpr u64 sector_cycles = 640'000;
+    cpu_cycle += 183; // PLAY arrives between scheduler ticks
+    // PLAY AUDIO(12) includes the following data track in its range.
+    atapi_packet(bus, 0x170, {0xA5, 0, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0});
+    cpu_cycle += sector_cycles - 1;
+    check_audio_position(bus, 0x11, 2); // packet synchronizes even before tick
+    ++cpu_cycle;
+    check_audio_position(bus, 0x11, 3);
+    ata.tick(sector_cycles + 183);
+    check_audio_position(bus, 0x11, 3); // the tick cannot count the same cycles twice
+    cpu_cycle += sector_cycles;
+    ata.tick(sector_cycles);
+    check_audio_position(bus, 0x13, 4); // stop at the first non-audio sector
+    std::vector<i16> block(1176 * 2);
+    ata.render_cd_audio(block, 44100);
+    CHECK(std::equal(block.begin(), block.end(), disc.pcm.begin()));
+
+    // PLAY AUDIO MSF from 00:02:03 to 00:02:04 (lead-in offset 150).
+    atapi_packet(bus, 0x170, {0x47, 0, 0, 0, 2, 3, 0, 2, 4, 0, 0, 0});
+    cpu_cycle += sector_cycles;
+    ata.tick(sector_cycles);
+    check_audio_position(bus, 0x13, 4);
+    std::vector<i16> sector(588 * 2);
+    ata.render_cd_audio(sector, 44100);
+    CHECK(std::equal(sector.begin(), sector.end(), disc.pcm.begin() + sector.size()));
+}
+
+TEST(cdda_output_queue_is_bounded_and_cleared) {
+    CddaDisc disc(32);
+    Bus bus(2u * 1024 * 1024);
+    IrqLog irq;
+    AtaController ata(bus, irq.ata());
+    CHECK(ata.mount_cdrom(disc.cue));
+    constexpr u64 sector_cycles = 640'000;
+    play_audio(bus, 2, 32);
+    // No host consumer for 20 sectors; retain only the latest 4096 frames.
+    ata.tick(20 * sector_cycles);
+    check_audio_position(bus, 0x11, 22);
+    std::vector<i16> output(8192 * 2, -1);
+    ata.render_cd_audio(output, 44100);
+    const auto latest = disc.pcm.begin() + (20 * 588 - 4096) * 2;
+    CHECK(std::equal(output.begin(), output.begin() + 4096 * 2, latest));
+    CHECK(std::all_of(output.begin() + 4096 * 2, output.end(), [](i16 v) { return v == 0; }));
+    ata.render_cd_audio(output, 44100);
+    CHECK(std::all_of(output.begin(), output.end(), [](i16 v) { return v == 0; }));
+    check_audio_position(bus, 0x11, 22);
+    ata.tick(sector_cycles);
+    std::vector<i16> sector(588 * 2);
+    ata.render_cd_audio(sector, 44100);
+    CHECK(std::equal(sector.begin(), sector.end(), disc.pcm.begin() + 20 * 588 * 2));
+
+    ata.tick(sector_cycles); // deliberately leave this sector queued
+    play_audio(bus, 3, 1);
+    ata.render_cd_audio(sector, 44100);
+    CHECK(std::all_of(sector.begin(), sector.end(), [](i16 v) { return v == 0; }));
+    ata.tick(sector_cycles);
+    ata.render_cd_audio(sector, 44100);
+    CHECK(std::equal(sector.begin(), sector.end(), disc.pcm.begin() + 588 * 2));
+    check_audio_position(bus, 0x13, 4);
+
+    play_audio(bus);
+    ata.tick(sector_cycles);
+    atapi_packet(bus, 0x170, {0x4E, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    ata.tick(sector_cycles);
+    check_audio_position(bus, 0x15, 3);
+    ata.render_cd_audio(sector, 44100);
+    CHECK(std::all_of(sector.begin(), sector.end(), [](i16 v) { return v == 0; }));
+
+    play_audio(bus);
+    ata.tick(sector_cycles);
+    pause_audio(bus, true);
+    ata.render_cd_audio(sector, 44100);
+    CHECK(std::all_of(sector.begin(), sector.end(), [](i16 v) { return v == 0; }));
+    pause_audio(bus, false);
+    ata.tick(sector_cycles);
+    ata.render_cd_audio(sector, 44100);
+    CHECK(std::equal(sector.begin(), sector.end(), disc.pcm.begin() + 588 * 2));
+
+    play_audio(bus);
+    ata.tick(sector_cycles);
+    CHECK(ata.eject_cdrom());
+    CHECK(!ata.cdrom_audio_pending());
+    CHECK(!ata.cdrom_audio_playing());
+    CHECK(ata.mount_cdrom(disc.cue));
+    play_audio(bus);
+    ata.tick(sector_cycles);
+    CHECK(ata.mount_cdrom(disc.cue));
+    CHECK(!ata.cdrom_audio_pending());
+    CHECK(!ata.cdrom_audio_playing());
+    play_audio(bus);
+    ata.tick(sector_cycles);
+    bus.io_write8(0x376, 0x04); // SRST
+    bus.io_write8(0x376, 0x00);
+    CHECK(!ata.cdrom_audio_pending());
+    check_audio_position(bus, 0x15, 0);
+}
+
+TEST(cdda_snapshot_restores_partial_sector_and_legacy_position) {
+    CddaDisc disc;
+    const auto cfg = disc.config(7);
+    Machine machine(cfg);
+    auto& ata = machine.ata();
+    play_audio(machine.bus());
+    advance_cdda_machine(machine, 16'000); // exactly 100.8 source frames into LBA 2
+    machine.save_state(disc.snapshot);
+    const auto native = read_file(disc.snapshot);
+
+    // Recreate the v2 transport record: same layout size, but doubles for
+    // positions and a cached LBA without the cached sector bytes.
+    auto legacy = native;
+    StateWriter current_record;
+    current_record.pod(true); current_record.pod(false); current_record.pod(false);
+    current_record.pod<u64>(2 * 588 + 100); current_record.pod<u64>(4 * 588);
+    current_record.pod<u32>(2); current_record.pod<u32>(4);
+    current_record.pod<u64>(5'600'000);
+    const auto pos = std::search(legacy.begin(), legacy.end(),
+                                 current_record.data().begin(), current_record.data().end());
+    CHECK(pos != legacy.end());
+    if (pos == legacy.end()) return;
+    StateWriter old_record;
+    old_record.pod(true); old_record.pod(false); old_record.pod(false);
+    old_record.pod<double>(2 * 588 + 100.8); old_record.pod<double>(4 * 588);
+    old_record.pod<u32>(2); old_record.pod<u32>(4); old_record.pod<u64>(2);
+    CHECK_EQ(current_record.size(), old_record.size());
+    std::copy(old_record.data().begin(), old_record.data().end(), pos);
+    StateHeader header{};
+    std::memcpy(&header, legacy.data(), sizeof header);
+    const u32 section_version = 2;
+    std::memcpy(legacy.data() + header.header_size, &section_version, sizeof section_version);
+    u32 crc = 0xffffffffu;
+    for (const u8 byte : std::span(legacy).subspan(header.header_size)) {
+        crc ^= byte;
+        for (unsigned bit = 0; bit < 8; ++bit)
+            crc = (crc & 1u) ? (crc >> 1) ^ 0xedb88320u : crc >> 1;
+    }
+    header.payload_crc = crc ^ 0xffffffffu;
+    std::memcpy(legacy.data(), &header, sizeof header);
+
+    for (const auto* bytes : {&native, static_cast<const std::vector<u8>*>(&legacy)}) {
+        // Reload into a machine whose output queue and cache both contain
+        // stale samples, rather than relying on a freshly zeroed controller.
+        advance_cdda_machine(machine, 10'000);
+        write_file(disc.snapshot, *bytes);
+        machine.load_state(disc.snapshot);
+        CHECK(!ata.cdrom_audio_pending());
+        check_audio_position(machine.bus(), 0x11, 2);
+        std::array<i16, 2> sample{};
+        advance_cdda_machine(machine, 31);
+        ata.render_cd_audio(sample, 44100);
+        CHECK_EQ(sample[0], 0);
+        CHECK_EQ(sample[1], 0);
+        advance_cdda_machine(machine, 1);
+        ata.render_cd_audio(sample, 44100);
+        CHECK_EQ(sample[0], disc.pcm[100 * 2]);
+        CHECK_EQ(sample[1], disc.pcm[100 * 2 + 1]);
+        check_audio_position(machine.bus(), 0x11, 2);
+        advance_cdda_machine(machine, (2 * 7'000'000ull + 74) / 75 - 16'032);
+        check_audio_position(machine.bus(), 0x13, 4);
+    }
 }
 
 TEST(cue_multiple_files_are_contiguous) {

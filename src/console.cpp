@@ -170,7 +170,7 @@ constexpr CommandDoc kDocs[] = {
     {"load", "load [FILE]", "restore a machine save state (default: oldbox-quicksave.state)"},
     {"quicksave", "quicksave", "save to oldbox-quicksave.state"},
     {"quickload", "quickload", "restore oldbox-quicksave.state"},
-    {"perf", "perf [report|reset|on|off]", "performance counters (F3 opens the panel)"},
+    {"perf", "perf [report|reset|on|off]", "performance counters (HUD -> profiler tab shows the panel)"},
     {"trace", "trace [status|io SPEC|mmio SPEC|dma SPEC|irq SPEC|on|off|reset|file PATH|limit N|start N|reads on|off|writes on|off|tail [N]]", "I/O, MMIO, DMA and IRQ event tracing"},
     {"pause", "pause", "stop advancing emulated time"},
     {"resume", "resume", "resume emulation"},
@@ -408,7 +408,7 @@ void CommandConsole::help(const std::vector<std::string>& args) {
         emit(std::format("no help for '{}'", args[1]));
         return;
     }
-    emit("OldBox command console (F2 opens/closes it in the emulator window)");
+    emit("OldBox command console (the HUD tab opens/closes it in the emulator window)");
     for (const CommandDoc& d : kDocs) emit(std::format("  {:<42} {}", d.usage, d.summary));
     emit("Tab completes commands and paths; Up/Down browse the history.");
 }
@@ -875,7 +875,7 @@ void CommandConsole::perf_command(const std::vector<std::string>& args) {
     const std::string op = args.size() > 1 ? lower_ascii(args[1]) : "report";
     if (op == "report" || op == "show" || op == "status") {
         emit(counters.report());
-        emit("F3 shows the live panel; 'perf reset' clears the counters, 'perf off' stops collecting.");
+        emit("The HUD profiler tab shows the live panel; 'perf reset' clears the counters, 'perf off' stops collecting.");
     } else if (op == "reset" || op == "clear") {
         counters.reset();
         emit("performance counters reset");
