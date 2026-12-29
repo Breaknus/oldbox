@@ -207,6 +207,18 @@ Piix4::Piix4(Bus& bus, u32 cpu_mhz, u32 memory_mb, ResetFn reset_cb)
 
 Piix4::~Piix4() = default;
 
+void Piix4::set_cpu_mhz(u32 mhz) {
+    mhz = mhz ? mhz : 1;
+    if (mhz != cpu_mhz_) {
+        ns_rem_ = rescale_clock_remainder(ns_rem_, cpu_mhz_, mhz);
+        cpu_mhz_ = mhz;
+    }
+    // Always propagate: a save-state load can have restored the RTC's own
+    // clock to the value from the snapshot and it must follow the machine.
+    pit_.set_cpu_mhz(mhz);
+    rtc_.set_cpu_mhz(mhz);
+}
+
 void Piix4::reset() {
     cfg_[0xcb] = 0x21; // RTCCFG reset value (datasheet 4.1.20)
     pic_.reset();

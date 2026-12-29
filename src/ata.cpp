@@ -581,6 +581,20 @@ void AtaController::set_cd_cycle_source(std::function<u64()> source) {
     rebase_cd_clock();
 }
 
+void AtaController::set_sched_mhz(u32 mhz) {
+    const u64 new_hz = u64(mhz ? mhz : 1) * 1'000'000ull;
+    if (new_hz == cd_clock_hz_) return;
+    if (cd_cycle_source_) sync_cd_clock();
+    for (Channel& channel : channels_) {
+        for (IdeDrive& drive : channel.drives) {
+            CdPlayback& p = drive.cd_play;
+            p.clock_remainder = p.clock_remainder * new_hz / cd_clock_hz_;
+            if (p.clock_remainder >= new_hz) p.clock_remainder %= new_hz;
+        }
+    }
+    cd_clock_hz_ = new_hz;
+}
+
 void AtaController::rebase_cd_clock() {
     if (cd_cycle_source_) cd_last_cycle_ = cd_cycle_source_();
 }

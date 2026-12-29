@@ -2333,6 +2333,14 @@ void S3Trio64::tick(u64 cpu_cycles) {
     }
 }
 
+void S3Trio64::set_cpu_mhz(u32 mhz) {
+    mhz = mhz ? mhz : 1;
+    if (mhz == cpu_mhz_) return;
+    tick_acc_ = tick_acc_ * u64(mhz) / u64(cpu_mhz_);
+    cpu_mhz_ = mhz;
+    update_frame_period();
+}
+
 // ---------------------------------------------------------------------------
 // S3 graphics engine
 // ---------------------------------------------------------------------------
