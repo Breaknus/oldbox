@@ -4,6 +4,13 @@
 
 namespace oldbox {
 
+void Rtc::set_cpu_mhz(u32 mhz) {
+    mhz = mhz ? mhz : 1;
+    if (mhz == cpu_mhz_) return;
+    tick_acc_ = rescale_clock_remainder(tick_acc_, cpu_mhz_, mhz);
+    cpu_mhz_ = mhz;
+}
+
 Rtc::Rtc(Bus& bus, IrqFn irq8) : bus_(bus), irq8_(std::move(irq8)) { reset(); }
 
 void Rtc::reset() {
