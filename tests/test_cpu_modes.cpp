@@ -510,6 +510,125 @@ TEST(mode_v86_iopl_sensitive_instructions_fault) {
     expect({0x0f, 0x00, 0xd8}, 6); // ltr ax
 }
 
+TEST(mode_v86_arpl_fault_frame_and_return) {
+    for (auto code : {std::initializer_list<u8>{0x63, 0xd8},
+                      {0x66, 0x67, 0x2e, 0x63, 0xd8}, {0xf0, 0x63, 0xd8}}) {
+        CpuHarness h;
+        h.make_flat_gdt();
+        install_tss(h);
+        h.state().idtr_base = 0x600; h.state().idtr_limit = 0x7ff;
+        gate(h, 6, 0x08, 0x3000);
+        h.bus.write8(0x3000, 0xcf); // IRETD
+        enter_v86(h, 0x1000, 0x70, 0x2000, 0x800, 3, IF | TF | CF);
+        set_v86_seg(h, 0, 0x3000);
+        set_v86_seg(h, 3, 0x4000);
+        set_v86_seg(h, 4, 0x5000);
+        set_v86_seg(h, 5, 0x6000);
+        h.set_r(0, 0x12340001);
+        h.set_r(3, 0x56780003);
+        const u32 flags = h.eflags();
+        const u32 dr6 = h.state().dr[6];
+        const u64 instructions = h.state().instructions;
+        const u64 cycles = h.state().cycles, tsc = h.state().tsc;
+        h.bytes(code);
+        h.cpu.step();
+
+        CHECK(!h.state().shutdown);
+        CHECK_EQ(h.cpu.last_exception_vector(), 6);
+        CHECK_EQ(h.cpu.last_exception_error(), 0u);
+        CHECK_EQ(h.cpu.last_interrupt(), 6u);
+        CHECK_EQ(h.state().dr[6], dr6); // TF does not produce #DB on a fault
+        CHECK_EQ(int(h.state().mode), int(CpuMode::protected_mode));
+        CHECK_EQ(h.eip(), 0x3000u);
+        CHECK_EQ(h.r(0), 0x12340001u);
+        CHECK_EQ(h.r(3), 0x56780003u);
+        CHECK_EQ(h.r(4), 0x9000u - 9u * 4u); // #UD has no error code
+        CHECK_EQ(h.bus.read32(h.r(4) + 0), 0x1000u);
+        CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x70u);
+        CHECK_EQ(h.bus.read32(h.r(4) + 8), flags);
+        CHECK_EQ(h.bus.read32(h.r(4) + 12), 0x800u);
+        CHECK_EQ(h.bus.read32(h.r(4) + 16), 0x2000u);
+        CHECK_EQ(h.bus.read32(h.r(4) + 20), 0x3000u);
+        CHECK_EQ(h.bus.read32(h.r(4) + 24), 0x4000u);
+        CHECK_EQ(h.bus.read32(h.r(4) + 28), 0x5000u);
+        CHECK_EQ(h.bus.read32(h.r(4) + 32), 0x6000u);
+        CHECK_EQ(h.state().instructions - instructions, 1u);
+        CHECK_EQ(h.state().cycles - cycles, 1u);
+        CHECK_EQ(h.state().tsc - tsc, 1u);
+
+        h.cpu.step(); // IRETD restores the faulting instruction, including prefixes
+        CHECK_EQ(int(h.state().mode), int(CpuMode::virtual86));
+        CHECK_EQ(h.eip(), 0x1000u);
+        CHECK_EQ(h.r(4), 0x800u);
+        CHECK_EQ(h.eflags(), flags);
+    }
+}
+
+TEST(mode_v86_arpl_fetch_fault_priority) {
+    for (bool opcode_fetched : {true, false}) {
+        CpuHarness h;
+        h.make_flat_gdt();
+        install_tss(h);
+        h.state().idtr_base = 0x600; h.state().idtr_limit = 0x7ff;
+        gate(h, 6, 0x08, 0x5000);
+        gate(h, 14, 0x08, 0x5100);
+        h.bus.write32(0x10000, 0x11007); // user, RW, present
+        for (u32 page : {0u, 2u, 3u, 5u, 8u})
+            h.bus.write32(0x11000 + page * 4, page * 0x1000u | 7u);
+        h.bus.write32(0x11000 + 4 * 4, 0); // next code page not present
+        enter_v86(h, 0x3ffe);
+        h.state().cr0 |= 0x80000000u;
+        h.state().cr3 = 0x10000;
+        h.state().cr2 = 0xdeadbeef;
+        h.bytes({0x66, u8(opcode_fetched ? 0x63 : 0x67),
+                 u8(opcode_fetched ? 0xd8 : 0x63)});
+
+        h.cpu.step();
+        CHECK(!h.state().shutdown);
+        CHECK_EQ(h.cpu.last_exception_vector(), opcode_fetched ? 6 : 14);
+        CHECK_EQ(h.cpu.last_exception_error(), opcode_fetched ? 0u : 4u);
+        CHECK_EQ(h.state().cr2, opcode_fetched ? 0xdeadbeefu : 0x4000u);
+        CHECK_EQ(h.eip(), opcode_fetched ? 0x5000u : 0x5100u);
+        CHECK_EQ(h.r(4), 0x9000u - (opcode_fetched ? 9u : 10u) * 4u);
+        CHECK_EQ(h.bus.read32(h.r(4) + (opcode_fetched ? 0u : 4u)), 0x3ffeu);
+    }
+}
+
+TEST(mode_v86_arpl_instruction_length_priority) {
+    for (unsigned prefixes : {14u, 15u}) {
+        CpuHarness h;
+        h.make_flat_gdt();
+        install_tss(h);
+        h.state().idtr_base = 0x600; h.state().idtr_limit = 0x7ff;
+        gate(h, 6, 0x08, 0x3000);
+        gate(h, 13, 0x08, 0x3100);
+        enter_v86(h);
+        for (unsigned i = 0; i < prefixes; ++i) h.emit(0x66);
+        h.bytes({0x63, 0xd8});
+        h.cpu.step();
+
+        CHECK(!h.state().shutdown);
+        CHECK_EQ(h.cpu.last_exception_vector(), prefixes == 14 ? 6 : 13);
+        CHECK_EQ(h.eip(), prefixes == 14 ? 0x3000u : 0x3100u);
+        CHECK_EQ(h.r(4), 0x9000u - (prefixes == 14 ? 9u : 10u) * 4u);
+        CHECK_EQ(h.bus.read32(h.r(4) + (prefixes == 14 ? 0u : 4u)), 0x1000u);
+    }
+}
+
+TEST(mode_v86_arpl_delivery_fault_shuts_down) {
+    CpuHarness h;
+    enter_v86(h);
+    h.state().idtr_limit = 0; // fault while fetching the #UD gate
+    h.bytes({0x63, 0xd8});
+    h.cpu.step();
+    CHECK(h.state().shutdown);
+    CHECK_EQ(h.cpu.last_exception_vector(), 6);
+    CHECK_EQ(h.eip(), 0x1000u);
+    CHECK_EQ(h.r(4), 0x800u);
+    CHECK_EQ(h.state().instructions, 1u);
+    CHECK_EQ(h.state().cycles, 1u);
+}
+
 TEST(mode_v86_far_call_jump_and_segment_loads) {
     CpuHarness h;
     h.reset_real();

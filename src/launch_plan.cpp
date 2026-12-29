@@ -127,6 +127,15 @@ LaunchPlan make_launch_plan(const LaunchContext& context) {
         add_pair(plan, "--vga-bios", context.vga_bios_path);
     if (!context.cmos_image_path.empty() && exists_file(context.cmos_image_path))
         add_pair(plan, "--cmos-image", context.cmos_image_path);
+    if (!context.cpu.empty()) add_pair(plan, "--cpu", context.cpu);
+    if (context.sched_mhz) add_pair(plan, "--sched", std::to_string(context.sched_mhz));
+    if (context.memory_mb) add_pair(plan, "--memory", std::to_string(context.memory_mb));
+    if (!context.hud_key.empty()) add_pair(plan, "--hud-key", context.hud_key);
+    if (!context.audio_enabled) add_arg(plan, "--no-audio");
+    if (!context.voodoo_enabled) add_arg(plan, "--no-voodoo");
+    if (context.voodoo_enabled && context.voodoo_threads)
+        add_pair(plan, "--voodoo-threads", std::to_string(context.voodoo_threads));
+    if (!context.perf_enabled) add_arg(plan, "--no-perf");
     if (context.hdd) add_pair(plan, "--hdd", context.hdd->path);
 
     int primary = context.primary_dump;
@@ -204,13 +213,13 @@ LaunchPlan make_launch_plan(const LaunchContext& context) {
         plan.warnings.push_back("Нет DOS: выберите HDD с DOS/Windows или загрузочную дискету");
 
     // Multi-disc sets: tell the user that other discs can be inserted with the
-    // emulator console (F2 -> cdrom insert / floppy insert).
+    // emulator console (HUD -> Console tab: cdrom insert / floppy insert).
     if (primary_record) {
         int other_cds = 0;
         for (int i = 0; i < static_cast<int>(game.dumps.size()) && i < static_cast<int>(context.found.size()); ++i) {
             if (i != primary && context.found[std::size_t(i)] && game.dumps[std::size_t(i)].media == "cd") ++other_cds;
         }
-        if (other_cds > 0) plan.warnings.push_back("В наборе есть другие CD: сменить диск можно в консоли F2 (cdrom insert)");
+        if (other_cds > 0) plan.warnings.push_back("В наборе есть другие CD: сменить диск можно в консоли HUD (cdrom insert)");
         int other_floppies = 0;
         for (int i = 0; i < static_cast<int>(game.dumps.size()) && i < static_cast<int>(context.found.size()); ++i) {
             if (i != primary && i != context.secondary_dump && context.found[std::size_t(i)] &&
@@ -218,7 +227,7 @@ LaunchPlan make_launch_plan(const LaunchContext& context) {
                 ++other_floppies;
         }
         if (other_floppies > 0 && !boot_floppy_used)
-            plan.warnings.push_back("В наборе есть другие дискеты: сменить диск можно в консоли F2 (floppy insert)");
+            plan.warnings.push_back("В наборе есть другие дискеты: сменить диск можно в консоли HUD (floppy insert)");
     }
 
     plan.playable = attached_media && plan.errors.empty();

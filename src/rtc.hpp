@@ -20,7 +20,7 @@ public:
 
     void reset();
     void tick(u64 cpu_cycles);
-    void set_cpu_mhz(u32 mhz) { cpu_mhz_ = mhz; }
+    void set_cpu_mhz(u32 mhz);
     void set_time(std::tm tm);
     [[nodiscard]] std::tm time() const;
     [[nodiscard]] u8 cmos(u8 index) const { return cmos_[index & 0x7f]; }

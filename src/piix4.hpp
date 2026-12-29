@@ -55,6 +55,9 @@ public:
     // next RCPU 0->1 edge is recognised again.
     void reset_control_state();
     void tick(u64 cpu_cycles);
+    // Live scheduler-clock change: rescales the PM-timer remainder and
+    // propagates the clock to the PIT and the RTC.
+    void set_cpu_mhz(u32 mhz);
 
     [[nodiscard]] Pic& pic() { return pic_; }
     [[nodiscard]] const Pic& pic() const { return pic_; }

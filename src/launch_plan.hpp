@@ -1,4 +1,5 @@
 #pragma once
+#include "common.hpp"
 #include "disk_inspect.hpp"
 #include "game_library.hpp"
 
@@ -20,6 +21,17 @@ struct LaunchContext {
     std::string bios_path;
     std::string vga_bios_path;
     std::string cmos_image_path;
+    // Emulator defaults from the launcher's Settings panel.  Empty/zero
+    // values leave the corresponding option out (useful for tests and for a
+    // legacy launch context).
+    std::string cpu;             // "233" or "333"
+    u32 sched_mhz = 0;
+    u32 memory_mb = 0;
+    std::string hud_key;         // canonical, e.g. "Ctrl+F1"
+    bool audio_enabled = true;   // false adds --no-audio
+    bool voodoo_enabled = true;  // false adds --no-voodoo
+    unsigned voodoo_threads = 0; // 0 leaves --voodoo-threads out
+    bool perf_enabled = true;    // false adds --no-perf
 };
 
 struct LaunchPlan {

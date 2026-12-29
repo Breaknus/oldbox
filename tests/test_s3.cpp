@@ -1,10 +1,13 @@
 // S3 Trio64 tests.
 #include "tests/test.hpp"
 #include "bus.hpp"
+#include "machine.hpp"
 #include "pci.hpp"
 #include "s3_trio64.hpp"
 
+#include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <vector>
 
 using namespace oldbox;
@@ -12,6 +15,25 @@ using namespace oldbox;
 namespace {
 
 constexpr u32 MB = 1024u * 1024u;
+
+struct ScopedPacing {
+    static constexpr const char* name = "OLDBOX_S3_CRTC_PACING";
+    std::optional<std::string> original;
+
+    explicit ScopedPacing(const char* value) {
+        if (const char* current = std::getenv(name)) original = current;
+        set(value);
+    }
+    ~ScopedPacing() { set(original ? original->c_str() : nullptr); }
+
+    static void set(const char* value) {
+#ifdef _WIN32
+        CHECK_EQ(_putenv_s(name, value ? value : ""), 0);
+#else
+        CHECK_EQ(value ? setenv(name, value, 1) : unsetenv(name), 0);
+#endif
+    }
+};
 
 struct Fix {
     Bus bus{0x10000};                 // 64 KiB RAM: keeps A0000 free for VGA
@@ -968,6 +990,7 @@ TEST(s3_engine_image_transfer_from_cpu) {
 }
 
 TEST(s3_tick_and_frame_serial) {
+    ScopedPacing pacing(nullptr);
     Fix f;
     f.s3.set_mode13h();
     const u64 f0 = f.s3.frames();
@@ -978,6 +1001,109 @@ TEST(s3_tick_and_frame_serial) {
     CHECK_EQ(a.serial, f0 + 1);
     f.s3.tick(per * 3);
     CHECK_EQ(f.s3.frames(), f0 + 4);
+}
+
+TEST(s3_pacing_period_and_irq) {
+    const char* values[] = {nullptr, "1", "0",
+#ifndef _WIN32
+        "", // The Windows CRT removes the variable for an empty value.
+#endif
+    };
+    for (const char* value : values) {
+        ScopedPacing pacing(value);
+        const auto period = [value](double hz) { return u64(100.0e6 / (value ? hz : 60.0)); };
+        bool irq = false;
+        Fix f;
+        const u64 text_period = period(28322000.0 / (100 * 9 * 449));
+        CHECK_EQ(f.s3.frame_cycles(), text_period);
+        f.s3.set_mode13h();
+        CHECK_EQ(f.s3.frame_cycles(), period(25175000.0 / (100 * 8 * 449)));
+        f.crtc(0x11, 0x00);
+        f.crtc(0x00, 0x6B); // 112 characters per line
+        CHECK_EQ(f.s3.frame_cycles(), period(25175000.0 / (112 * 8 * 449)));
+        f.s3.set_irq([&](int, bool level) { irq = level; });
+        f.s3.set_interrupt_line(11);
+        f.unlock();
+        f.crtc(0x32, 0x10);
+        f.crtc(0x11, 0x10);
+        f.seq(0x08, 0x06);
+        f.seq(0x12, 0x22);
+        f.seq(0x13, 34);
+        f.w(0x3C2, 0x2F);
+        const u64 pll_period = period((36.0 * 14318180.0 / 8) / (112 * 8 * 449));
+        f.s3.tick(pll_period - 1);
+        CHECK_EQ(f.s3.frames(), 0u);
+        CHECK(!irq);
+        f.s3.tick(1);
+        CHECK_EQ(f.s3.frames(), 1u);
+        CHECK(irq);
+        CHECK_EQ(f.s3.frame_cycles(), pll_period);
+        f.s3.reset();
+        CHECK_EQ(f.s3.frame_cycles(), text_period);
+    }
+}
+
+TEST(s3_pacing_is_selected_per_card_at_construction) {
+    ScopedPacing pacing(nullptr);
+    Fix fixed;
+    ScopedPacing::set("0");
+    Fix crtc;
+    const u64 fixed_cycles = 100000000 / 60;
+    const u64 crtc_cycles = u64(100.0e6 / (28322000.0 / (100 * 9 * 449)));
+    fixed.s3.tick(fixed_cycles - 1);
+    CHECK_EQ(fixed.s3.frames(), 0u);
+    fixed.s3.reset();
+    CHECK_EQ(fixed.s3.frame_cycles(), fixed_cycles);
+    ScopedPacing::set(nullptr);
+    crtc.s3.tick(crtc_cycles);
+    CHECK_EQ(crtc.s3.frames(), 1u);
+    crtc.s3.reset();
+    CHECK_EQ(crtc.s3.frame_cycles(), crtc_cycles);
+}
+
+TEST(s3_pacing_snapshot_keeps_destination_clock_and_saved_phase) {
+    struct Files {
+        std::filesystem::path dir = std::filesystem::path("temp") /
+            std::format("s3-pacing-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+        Files() {
+            if (!std::filesystem::create_directories(dir)) throw Error("S3 test directory exists");
+        }
+        ~Files() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } files;
+    SystemConfig cfg;
+    cfg.firmware.bios_path = (files.dir / "bios.bin").string();
+    // No instructions execute in this fixture.
+    write_file(cfg.firmware.bios_path, std::vector<u8>(0x10000, 0xff));
+    cfg.memory.size_mb = 16;
+    cfg.video.voodoo_enabled = cfg.audio.enabled = false;
+    cfg.sched_mhz = 100;
+    const auto path = (files.dir / "state.obx").string();
+    constexpr u64 phase = 12345;
+    for (bool use_crtc : {false, true}) {
+        ScopedPacing pacing(use_crtc ? "1" : nullptr);
+        Machine source(cfg);
+        source.s3().set_mode13h();
+        source.s3().tick(phase);
+        source.save_state(path);
+        const auto check_load = [&](Machine& m, bool crtc) {
+            m.load_state(path);
+            const u64 cycles = u64(100.0e6 / (crtc ? 25175000.0 / (100 * 8 * 449) : 60.0));
+            m.s3().tick(cycles - phase - 1);
+            CHECK_EQ(m.s3().frames(), 0u);
+            m.s3().tick(1);
+            CHECK_EQ(m.s3().frames(), 1u);
+            CHECK_EQ(m.s3().frame_cycles(), cycles);
+        };
+        source.s3().reset();
+        check_load(source, use_crtc);
+        ScopedPacing::set(use_crtc ? nullptr : "1");
+        Machine target(cfg);
+        ScopedPacing::set(use_crtc ? "1" : nullptr);
+        check_load(target, !use_crtc);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1410,6 +1536,7 @@ TEST(s3_cr22_latch_and_cr24_attribute_status) {
 }
 
 TEST(s3_clock_synthesis_pll_and_refresh) {
+    ScopedPacing pacing(nullptr);
     Fix f;
     f.seq(0x08, 0x06);                 // unlock SR9-SR18
     // DCLK PLL: M=34, N=2, R=1 -> 36*14.31818MHz / (4*2) = 64.43 MHz.
