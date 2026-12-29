@@ -1262,7 +1262,7 @@ int run_sdl_frontend(Machine& machine) {
         while (running() && SDL_PollEvent(&e)) handle_event(st, machine, e);
         if (use_stdin_console && running()) drain_stdin(st, *feed);
     };
-    u64 next_frame = SDL_GetTicksNS();
+    SdlFramePacing pacing{SDL_GetTicksNS(), 0, st.audio && machine.audio()};
     u64 title_timer = 0;
     SdlVoodooPresentation presentation;
     while (running()) {
@@ -1273,23 +1273,28 @@ int run_sdl_frontend(Machine& machine) {
         const u64 cycles_before = machine.cpu().state().cycles;
         const u64 instr_before = machine.cpu().instruction_count();
         perf().begin_frame();
-        const auto batch = run_sdl_guest_frames(next_frame, service_events, running,
+        const auto batch = run_sdl_guest_frames(pacing, service_events, running,
             [&] { return console.paused(); },
             [&] {
                 auto* voodoo = machine.voodoo();
                 const u64 swap_before = voodoo ? voodoo->display_swap_generation() : 0;
+                u64 run_ns = 0;
                 {
                     Voodoo::ScopedDisplayConsumer consumer(voodoo, [&](const VideoFrame& f, u64 revision) {
                         presentation.swap(revision, [&] { return render_frame(st, machine, console, f); });
                     });
+                    const u64 begin = SDL_GetTicksNS();
                     machine.run_frame();
+                    const u64 end = SDL_GetTicksNS();
+                    run_ns = end >= begin ? end - begin : 0;
                 }
                 push_audio(st, machine);
                 if (voodoo && machine.active_video() == voodoo) {
-                    return voodoo->display_swap_generation() != swap_before
+                    const auto display = voodoo->display_swap_generation() != swap_before
                         ? SdlGuestStep::VoodooSwap : SdlGuestStep::Voodoo;
+                    return SdlStepResult{display, run_ns};
                 }
-                return SdlGuestStep::S3;
+                return SdlStepResult{SdlGuestStep::S3, run_ns};
             }, SDL_GetTicksNS);
         auto* voodoo = machine.voodoo();
         const std::optional<u64> revision = voodoo && machine.active_video() == voodoo
@@ -1324,7 +1329,7 @@ int run_sdl_frontend(Machine& machine) {
             }
             const u64 now = SDL_GetTicksNS();
             PerfScope scope(PerfNode::Idle);
-            if (const u64 delay = pace_sdl_frame(next_frame, now, batch.deferred_frames))
+            if (const u64 delay = pace_sdl_frame(pacing, now, batch))
                 SDL_DelayNS(delay);
         }
         if (batch.frames_run > 0) {

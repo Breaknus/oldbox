@@ -1897,10 +1897,10 @@ void Cpu::run_cycles(u64 cycles) {
 }
 
 Cpu::InstructionResult Cpu::execute_instruction() {
-    // First byte of a CS32 instruction. No prefixes or observable bus cycles
-    // have been consumed. The probe never walks a page table or touches a device.
+    // First byte of a protected-mode instruction. No prefixes or observable bus
+    // cycles have been consumed. The probe never walks a page table or touches a device.
     const u32 ip = state_.eip;
-    const u8* code = opsize32_ ? lookup_code_ram<8>(ip, state_.seg[1].limit) : nullptr;
+    const u8* code = in_protected_mode() ? lookup_code_ram<8>(ip, state_.seg[1].limit) : nullptr;
     if (!code) [[unlikely]] {
         save_restart_image();
         return execute_one();
@@ -1908,9 +1908,9 @@ Cpu::InstructionResult Cpu::execute_instruction() {
 
     auto& entry = decode_cache_[(ip ^ (ip >> 12)) & (decode_cache_.size() - 1)];
     const u64 live = u64(le32(code)) | (u64(le32(code + 4)) << 32);
-    const bool hit = (live & entry.byte_mask) == entry.encoding;
+    const bool hit = entry.cs32 == opsize32_ && (live & entry.byte_mask) == entry.encoding;
     if (!hit) [[unlikely]] {
-        entry = decode_ram_instruction(code);
+        entry = decode_ram_instruction(code, opsize32_);
         entry.byte_mask = ~u64(0) >> (8 * (8 - entry.length));
         entry.encoding = live & entry.byte_mask;
     }
@@ -1922,9 +1922,9 @@ Cpu::InstructionResult Cpu::execute_instruction() {
         return execute_opcode(entry.opcode);
     }
     decode_cache_hits_ += hit;
-    // Guarded register/branch forms cannot access devices or raise a fault;
-    // every possible fault on a decoded form still takes a restart image.
-    if (entry.mod != 3 || entry.op == DecodedOp::lea) save_restart_image();
+    // Guarded register/branch forms and valid LEA cannot raise a fault;
+    // memory operands and invalid register-form LEA need a restart image.
+    if (entry.op == DecodedOp::lea ? entry.mod == 3 : entry.mod != 3) save_restart_image();
     state_.eip = ip + entry.length;
     instruction_bytes_ = entry.length;
     last_opcode_ = entry.opcode;
@@ -1937,7 +1937,7 @@ void Cpu::execute_decoded(const DecodedInstruction& entry) {
     const auto op = entry.op;
     const int size = entry.size;
     if (op == DecodedOp::jcc) {
-        if (cond(entry.opcode & 15)) state_.eip += entry.literal;
+        if (cond(entry.opcode & 15)) state_.eip = near_ip(state_.eip + entry.literal);
         return;
     }
     if (op == DecodedOp::mov_imm) {
@@ -1946,10 +1946,10 @@ void Cpu::execute_decoded(const DecodedInstruction& entry) {
     }
     if (op == DecodedOp::incdec) {
         const bool increment = (entry.opcode & 8) == 0;
-        const u32 a = state_.gpr[entry.reg];
+        const u32 a = read_reg_index(entry.reg, size);
         const u32 r = increment ? a + 1 : a - 1;
-        set_incdec(a, r, 4, increment);
-        state_.gpr[entry.reg] = r;
+        set_incdec(a, r, size, increment);
+        write_reg_index(entry.reg, r, size);
         return;
     }
 
@@ -1960,8 +1960,12 @@ void Cpu::execute_decoded(const DecodedInstruction& entry) {
     m.is_register = entry.mod == 3;
     if (!m.is_register) {
         m.offset = entry.literal;
-        if (entry.base < 8) m.offset += state_.gpr[entry.base];
-        if (entry.index != 4) m.offset += state_.gpr[entry.index] << entry.scale;
+        if (entry.cs32) {
+            if (entry.base < 8) m.offset += state_.gpr[entry.base];
+            if (entry.index != 4) m.offset += state_.gpr[entry.index] << entry.scale;
+        } else if (entry.mod != 0 || entry.rm != 6) {
+            m.offset = (m.offset + modrm_offset_16(entry.rm)) & 0xffffu;
+        }
         resolve_modrm_segment(m, SegReg(entry.segment), op != DecodedOp::lea);
     }
     switch (op) {
