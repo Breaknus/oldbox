@@ -4496,6 +4496,155 @@ TEST(cpu_jit_new_instruction_forms_leave_unsupported_to_interpreter) {
     }
 }
 
+TEST(cpu_jit_cached_memory_access_uses_live_ds_and_ss_bases) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    for (auto* h : {&native, &interp}) {
+        install_gate(*h, 13);
+        h->set_r(6, 0x4000);
+        h->set_r(5, 0x4000);
+        h->bytes({
+            0x8b, 0x5d, 0x00, // mov ebx,[ebp] (SS)
+            0x8b, 0x06,       // mov eax,[esi] (DS)
+            0x89, 0x5e, 0x04, // mov [esi+4],ebx
+            0x89, 0x45, 0x04, // mov [ebp+4],eax
+            0xeb, 0xf3,       // jmp 1000h
+        });
+    }
+    for (u32 base : {0x10000u, 0x30000u}) {
+        for (auto* h : {&native, &interp}) {
+            auto& ds = h->state().seg[unsigned(SegReg::ds)];
+            auto& ss = h->state().seg[unsigned(SegReg::ss)];
+            ds.base = base;
+            ss.base = base + 0x10000;
+            if (base == 0x30000) {
+                ds.access = ss.access = 0x97; // expand-down writable data
+                ds.limit = ss.limit = 0x3fff;
+            }
+            h->mem().write32(base + 0x4000, base + 1);
+            h->mem().write32(base + 0x14000, base + 2);
+        }
+        if (base == 0x10000) CHECK(!native.cpu.try_jit_block(64));
+        check_native_steps(native, interp, 5);
+        CHECK_EQ(native.eip(), 0x1000u);
+        CHECK_EQ(native.r(0), base + 1);
+        CHECK_EQ(native.r(3), base + 2);
+        CHECK_EQ(native.mem().read32(base + 0x4004), base + 2);
+        CHECK_EQ(native.mem().read32(base + 0x14004), base + 1);
+        CHECK_EQ(native.mem().read32(base + 0x4004), interp.mem().read32(base + 0x4004));
+        CHECK_EQ(native.mem().read32(base + 0x14004), interp.mem().read32(base + 0x14004));
+    }
+    CHECK_EQ(native.mem().read32(0x14004), 0x10002u);
+    CHECK_EQ(native.mem().read32(0x24004), 0x10001u);
+    for (auto* h : {&native, &interp})
+        h->state().seg[unsigned(SegReg::ds)].limit = 0x4000;
+    check_native_steps(native, interp, 1); // DS read now fails the expand-down limit
+    CHECK_EQ(native.eip(), 0x1003u);
+    for (auto* h : {&native, &interp}) {
+        h->cpu.step();
+        CHECK_EQ(h->cpu.last_exception_vector(), 13);
+        CHECK_EQ(h->eip(), 0x1100u);
+        CHECK_EQ(h->mem().read32(0x40000 + h->r(4) + 4), 0x1003u);
+    }
+    check_cpu(native, interp);
+}
+
+TEST(cpu_jit_memory_alu_read_and_rmw_permissions_on_cached_block) {
+    for (bool paging : {false, true}) {
+        CpuHarness native, interp;
+        interp.cpu.set_jit_enabled(false);
+        for (auto* h : {&native, &interp}) {
+            if (paging) {
+                h->state().cr0 |= 0x80010000u; // paging and supervisor write protection
+                h->state().cr3 = 0x8000;
+                h->mem().write32(0x8000, 0x9003);
+                h->mem().write32(0x9000, 0x0003); // GDT and IDT
+                h->mem().write32(0x9004, 0x1003); // code
+                h->mem().write32(0x900c, 0x3003); // data
+                h->mem().write32(0x9010, 0x4003); // stack
+            }
+            install_gate(*h, paging ? 14 : 13);
+            h->set_r(6, 0x3000);
+            h->bytes({
+                0x03, 0x06, // add eax,[esi] (memory read)
+                0x85, 0x06, // test [esi],eax (memory read)
+                0x39, 0x06, // cmp [esi],eax (memory read)
+                0x01, 0x06, // add [esi],eax (memory RMW)
+                0xeb, 0xf6, // jmp 1000h
+            });
+            run_to(*h, 100);
+            CHECK_EQ(h->eip(), 0x1000u);
+            h->set_r(0, 5);
+            h->mem().write32(0x3000, 3);
+            if (paging) {
+                h->mem().write32(0x900c, 0x3001);
+                h->cpu.invalidate_tlb_page(0x3000);
+                CHECK_EQ(h->physical(0x3000), 0x3000u); // read-only TLB hit
+            } else {
+                h->state().seg[unsigned(SegReg::ds)].access = 0x90; // read-only data
+            }
+        }
+        CHECK(native.cpu.jit_stats().blocks > 0);
+        check_native_steps(native, interp, 3);
+        CHECK_EQ(native.eip(), 0x1006u);
+        CHECK_EQ(native.r(0), 8u);
+        CHECK_EQ(native.mem().read32(0x3000), 3u);
+        for (auto* h : {&native, &interp}) {
+            h->cpu.step();
+            CHECK_EQ(h->cpu.last_exception_vector(), paging ? 14 : 13);
+            CHECK_EQ(h->eip(), 0x1100u);
+            CHECK_EQ(h->mem().read32(h->r(4) + 4), 0x1006u);
+            CHECK_EQ(h->mem().read32(0x3000), 3u);
+        }
+        check_cpu(native, interp);
+    }
+}
+
+TEST(cpu_jit_x87_memory_width_and_page_crossing_on_cached_block) {
+    CpuHarness native, interp;
+    interp.cpu.set_jit_enabled(false);
+    constexpr u64 input = std::bit_cast<u64>(2.5);
+    constexpr u64 output = std::bit_cast<u64>(1.25);
+    for (auto* h : {&native, &interp}) {
+        h->state().seg[unsigned(SegReg::ds)].base = 0x10000;
+        h->state().seg[unsigned(SegReg::ss)].base = 0x20000;
+        h->set_r(6, 0x3400);
+        h->set_r(5, 0x3400);
+        h->mem().write32(0x13400, std::bit_cast<u32>(1.25f));
+        h->mem().write32(0x23400, u32(input));
+        h->mem().write32(0x23404, u32(input >> 32));
+        h->bytes({
+            0xd9, 0x06,       // fld dword [esi]
+            0xdd, 0x5d, 0x08, // fstp qword [ebp+8]
+            0xdd, 0x45, 0x00, // fld qword [ebp]
+            0xd9, 0x5e, 0x04, // fstp dword [esi+4]
+            0xeb, 0xf3,       // jmp 1000h
+        });
+    }
+    CHECK(!native.cpu.try_jit_block(64));
+    check_native_steps(native, interp, 5);
+    CHECK_EQ(native.eip(), 0x1000u);
+    for (auto* h : {&native, &interp}) {
+        CHECK_EQ(h->mem().read32(0x23408), u32(output));
+        CHECK_EQ(h->mem().read32(0x2340c), u32(output >> 32));
+        CHECK_EQ(h->mem().read32(0x13404), std::bit_cast<u32>(2.5f));
+        h->set_r(5, 0x3ff4); // qword store crosses the page, dword would fit
+        h->mem().write32(0x23ffc, 0x12345678);
+        h->mem().write32(0x24000, 0x87654321);
+    }
+    check_native_steps(native, interp, 1);
+    CHECK_EQ(native.eip(), 0x1002u);
+    for (auto* h : {&native, &interp}) {
+        CHECK_EQ(h->mem().read32(0x23ffc), 0x12345678u);
+        CHECK_EQ(h->mem().read32(0x24000), 0x87654321u);
+        h->cpu.step(); // interpreter completes the cross-page store once
+        CHECK_EQ(h->mem().read32(0x23ffc), u32(output));
+        CHECK_EQ(h->mem().read32(0x24000), u32(output >> 32));
+        CHECK_EQ(h->eip(), 0x1005u);
+    }
+    check_cpu(native, interp);
+}
+
 TEST(cpu_jit_near_jcc_conditions_and_deadlines) {
     CpuHarness native, interp;
     interp.cpu.set_jit_enabled(false);
