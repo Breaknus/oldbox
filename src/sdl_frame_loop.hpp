@@ -18,6 +18,7 @@ struct SdlGuestBatch {
     int deferred_frames = 0;
     u64 recoverable_lag = 0; // Before render, excluding unexplained new lag.
     bool paused = false;
+    bool sample_s3_render = false;
 };
 
 enum class SdlGuestStep { S3, Voodoo, VoodooSwap };
@@ -97,7 +98,8 @@ struct SdlStepResult {
 // the audio for that frame and reports the active video output after the step.
 template <typename ServiceEvents, typename Running, typename Paused,
           typename Step, typename Clock>
-SdlGuestBatch run_sdl_guest_frames(SdlFramePacing& pacing, ServiceEvents service_events,
+SdlGuestBatch run_sdl_guest_frames(SdlFramePacing& pacing, u64 previous_s3_render_ns,
+                                   ServiceEvents service_events,
                                    Running running, Paused paused, Step step, Clock clock) {
     constexpr int max_frames = 3;
     constexpr int max_s3_frames = 2;
@@ -133,11 +135,17 @@ SdlGuestBatch run_sdl_guest_frames(SdlFramePacing& pacing, ServiceEvents service
             pacing.carried_lag = 0;
             return batch;
         }
-        // Limit batching when S3 is displaying; recheck the output after
-        // every step so that switching to Voodoo retains swap-driven pacing.
-        const bool present_now = display == SdlGuestStep::VoodooSwap ||
-            (display == SdlGuestStep::S3 && batch.frames_run >= max_s3_frames);
         const u64 now = clock();
+        const bool long_stall = now > next_frame + stall_ns;
+        if (display != SdlGuestStep::S3) previous_s3_render_ns = 0;
+        // If the guest step can fit in a frame period but the last S3 render
+        // would exhaust its remaining budget, amortize this expensive render
+        // over up to two due steps. Guest-bound lag still presents each step.
+        const bool render_bound = run_ns < sdl_frame_ns &&
+            previous_s3_render_ns > sdl_frame_ns - run_ns;
+        const bool present_now = display == SdlGuestStep::VoodooSwap ||
+            (display == SdlGuestStep::S3 &&
+             (!render_bound || batch.frames_run >= max_s3_frames || long_stall));
         if (!present_now && batch.frames_run < max_frames && now >= next_frame) continue;
 
         // A long stall (debugger, window drag) must not become a burst of
@@ -159,15 +167,19 @@ SdlGuestBatch run_sdl_guest_frames(SdlFramePacing& pacing, ServiceEvents service
                 batch.deferred_frames = max_frames - batch.frames_run;
             }
         }
+        batch.sample_s3_render = display == SdlGuestStep::S3 && !long_stall;
         return batch;
     }
 }
 
-inline u64 pace_sdl_frame(SdlFramePacing& pacing, u64 now, const SdlGuestBatch& batch) {
+inline u64 pace_sdl_frame(SdlFramePacing& pacing, u64 now, const SdlGuestBatch& batch,
+                          u64 render_ns, u64& previous_s3_render_ns) {
+    previous_s3_render_ns = batch.sample_s3_render ? render_ns : 0;
     auto& next_frame = pacing.next_frame;
     if (batch.paused) {
         next_frame = now;
         pacing.carried_lag = 0;
+        previous_s3_render_ns = 0;
         return 0;
     }
     if (next_frame > now) {
@@ -186,6 +198,7 @@ inline u64 pace_sdl_frame(SdlFramePacing& pacing, u64 now, const SdlGuestBatch& 
     if (lag > prior_lag + lag_limit) {
         next_frame = now;
         pacing.carried_lag = 0;
+        previous_s3_render_ns = 0;
     } else if (!pacing.audio_active) {
         // Bound recovery to about 60 overdue steps during sustained overload,
         // dropping only the excess instead of repeatedly discarding all debt.
