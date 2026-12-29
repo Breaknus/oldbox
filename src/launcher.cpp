@@ -6,6 +6,7 @@
 #include "disk_inspect.hpp"
 #include "game_library.hpp"
 #include "hdd_format.hpp"
+#include "hotkey.hpp"
 #include "icon_rgba.inc"
 #include "launch_plan.hpp"
 #include "scan_process.hpp"
@@ -243,6 +244,10 @@ struct App {
     std::vector<std::string> scan_trio;
     std::vector<std::string> scan_trio_captions;
     bool theme_overlay = false;
+    // The Settings overlay is the single place for theme, emulator defaults
+    // and the HUD hotkey.  hud_key_capture waits for the next key combination.
+    bool settings_overlay = false;
+    bool hud_key_capture = false;
     // "Create empty HDD" dialog state: chosen size in MB, file-name field and
     // the slider geometry while it is drawn (a press on the track jumps there
     // and holding the button drags the knob, like the file-browser scrollbar).
@@ -950,6 +955,14 @@ LaunchPlan plan_for_game(App& app, const GameRecord& game) {
     context.bios_path = app.bios_path;
     context.vga_bios_path = app.vga_bios_path;
     context.cmos_image_path = app.cmos_path;
+    context.cpu = app.settings.cpu;
+    context.sched_mhz = app.settings.sched_mhz;
+    context.memory_mb = app.settings.memory_mb;
+    context.hud_key = app.settings.hud_key;
+    context.audio_enabled = app.settings.audio_enabled;
+    context.voodoo_enabled = app.settings.voodoo_enabled;
+    context.voodoo_threads = app.settings.voodoo_threads;
+    context.perf_enabled = app.settings.perf_counters;
     return make_launch_plan(context);
 }
 
@@ -965,6 +978,8 @@ void open_game(App& app, int index) {
     app.gallery_captions.clear();
     app.gallery_title.clear();
     app.theme_overlay = false;
+    app.settings_overlay = false;
+    app.hud_key_capture = false;
     configure_game_targets(app, index);
     app.screen = Screen::Game;
 }
@@ -2074,7 +2089,7 @@ void render_library(App& app) {
     app.text.draw(12, 704.0f, 36.0f,
                   "Игр: " + std::to_string(app.library.games.size()) + "  ·  образов: " + std::to_string(app.found.size()),
                   kMuted);
-    draw_button(app, Rect{846.0f, 22.0f, 108.0f, 42.0f}, "Тема", 0, false, "theme_open");
+    draw_button(app, Rect{846.0f, 22.0f, 108.0f, 42.0f}, "Настройки", 0, false, "settings_open");
     draw_button(app, Rect{968.0f, 22.0f, 152.0f, 42.0f}, "Импорт игры", 1, false, "import_new");
     draw_button(app, Rect{1130.0f, 22.0f, 126.0f, 42.0f}, "Образы…", 0, false, "folder_pick");
     draw_checkbox_toggle(app, Rect{32.0f, 88.0f, 300.0f, 28.0f}, "Показывать только игры CD",
@@ -2221,7 +2236,7 @@ void render_game(App& app) {
     SDL_RenderLine(app.renderer, 0, 64, kWidth, 64);
     draw_button(app, Rect{24.0f, 15.0f, 138.0f, 34.0f}, "‹ Библиотека", 2, false, "back_library");
     app.text.draw(16, 182.0f, 20.0f, "Карточка игры", kAccent, true);
-    draw_button(app, Rect{868.0f, 15.0f, 112.0f, 34.0f}, "Тема", 0, false, "theme_open");
+    draw_button(app, Rect{868.0f, 15.0f, 112.0f, 34.0f}, "Настройки", 0, false, "settings_open");
     draw_button(app, Rect{994.0f, 15.0f, 112.0f, 34.0f}, "Образы…", 0, false, "folder_pick");
     draw_button(app, Rect{1118.0f, 15.0f, 138.0f, 34.0f}, "Изменить", 0, false, "import_edit");
 
@@ -2532,7 +2547,7 @@ void render_import(App& app) {
     SDL_RenderLine(app.renderer, 0, 64, kWidth, 64);
     draw_button(app, Rect{24.0f, 15.0f, 118.0f, 34.0f}, "‹ Назад", 2, false, "cancel_import");
     app.text.draw(26, 170.0f, 16.0f, app.import_edit ? "Редактирование игры" : "Импорт игры", kAccent, true);
-    draw_button(app, Rect{1124.0f, 15.0f, 132.0f, 34.0f}, "Тема", 0, false, "theme_open");
+    draw_button(app, Rect{1124.0f, 15.0f, 132.0f, 34.0f}, "Настройки", 0, false, "settings_open");
 
     app.text.draw(12, 24.0f, 70.0f, "Сканы · поворот и обрезка выполняются автоматически", kMuted);
     const Rect panels[3] = {Rect{24.0f, 92.0f, 316.0f, 186.0f}, Rect{24.0f, 286.0f, 316.0f, 186.0f},
@@ -2870,6 +2885,138 @@ void render_gallery_overlay(App& app) {
                            kFaint);
 }
 
+void render_settings_overlay(App& app) {
+    if (!app.settings_overlay) return;
+    const Rect panel{90.0f, 34.0f, 1100.0f, 640.0f};
+    fill_panel(app.renderer, Rect{0.0f, 0.0f, kWidth, kHeight}, 0.0f,
+               with_alpha(gTheme.background_bottom, 210), with_alpha(gTheme.background_bottom, 210), false);
+    add_hotspot(app, Rect{0.0f, 0.0f, kWidth, kHeight}, "settings_close");
+    fill_panel(app.renderer, panel, 0.0f, kPanel, kAccentDark, true);
+    add_hotspot(app, panel, "noop");
+    app.text.draw(22, panel.x + 28.0f, panel.y + 12.0f, "Настройки", kAccent, true);
+    app.text.draw(11, panel.x + 28.0f, panel.y + 46.0f,
+                  "Тема, параметры запуска эмулятора и горячая клавиша HUD — сохраняются автоматически", kMuted);
+    draw_button(app, Rect{panel.x + panel.w - 52.0f, panel.y + 12.0f, 36.0f, 34.0f}, "×", 2, false,
+                "settings_close");
+    fill_rect(app.renderer, Rect{panel.x + 28.0f, panel.y + 76.0f, panel.w - 56.0f, 1.0f},
+              with_alpha(kBorder, 200));
+    draw_button(app, Rect{panel.x + panel.w - 146.0f, panel.y + panel.h - 44.0f, 118.0f, 32.0f}, "Готово", 1,
+                false, "settings_close");
+    app.text.draw(11, panel.x + 28.0f, panel.y + panel.h - 36.0f,
+                  "Изменения применятся при следующем запуске игры из лаунчера", kFaint);
+
+    const float col_w = (panel.w - 56.0f - 24.0f) * 0.5f;
+    const float lx = panel.x + 28.0f;
+    const float rx = lx + col_w + 24.0f;
+    float y = panel.y + 88.0f;
+    auto section = [&](float x, float yy, const std::string& title) {
+        app.text.draw(10, x, yy, title, kAccent, true);
+    };
+
+    // ---- left column: appearance and HUD ---------------------------------
+    section(lx, y, "ОФОРМЛЕНИЕ");
+    const ThemeDefinition& theme = theme_definitions()[std::size_t(current_theme_index())];
+    const Rect theme_card{lx, y + 18.0f, col_w, 112.0f};
+    fill_panel(app.renderer, theme_card, 0.0f, kPanelLight, kBorder, false);
+    add_hotspot(app, theme_card, "noop");
+    app.text.draw_clipped(17, theme_card.x + 16.0f, theme_card.y + 10.0f, theme.name, kAccent,
+                          theme_card.w - 170.0f, true);
+    app.text.draw_clipped(11, theme_card.x + 16.0f, theme_card.y + 38.0f, theme.description, kMuted,
+                          theme_card.w - 150.0f);
+    {
+        const SDL_Color* palette[4] = {&theme.colors.background_top, &theme.colors.panel_light,
+                                       &theme.colors.accent, &theme.colors.accent_dark};
+        const float sw = 22.0f, gap = 6.0f;
+        const float sx = theme_card.x + theme_card.w - 16.0f - (4.0f * sw + 3.0f * gap);
+        for (int i = 0; i < 4; ++i) {
+            const Rect swatch{sx + float(i) * (sw + gap), theme_card.y + 12.0f, sw, sw};
+            fill_rounded(app.renderer, swatch, 0.0f, kBorder, kBorder);
+            fill_rounded(app.renderer, swatch.inset(1.0f), 0.0f, *palette[i], *palette[i]);
+        }
+    }
+    draw_button(app, Rect{theme_card.x + 16.0f, theme_card.y + 70.0f, 148.0f, 30.0f}, "Список тем…", 0, false,
+                "settings_theme_list");
+    draw_button(app, Rect{theme_card.x + theme_card.w - 82.0f, theme_card.y + 70.0f, 32.0f, 30.0f}, "‹", 0,
+                false, "settings_theme_step", -1);
+    draw_button(app, Rect{theme_card.x + theme_card.w - 44.0f, theme_card.y + 70.0f, 32.0f, 30.0f}, "›", 0,
+                false, "settings_theme_step", 1);
+    y += 144.0f;
+
+    section(lx, y, "HUD И ГОРЯЧАЯ КЛАВИША");
+    const Rect key_card{lx, y + 18.0f, col_w, 108.0f};
+    fill_panel(app.renderer, key_card, 0.0f, kPanelLight, app.hud_key_capture ? kAccent : kBorder, false);
+    add_hotspot(app, key_card, "settings_hud_key");
+    app.text.draw(11, key_card.x + 16.0f, key_card.y + 10.0f, "Вызов HUD", kMuted);
+    const auto parsed_hotkey = parse_hotkey(app.settings.hud_key);
+    const std::string hud_name = parsed_hotkey ? hotkey_name(*parsed_hotkey) : std::string("Ctrl+F1");
+    app.text.draw(20, key_card.x + 16.0f, key_card.y + 28.0f,
+                  app.hud_key_capture ? std::string("Нажмите сочетание…") : hud_name,
+                  app.hud_key_capture ? kAccent : kText, true);
+    app.text.draw(11, key_card.x + 16.0f, key_card.y + 74.0f,
+                  app.hud_key_capture ? "Ctrl / Alt / Shift / Gui + клавиша · Esc — отмена"
+                                      : "Кликните и нажмите новое сочетание; по умолчанию Ctrl+F1",
+                  app.hud_key_capture ? kAccent : kFaint);
+    y += 140.0f;
+
+    section(lx, y, "ПРОЧЕЕ");
+    draw_checkbox_toggle(app, Rect{lx, y + 20.0f, 360.0f, 30.0f}, "Счётчики производительности",
+                         app.settings.perf_counters, "settings_perf");
+    app.text.draw(11, lx, y + 64.0f, "--no-perf отключает сбор счётчиков и вкладку профайлера", kFaint);
+
+    // ---- right column: machine and devices --------------------------------
+    float ry = panel.y + 88.0f;
+    section(rx, ry, "МАШИНА");
+    app.text.draw(11, rx, ry + 20.0f, "Процессор", kMuted);
+    draw_chip(app, Rect{rx, ry + 38.0f, 250.0f, 32.0f}, "Pentium II 233 МГц", app.settings.cpu != "333",
+              "settings_cpu", 0);
+    draw_chip(app, Rect{rx + 262.0f, ry + 38.0f, 250.0f, 32.0f}, "Pentium II 333 МГц",
+              app.settings.cpu == "333", "settings_cpu", 1);
+    ry += 80.0f;
+    app.text.draw(11, rx, ry, "Память, МБ", kMuted);
+    {
+        const int mem[] = {8, 16, 32, 64, 128, 256, 512};
+        const float cw_ = (col_w - 6.0f * 6.0f) / 7.0f;
+        for (int i = 0; i < 7; ++i) {
+            const int value = mem[i];
+            draw_chip(app, Rect{rx + float(i) * (cw_ + 6.0f), ry + 18.0f, cw_, 30.0f}, std::to_string(value),
+                      int(app.settings.memory_mb) == value, "settings_ram", value);
+        }
+    }
+    ry += 60.0f;
+    app.text.draw(11, rx, ry, "Частота шедулера, МГц", kMuted);
+    app.text.draw_right(13, rx + col_w, ry - 2.0f, std::to_string(app.settings.sched_mhz) + " МГц", kAccent,
+                        true);
+    {
+        const int presets[] = {32, 48, 64, 96, 128, 233, 333};
+        const float cw_ = (col_w - 6.0f * 6.0f) / 7.0f;
+        for (int i = 0; i < 7; ++i) {
+            draw_chip(app, Rect{rx + float(i) * (cw_ + 6.0f), ry + 18.0f, cw_, 30.0f},
+                      std::to_string(presets[i]), app.settings.sched_mhz == u32(presets[i]), "settings_sched",
+                      presets[i]);
+        }
+    }
+    draw_button(app, Rect{rx, ry + 56.0f, 72.0f, 28.0f}, "−8", 0, false, "settings_sched_step", -8);
+    draw_button(app, Rect{rx + 80.0f, ry + 56.0f, 72.0f, 28.0f}, "+8", 0, false, "settings_sched_step", 8);
+    app.text.draw(11, rx + 164.0f, ry + 64.0f, "4–1024 МГц · в HUD меняется на лету", kFaint);
+    ry += 100.0f;
+    section(rx, ry, "УСТРОЙСТВА");
+    draw_checkbox_toggle(app, Rect{rx, ry + 20.0f, 240.0f, 30.0f}, "Звук AWE64", app.settings.audio_enabled,
+                         "settings_audio");
+    draw_checkbox_toggle(app, Rect{rx + 250.0f, ry + 20.0f, 262.0f, 30.0f}, "Voodoo Graphics",
+                         app.settings.voodoo_enabled, "settings_voodoo");
+    ry += 60.0f;
+    app.text.draw(11, rx, ry, "Потоки Voodoo", kMuted);
+    {
+        const int threads[] = {1, 2, 3, 4, 6, 8};
+        for (int i = 0; i < 6; ++i) {
+            draw_chip(app, Rect{rx + float(i) * 78.0f, ry + 18.0f, 72.0f, 28.0f}, std::to_string(threads[i]),
+                      app.settings.voodoo_threads == unsigned(threads[i]), "settings_threads", threads[i]);
+        }
+    }
+    ry += 58.0f;
+    app.text.draw(11, rx, ry, "--no-voodoo отключает 3D-ускоритель; потоки задаёт --voodoo-threads", kFaint);
+}
+
 void render_theme_overlay(App& app) {
     if (!app.theme_overlay) return;
     const std::vector<ThemeDefinition>& definitions = theme_definitions();
@@ -2980,7 +3127,8 @@ void render_frame(App& app) {
     // Only the topmost layer follows the pointer: with a modal or an overlay
     // open, the covered screen must freeze its hover highlights (its clicks
     // are swallowed by the overlay blocker anyway).
-    app.ui_hover = !app.fb.open && !app.gallery_overlay && !app.theme_overlay && !app.hdd_create_overlay;
+    app.ui_hover = !app.fb.open && !app.gallery_overlay && !app.theme_overlay && !app.hdd_create_overlay &&
+                   !app.settings_overlay;
     if (app.screen == Screen::Library) render_library(app);
     else if (app.screen == Screen::Game) render_game(app);
     else render_import(app);
@@ -2991,6 +3139,10 @@ void render_frame(App& app) {
     if (app.gallery_overlay) {
         app.ui_hover = true;
         render_gallery_overlay(app);
+    }
+    if (app.settings_overlay) {
+        app.ui_hover = true;
+        render_settings_overlay(app);
     }
     if (app.theme_overlay) {
         app.ui_hover = true;
@@ -3159,6 +3311,8 @@ void dispatch_action(App& app, const std::string& action, int index) {
         clear_active(app);
         app.gallery_overlay = false;
         app.theme_overlay = false;
+        app.settings_overlay = false;
+        app.hud_key_capture = false;
         app.hdd_create_overlay = false;
         app.screen = Screen::Library;
     } else if (action == "gallery_open") {
@@ -3182,10 +3336,52 @@ void dispatch_action(App& app, const std::string& action, int index) {
         app.theme_overlay = false;
     } else if (action == "theme_select") {
         select_theme(app, index);
+    } else if (action == "settings_open") {
+        clear_active(app);
+        app.gallery_overlay = false;
+        app.theme_overlay = false;
+        app.hdd_create_overlay = false;
+        app.settings_overlay = true;
+        app.hud_key_capture = false;
+    } else if (action == "settings_close") {
+        app.settings_overlay = false;
+        app.hud_key_capture = false;
+    } else if (action == "settings_theme_list") {
+        app.theme_overlay = true;
+    } else if (action == "settings_theme_step") {
+        theme_step(app, index);
+    } else if (action == "settings_hud_key") {
+        app.hud_key_capture = !app.hud_key_capture;
+    } else if (action == "settings_cpu") {
+        app.settings.cpu = index == 1 ? "333" : "233";
+        save_settings(app.settings_path, app.settings);
+    } else if (action == "settings_ram") {
+        app.settings.memory_mb = unsigned(std::clamp(index, 8, 512));
+        save_settings(app.settings_path, app.settings);
+    } else if (action == "settings_sched") {
+        app.settings.sched_mhz = unsigned(std::clamp(index, 4, 1024));
+        save_settings(app.settings_path, app.settings);
+    } else if (action == "settings_sched_step") {
+        const int next = std::clamp(int(app.settings.sched_mhz) + index, 4, 1024);
+        app.settings.sched_mhz = unsigned(next);
+        save_settings(app.settings_path, app.settings);
+    } else if (action == "settings_threads") {
+        app.settings.voodoo_threads = unsigned(std::clamp(index, 1, 8));
+        save_settings(app.settings_path, app.settings);
+    } else if (action == "settings_audio") {
+        app.settings.audio_enabled = !app.settings.audio_enabled;
+        save_settings(app.settings_path, app.settings);
+    } else if (action == "settings_voodoo") {
+        app.settings.voodoo_enabled = !app.settings.voodoo_enabled;
+        save_settings(app.settings_path, app.settings);
+    } else if (action == "settings_perf") {
+        app.settings.perf_counters = !app.settings.perf_counters;
+        save_settings(app.settings_path, app.settings);
     } else if (action == "hdd_create_open") {
         clear_active(app);
         app.gallery_overlay = false;
         app.theme_overlay = false;
+        app.settings_overlay = false;
         if (app.hdd_create_name.empty()) app.hdd_create_name = hdd_default_name(app.hdd_create_mb);
         app.hdd_create_overlay = true;
     } else if (action == "hdd_create_close") {
@@ -3386,6 +3582,27 @@ void handle_key_down(App& app, const SDL_KeyboardEvent& key) {
         else if (key.key == SDLK_UP || key.key == SDLK_LEFT) theme_step(app, -1);
         else if (key.key == SDLK_DOWN || key.key == SDLK_RIGHT || key.key == SDLK_SPACE)
             theme_step(app, 1);
+        return;
+    }
+    if (app.settings_overlay) {
+        if (app.hud_key_capture) {
+            const bool alt = (key.mod & SDL_KMOD_ALT) != 0;
+            const bool shift = (key.mod & SDL_KMOD_SHIFT) != 0;
+            const bool gui = (key.mod & SDL_KMOD_GUI) != 0;
+            if (key.scancode == SDL_SCANCODE_ESCAPE && !ctrl && !alt && !shift && !gui) {
+                app.hud_key_capture = false;
+                return;
+            }
+            const auto made = make_hotkey(int(key.scancode), ctrl, alt, shift, gui);
+            if (made) {
+                app.settings.hud_key = hotkey_name(*made);
+                app.hud_key_capture = false;
+                save_settings(app.settings_path, app.settings);
+                set_toast(app, "Хоткей HUD: " + app.settings.hud_key);
+            }
+            return;
+        }
+        if (key.key == SDLK_ESCAPE) app.settings_overlay = false;
         return;
     }
     if (app.gallery_overlay) {

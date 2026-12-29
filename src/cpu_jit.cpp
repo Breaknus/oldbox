@@ -123,6 +123,12 @@ private:
         u32 code_phys;
         u32 code_size;
         u32 next_eip;
+        // One SS translation per invocation. Native operations (including
+        // x87 and DS accesses) only probe the TLB and touch plain RAM. They
+        // cannot evict entries, change CPL/WP, A20, mappings or observation.
+        u32 ss_read_page = ~0u;
+        u32 ss_write_page = ~0u;
+        u32 ss_phys_page = 0; // A20 already applied
     };
     using Native = unsigned (*)(Context*, CpuState*) noexcept;
     static constexpr unsigned set_count = 16384, way_count = 4;
@@ -149,6 +155,7 @@ private:
     static void decode_modrm16(const u8* code, Cpu::DecodedInstruction& d);
     static Instruction decode(const u8* code, bool cs16);
     Native compile(Block& block, const u8* code, u32 available, u32 ip, bool cs16, Set& set, unsigned way);
+    template<SegReg Seg>
     static u8* ram_address(Context* ctx, u32 offset, u32 access) noexcept;
     template<unsigned Width>
     static bool push_stack(Context* ctx, u32 value) noexcept;
@@ -287,7 +294,10 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
         break;
     case Decoded::alu:
     case Decoded::test:
-        if (d.size != 4) break;
+        if (d.size == 1) {
+            if (cs16 || (op != 0x84 && op != 0x38 && op != 0x3a)) break;
+            ins.width = 1; // TEST and CMP only, no byte writeback
+        }
         ins.kind = d.op == Decoded::test ? 4 : op >> 3;
         if (ins.kind == 2 || ins.kind == 3) break; // ADC/SBB
         ins.op = Op::alu;
@@ -334,7 +344,18 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
             ins.immediate = op == 0xc2 ? le16(code + 1) : 0;
         } else if (cs16) break; // remaining encodings are CS32 only
         else if (op == 0x90) ins.op = Op::nop;
-        else if (op == 0x81 || op == 0x83 || op == 0xc7) {
+        else if (op == 0x3c || op == 0x80) {
+            if (op == 0x80) {
+                Cpu::decode_ram_modrm(code, d);
+                if (d.reg != 7) break;
+                ins.rm_dest = true;
+            } // 3Ch uses the default register field 0 (AL).
+            ins.op = Op::alu;
+            ins.kind = 7;
+            ins.width = 1;
+            ins.rhs_imm = true;
+            ins.immediate = code[d.length++];
+        } else if (op == 0x81 || op == 0x83 || op == 0xc7) {
             Cpu::decode_ram_modrm(code, d);
             ins.kind = d.reg;
             ins.immediate = op == 0x83 ? u32(i32(i8(code[d.length]))) : le32(code + d.length);
@@ -374,11 +395,12 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
     return ins;
 }
 
+template<SegReg Seg>
 u8* CpuJit::ram_address(Context* ctx, u32 offset, u32 access) noexcept {
     auto& cpu = *ctx->cpu;
     auto& bus = cpu.bus_;
     const u32 width = access & 15u;
-    const auto& seg = cpu.state_.seg[(access >> 4) & 7u];
+    const auto& seg = cpu.state_.seg[unsigned(Seg)];
     const bool write = (access & 0x80u) != 0;
     const bool code = (seg.access & 0x18u) == 0x18u;
     if (!seg.valid || Cpu::segment_limit_fault(seg, offset, width) ||
@@ -386,6 +408,17 @@ u8* CpuJit::ram_address(Context* ctx, u32 offset, u32 access) noexcept {
 
     const u32 linear = seg.base + offset;
     if ((linear & 0xfffu) > 0x1000u - width) return nullptr;
+    const auto overlaps_code = [&](u32 masked) {
+        return write && u64(masked) < u64(ctx->code_phys) + ctx->code_size &&
+                        u64(ctx->code_phys) < u64(masked) + width;
+    };
+    const u32 linear_page = linear & ~0xfffu;
+    if constexpr (Seg == SegReg::ss) {
+        if (linear_page == (write ? ctx->ss_write_page : ctx->ss_read_page)) {
+            const u32 masked = ctx->ss_phys_page | (linear & 0xfffu);
+            return overlaps_code(masked) ? nullptr : bus.ram_base_ + masked;
+        }
+    }
     u32 phys = linear;
     if (cpu.state_.cr0 & 0x80000000u) {
         const u32 tag = linear >> 12;
@@ -398,10 +431,17 @@ u8* CpuJit::ram_address(Context* ctx, u32 offset, u32 access) noexcept {
         phys = cpu.tlb_phys_[page] | (linear & 0xfffu);
     }
     const u32 masked = phys & bus.a20_mask_;
-    // Compare physical spans after A20 masking, so aliases cannot modify
-    // any already-validated instruction inside the running block.
-    if (write && u64(masked) < u64(ctx->code_phys) + ctx->code_size &&
-                 u64(ctx->code_phys) < u64(masked) + width) return nullptr;
+    if (overlaps_code(masked)) return nullptr;
+    if constexpr (Seg == SegReg::ss) {
+        const u32 phys_page = masked & ~0xfffu;
+        if (auto* ram = bus.plain_ram_span(phys_page, 0x1000u)) {
+            ctx->ss_read_page = linear_page;
+            ctx->ss_write_page = write ? linear_page : ~0u;
+            ctx->ss_phys_page = phys_page;
+            return ram + (linear & 0xfffu);
+        }
+        // An operand in a partial RAM page can still be valid on its own.
+    }
     return bus.plain_ram_span(masked, width);
 }
 
@@ -412,8 +452,7 @@ bool CpuJit::push_stack(Context* ctx, u32 value) noexcept {
     if (Width == 4 && !wide) return false;
     const u32 next = cpu.state_.gpr[4] - Width;
     const u32 sp = wide ? next : u16(next);
-    const u32 access = Width | (u32(SegReg::ss) << 4) | 0x80u;
-    auto* ram = ram_address(ctx, sp, access);
+    auto* ram = ram_address<SegReg::ss>(ctx, sp, Width | 0x80u);
     if (!ram) return false;
     // Commit ESP only once the write can no longer fault or modify this block.
     if constexpr (Width == 2) {
@@ -429,7 +468,7 @@ bool CpuJit::push_stack(Context* ctx, u32 value) noexcept {
 bool CpuJit::pop_word(Context* ctx, u32 reg) noexcept {
     auto& cpu = *ctx->cpu;
     const u32 sp = cpu.stack_pointer();
-    const auto* ram = ram_address(ctx, sp, 2 | (u32(SegReg::ss) << 4));
+    const auto* ram = ram_address<SegReg::ss>(ctx, sp, 2);
     if (!ram) return false;
     const u16 value = le16(ram);
     // POP SP preserves any carry into the upper half of a 32-bit pointer.
@@ -443,7 +482,7 @@ bool CpuJit::leave_frame(Context* ctx) noexcept {
     auto& cpu = *ctx->cpu;
     // SS.B selects the original frame offset, CS.D selects the saved value.
     const u32 frame = cpu.stack32() ? cpu.state_.gpr[5] : cpu.reg16(5);
-    const auto* ram = ram_address(ctx, frame, Width | (u32(SegReg::ss) << 4));
+    const auto* ram = ram_address<SegReg::ss>(ctx, frame, Width);
     if (!ram) return false;
     cpu.set_stack_pointer(frame + Width);
     if constexpr (Width == 2) cpu.set_reg16(5, le16(ram));
@@ -467,7 +506,7 @@ bool CpuJit::direct_word(Context* ctx, u32 target) noexcept {
 bool CpuJit::ret_word(Context* ctx, u32 extra) noexcept {
     auto& cpu = *ctx->cpu;
     const u32 sp = cpu.stack_pointer();
-    const auto* ram = ram_address(ctx, sp, 2 | (u32(SegReg::ss) << 4));
+    const auto* ram = ram_address<SegReg::ss>(ctx, sp, 2);
     if (!ram) return false;
     const u32 target = le16(ram);
     if (target > cpu.seg_limit(SegReg::cs)) return false;
@@ -479,7 +518,7 @@ bool CpuJit::ret_word(Context* ctx, u32 extra) noexcept {
 u8* CpuJit::stack_read_address(Context* ctx) noexcept {
     auto& cpu = *ctx->cpu;
     if (!cpu.stack32()) return nullptr;
-    return ram_address(ctx, cpu.state_.gpr[4], 4 | (u32(SegReg::ss) << 4));
+    return ram_address<SegReg::ss>(ctx, cpu.state_.gpr[4], 4);
 }
 
 void CpuJit::emit_offset(Emitter& a, const Cpu::DecodedInstruction& d) {
@@ -515,9 +554,9 @@ void CpuJit::emit_alu(Emitter& a, const Instruction& ins) {
         else a.store(arg3, state, ins.rm_dest ? rm : reg, ins.width);
     }
     a.load(arg0, context, offsetof(Context, cpu), 8);
-    if (ins.kind == 0) a.call(ins.width == 2 ? flags<0, 2> : flags<0, 4>);
+    if (ins.width == 1) a.call(ins.kind == 7 ? flags<5, 1> : flags<4, 1>);
+    else if (ins.kind == 0) a.call(ins.width == 2 ? flags<0, 2> : flags<0, 4>);
     else if (ins.kind == 5 || ins.kind == 7) a.call(ins.width == 2 ? flags<5, 2> : flags<5, 4>);
-    else if (ins.width == 1) a.call(flags<4, 1>);
     else a.call(ins.width == 2 ? flags<4, 2> : flags<4, 4>);
 }
 
@@ -535,9 +574,13 @@ void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsign
             a.alu(Alu::and_, arg1, arg1, scratch);
         }
         a.move(arg0, context);
-        a.imm(arg2, u32(ins.width) | (u32(d.segment) << 4) |
+        a.imm(arg2, u32(ins.width) |
                     (ins.write && (ins.op != Op::alu || ins.rm_dest) ? 0x80u : 0));
-        a.call(ram_address);
+        switch (SegReg(d.segment)) {
+        case SegReg::ss: a.call(ram_address<SegReg::ss>); break;
+        case SegReg::ds: a.call(ram_address<SegReg::ds>); break;
+        default: a.valid = false; return;
+        }
         emit_exit(a, Success::pointer, completed, exits, exit_count);
         a.move(ram, result);
     }

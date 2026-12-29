@@ -9,7 +9,7 @@ namespace oldbox {
 
 // Built-in performance counters.  Every hardware node of the reference machine
 // has an entry, plus the host-side stages of the emulator's own loop, so the
-// F3 panel answers one question: when the guest runs slower than real time,
+// HUD profiler tab answers one question: when the guest runs slower than real time,
 // which model is eating the host frame?
 //
 // The emulated machine is single-threaded, therefore the profiler needs no
@@ -28,7 +28,7 @@ enum class PerfNode : u8 {
     Ata,       // PIIX4 IDE: PIO block transfers and ATAPI
     Fdc,       // 82077AA sector transfers
     Apic,      // local APIC timer
-    VideoOut,  // SDL texture upload, guest draw, F3/F2 overlays
+    VideoOut,  // SDL texture upload, guest draw, HUD overlays
     Present,   // SDL_RenderPresent (includes the vsync wait when it blocks)
     AudioOut,  // SDL audio stream queueing
     Idle,      // spare time left in the 60 Hz frame budget
@@ -65,7 +65,7 @@ struct PerfFrame {
     std::array<u64, perf_node_count> node_events{};
 };
 
-// Aggregate over a window of the frame history (used by the F3 panel and the
+// Aggregate over a window of the frame history (used by the HUD profiler tab and the
 // console/--perf report).
 struct PerfStats {
     std::size_t frames = 0;

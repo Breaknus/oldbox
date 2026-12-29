@@ -840,6 +840,53 @@ TEST(machine_scheduler_clock_option_parses) {
     CHECK_EQ(parse_command_line(3, slow).config.sched_mhz, 32u);
 }
 
+TEST(machine_scheduler_clock_changes_live_and_keeps_time_continuous) {
+    ResetRom rom;
+    SystemConfig cfg = rom.config();
+    cfg.sched_mhz = 1; // one cycle per microsecond
+    Machine m(cfg);
+    m.bus().io_write8(0x92, 0x02); // FAST_A20
+    m.run_slice(0.5);
+    CHECK_EQ(m.cpu().state().cycles, u64(500'000));
+    const double t0 = m.emulated_seconds();
+    CHECK(std::abs(t0 - 0.5) < 1e-6);
+    const u64 irq_before = m.piix4().pit().irq0_count();
+
+    m.set_sched_mhz(4);
+    CHECK_EQ(m.sched_mhz(), 4u);
+    CHECK_EQ(m.cpu().mhz(), 4u);
+    CHECK_EQ(m.cpu().state().cycles, u64(500'000)); // the clock does not move cycles
+    CHECK(std::abs(m.emulated_seconds() - t0) < 1e-6);
+
+    // Another half second at the new clock is 2,000,000 cycles.
+    m.run_slice(0.5);
+    CHECK_EQ(m.cpu().state().cycles, u64(2'500'000));
+    CHECK(std::abs(m.emulated_seconds() - 1.0) < 1e-5);
+
+    // The PIT converts cycles to time with the new clock, so the second
+    // emulated half second produces the same ~9 IRQ0 pulses as the first.
+    const u64 delta_irq = m.piix4().pit().irq0_count() - irq_before;
+    CHECK(delta_irq >= 8 && delta_irq <= 10);
+
+    // Frame pacing follows the new scheduler clock.
+    const u64 before_frame = m.cpu().state().cycles;
+    m.run_frame();
+    CHECK_EQ(m.cpu().state().cycles - before_frame, u64(4'000'000 / 60));
+    CHECK(std::abs(m.emulated_seconds() - (1.0 + double(4'000'000 / 60) / 4'000'000.0)) < 1e-5);
+
+    // Values outside the documented range are rejected and change nothing.
+    for (const u32 bad : {0u, 1025u, 1'000'000u}) {
+        bool threw = false;
+        try {
+            m.set_sched_mhz(bad);
+        } catch (const Error&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    CHECK_EQ(m.sched_mhz(), 4u);
+}
+
 TEST(press_key_combo_sends_modifiers_down_then_up) {
     const std::string bios = find_asset("assets/bios/EP-ZXA.bin");
     if (bios.empty()) {

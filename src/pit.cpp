@@ -6,6 +6,13 @@ namespace { constexpr u64 pit_hz = 1193182; }
 
 Pit::Pit(Bus& bus, u32 cpu_mhz, IrqFn irq0) : bus_(bus), cpu_mhz_(cpu_mhz), irq0_(std::move(irq0)) { reset(); }
 
+void Pit::set_cpu_mhz(u32 mhz) {
+    mhz = mhz ? mhz : 1;
+    if (mhz == cpu_mhz_) return;
+    ns_rem_ = rescale_clock_remainder(ns_rem_, cpu_mhz_, mhz);
+    cpu_mhz_ = mhz;
+}
+
 void Pit::reset() {
     for (auto& c : counters_) c = Counter{};
     counters_[0].mode = 3; counters_[0].access = 3; counters_[0].reload = 0;
