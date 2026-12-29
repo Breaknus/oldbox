@@ -146,6 +146,26 @@ TEST(pit_tick_rate_is_not_cumulative) {
     CHECK(irqs >= 990 && irqs <= 1010);
 }
 
+TEST(pit_clock_change_keeps_elapsed_time) {
+    Bus bus(1 * megabyte);
+    int irqs = 0;
+    Pit pit(bus, 1, [&](bool level) { if (level) ++irqs; });
+    pit.io_write8(0x43, 0x34);        // channel 0, mode 2, lobyte/hibyte
+    pit.io_write8(0x40, 0xa9);        // reload 1193 -> ~1 kHz
+    pit.io_write8(0x40, 0x04);
+    pit.tick(500'000);                // 0.5 s at 1 MHz
+    CHECK(irqs >= 490 && irqs <= 510);
+    // Switch to 4 MHz and run the same 0.5 emulated seconds: 2,000,000
+    // cycles.  The fractional nanosecond remainder and PIT remainder must
+    // survive the clock change, so the pulse count matches the first half.
+    pit.set_cpu_mhz(4);
+    pit.tick(2'000'000);
+    CHECK(irqs >= 990 && irqs <= 1010);
+    pit.set_cpu_mhz(1);
+    pit.tick(500'000);
+    CHECK(irqs >= 1480 && irqs <= 1530);
+}
+
 TEST(local_apic_tpr_masks_irr_and_eoi_services_pending) {
     std::vector<int> delivered;
     LocalApic apic([&](int v) { delivered.push_back(v); });

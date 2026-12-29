@@ -23,6 +23,9 @@ public:
     Pit(Bus& bus, u32 cpu_mhz, IrqFn irq0);
     void reset();
     void tick(u64 cpu_cycles);
+    // Changes the scheduler clock used to turn cycles into PIT ticks.  The
+    // fractional nanosecond remainder is rescaled so time does not jump.
+    void set_cpu_mhz(u32 mhz);
     void set_gate(int channel, bool gate);
     [[nodiscard]] u64 channel_ticks(int channel) const;
     [[nodiscard]] u16 reload(int channel) const { return counters_[channel & 3].reload; }

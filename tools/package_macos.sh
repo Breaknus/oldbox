@@ -40,6 +40,9 @@ install -m 755 "$build/oldbox" "$executable"
 install -m 644 "$build/OldBox-Info.plist" "$contents/Info.plist"
 install -m 444 "$bios" "$vga" "$resources/"
 install -m 444 assets/audio/1mgm.sf2 "$resources/"
+mkdir -p "$resources/fonts"
+install -m 444 assets/fonts/PTSans-Regular.ttf assets/fonts/PTSans-Bold.ttf \
+    assets/fonts/SawarabiGothic-Regular.ttf "$resources/fonts/"
 if [[ -n $floppy ]]; then
     install -m 444 "$floppy" "$resources/boot.img"
 fi

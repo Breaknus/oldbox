@@ -236,7 +236,7 @@ TEST(machine_performance_counters_cover_hardware_nodes) {
     // The console command exposes the same counters and can toggle them.
     CommandConsole console(machine, false);
     CHECK(console.execute("perf"));
-    CHECK(console.log().back().find("F3") != std::string::npos);
+    CHECK(console.log().back().find("HUD") != std::string::npos);
     bool report_seen = false;
     for (const std::string& line : console.log())
         if (line.find("OldBox performance counters") != std::string::npos) report_seen = true;

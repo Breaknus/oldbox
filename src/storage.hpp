@@ -19,6 +19,10 @@ public:
     AtaController(Bus& bus, IrqFn irq, u32 sched_mhz = 48);
     ~AtaController() override;
 
+    // Live scheduler-clock change: the CD-DA sample clock follows the CPU
+    // clock, and the fractional sample remainder is rescaled with it.
+    void set_sched_mhz(u32 mhz);
+
     void reset();
     void tick(u64 cpu_cycles);
     // With a CPU cycle source, CD-DA is also synchronized at packet arrival
@@ -256,7 +260,7 @@ private:
     u8 udma_ctl_ = 0;
     u16 udmatim_ = 0;
     u64 tick_acc_ = 0;
-    const u64 cd_clock_hz_;
+    u64 cd_clock_hz_;
     std::function<u64()> cd_cycle_source_;
     u64 cd_last_cycle_ = 0;
     std::map<std::string, std::fstream> host_files_;

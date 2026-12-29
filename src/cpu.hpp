@@ -250,6 +250,12 @@ public:
         tsc_scale_ = mhz_ ? ((u64(tsc_mhz_) << 32) / mhz_) : 0;
     }
     [[nodiscard]] u32 tsc_mhz() const { return tsc_mhz_; }
+    // Live scheduler clock change: instruction costs stay in cycles, and the
+    // TSC keeps ticking at the nominal CPU frequency.
+    void set_sched_mhz(u32 mhz) {
+        mhz_ = mhz ? mhz : 1;
+        tsc_scale_ = tsc_mhz_ ? ((u64(tsc_mhz_) << 32) / mhz_) : 0;
+    }
     void advance_tsc(u64 cycles);
     void set_deschutes(bool v) { deschutes_ = v; }
     [[nodiscard]] bool deschutes() const { return deschutes_; }
