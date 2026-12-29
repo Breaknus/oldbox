@@ -119,7 +119,7 @@ public:
 
 private:
     enum class Op : u8 { invalid, nop, copy, immediate, lea, alu, shift, incdec, branch, jump,
-                         jump_indirect, push, pop, leave, call, call_indirect, ret, x87, movq };
+                         jump_indirect, push, pop, leave, call, call_indirect, ret, x87, movq, test_imm8 };
     struct Instruction {
         Cpu::DecodedInstruction decoded;
         Op op = Op::invalid;
@@ -210,6 +210,12 @@ private:
     }
     static u32 branch(Cpu* cpu, u32 condition, u32 taken, u32 sequential) noexcept {
         return cpu->cond(int(condition)) ? taken : sequential;
+    }
+    static void test_reg8(Cpu* cpu, u32 reg, u32 mask) noexcept {
+        cpu->set_logic(cpu->reg8(int(reg)) & mask, 1);
+    }
+    static void test_ram8(Cpu* cpu, const u8* ram, u32 mask) noexcept {
+        cpu->set_logic(*ram & mask, 1);
     }
     template<u8 Kind, int Width>
     static void flags(Cpu* cpu, u32 a, u32 b, u32 result) noexcept {
@@ -349,7 +355,10 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
     case Decoded::lea:
         if (d.mod != 3) ins.op = Op::lea;
         break;
-    case Decoded::jcc: ins.op = Op::branch; break;
+    case Decoded::jcc:
+        ins.op = Op::branch;
+        ins.kind = op & 15;
+        break;
     case Decoded::incdec:
         ins.op = Op::incdec;
         ins.reg = d.reg;
@@ -412,7 +421,13 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
             d.length = op == 0xc2 ? 3 : 1;
             ins.immediate = op == 0xc2 ? le16(code + 1) : 0;
         } else if (cs16) break; // remaining encodings are CS32 only
-        else if (op == 0xc1) {
+        else if (op == 0x0f && (code[1] & 0xf0) == 0x80) {
+            ins.op = Op::branch;
+            ins.kind = code[1] & 15;
+            d.length = 6;
+            d.literal = le32(code + 2);
+            ins.cycles = 4;
+        } else if (op == 0xc1) {
             Cpu::decode_ram_modrm(code, d);
             if (d.mod == 3 && (d.reg == 4 || d.reg == 5 || d.reg == 7)) {
                 ins.op = Op::shift;
@@ -452,6 +467,18 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
             ins.width = 1;
             ins.rhs_imm = true;
             ins.immediate = code[d.length++];
+        } else if (op == 0xa8 || op == 0xa9 || op == 0xf6 || op == 0xf7) {
+            if (op >= 0xf6) {
+                Cpu::decode_ram_modrm(code, d);
+                if (d.reg != 0) break; // Only group 3 TEST /0.
+            }
+            ins.width = d.size;
+            ins.immediate = d.size == 1 ? code[d.length] : le32(code + d.length);
+            d.length += d.size;
+            ins.op = d.size == 1 ? Op::test_imm8 : Op::alu;
+            ins.kind = 4; // AND flags, with no writeback.
+            ins.rm_dest = true;
+            ins.rhs_imm = true;
         } else if (op == 0x81 || op == 0x83 || op == 0xc7) {
             Cpu::decode_ram_modrm(code, d);
             ins.kind = d.reg;
@@ -685,7 +712,7 @@ void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsign
     if (memory && (ins.op == Op::copy || ins.op == Op::alu || ins.op == Op::incdec ||
                    ins.op == Op::x87 || ins.op == Op::push ||
                    ins.op == Op::call_indirect || ins.op == Op::jump_indirect ||
-                   ins.op == Op::movq)) {
+                   ins.op == Op::movq || ins.op == Op::test_imm8)) {
         // Only the access shape is static. The helper checks live CPU and bus state.
         const bool write = ins.write && (ins.op != Op::alu || ins.rm_dest);
         RamAddress address = nullptr;
@@ -737,6 +764,17 @@ void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsign
         a.store(arg1, state, 4 * d.reg, ins.width);
         break;
     case Op::alu: emit_alu(a, ins); break;
+    case Op::test_imm8:
+        a.load(arg0, context, offsetof(Context, cpu), 8);
+        a.imm(arg2, ins.immediate);
+        if (memory) {
+            a.move(arg1, ram);
+            a.call(test_ram8);
+        } else {
+            a.imm(arg1, d.rm);
+            a.call(test_reg8);
+        }
+        break;
     case Op::shift:
         if (ins.immediate) {
             a.load(arg0, context, offsetof(Context, cpu), 8);
@@ -766,7 +804,7 @@ void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsign
         // execution in protected mode retains all 32 bits of EIP.
         const u32 target = ip + d.length + d.literal;
         a.load(arg0, context, offsetof(Context, cpu), 8);
-        a.imm(arg1, d.opcode & 15);
+        a.imm(arg1, ins.kind);
         a.imm(arg2, ins.width == 2 ? u16(target) : target);
         a.imm(arg3, ip + d.length);
         a.call(branch);
@@ -891,7 +929,7 @@ CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available, u32 
         const auto& ins = instructions[i];
         emit_instruction(a, ins, ip + ins.ip_offset, i, exits, exit_count);
         block.offsets[i] = ins.ip_offset;
-        block.opcodes[i] = ins.op == Op::movq
+        block.opcodes[i] = ins.decoded.opcode == 0x0f
                          ? u16(0x0f00u | code[ins.ip_offset + 1]) : ins.decoded.opcode;
         if (ins.op == Op::x87) {
             ++fpu_count;
