@@ -103,7 +103,7 @@ public:
 
 private:
     enum class Op : u8 { invalid, nop, copy, immediate, lea, alu, incdec, branch, jump,
-                         push, pop, leave, call, ret, x87 };
+                         jump_indirect, push, pop, leave, call, call_indirect, ret, x87 };
     struct Instruction {
         Cpu::DecodedInstruction decoded;
         Op op = Op::invalid;
@@ -327,6 +327,12 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
                 ins.op = Op::incdec;
                 ins.kind = 8 + d.reg;
                 ins.write = true;
+            } else if (!cs16 && d.reg == 2) {
+                ins.op = Op::call_indirect;
+                ins.reg = d.rm;
+            } else if (!cs16 && d.reg == 4) {
+                ins.op = Op::jump_indirect;
+                ins.reg = d.rm;
             } else if (d.reg == 6 && (!cs16 || d.mod != 3)) {
                 ins.op = Op::push;
                 ins.reg = d.rm;
@@ -566,7 +572,8 @@ void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsign
     const auto& d = ins.decoded;
     const bool memory = d.mod != 3;
     if (memory && (ins.op == Op::copy || ins.op == Op::alu || ins.op == Op::incdec ||
-                   ins.op == Op::x87 || ins.op == Op::push)) {
+                   ins.op == Op::x87 || ins.op == Op::push ||
+                   ins.op == Op::call_indirect || ins.op == Op::jump_indirect)) {
         emit_offset(a, d);
         if (ins.address16) {
             // Wrap the complete effective offset before segment and page checks.
@@ -650,6 +657,21 @@ void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsign
         a.imm(arg0, ip + d.length + d.literal);
         a.store(arg0, context, offsetof(Context, next_eip));
         break;
+    case Op::jump_indirect:
+    case Op::call_indirect:
+        // Capture the absolute target with the old ESP and before overwriting
+        // any overlapping memory. next_eip survives the stack helper and is
+        // only used by run() if the whole block retires.
+        if (memory) a.load(arg1, ram, 0);
+        else a.load(arg1, state, 4 * ins.reg);
+        a.store(arg1, context, offsetof(Context, next_eip));
+        if (ins.op == Op::call_indirect) {
+            a.imm(arg1, ip + d.length);
+            a.move(arg0, context);
+            a.call(push_stack<4>);
+            emit_exit(a, Success::boolean, completed, exits, exit_count);
+        }
+        break;
     case Op::push:
         // Capture the source before changing (E)SP, even for overlapping RAM.
         if (ins.rhs_imm) a.imm(arg1, ins.immediate);
@@ -705,7 +727,8 @@ CpuJit::Native CpuJit::compile(Block& block, const u8* code, u32 available, u32 
         instructions[count++] = ins;
         length += ins.decoded.length;
         uses_fpu |= ins.op == Op::x87;
-        if (ins.op == Op::branch || ins.op == Op::jump || ins.op == Op::call || ins.op == Op::ret) break;
+        if (ins.op == Op::branch || ins.op == Op::jump || ins.op == Op::call || ins.op == Op::ret ||
+            ins.op == Op::call_indirect || ins.op == Op::jump_indirect) break;
     }
 
     if (count < 2) {
