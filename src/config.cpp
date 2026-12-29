@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "hotkey.hpp"
 #include "voodoo.hpp"
 #include <charconv>
 #include <cstdio>
@@ -112,7 +113,8 @@ CommandLine parse_command_line(int argc, char** argv, SystemConfig defaults) {
         else if (a == "--voodoo-memory") c.video.voodoo_memory_mb = parse_u32(need(a), "Voodoo memory");
         else if (a == "--voodoo-threads") {
             const u32 n = parse_u32(need(a), "Voodoo threads");
-            if (n < 1 || n > Voodoo::max_raster_threads) throw Error("--voodoo-threads expects 1..4");
+            if (n < 1 || n > Voodoo::max_raster_threads)
+                throw Error(std::format("--voodoo-threads expects 1..{}", Voodoo::max_raster_threads));
             c.video.voodoo_threads = n;
         }
         else if (a == "--no-voodoo") c.video.voodoo_enabled = false;
@@ -126,6 +128,13 @@ CommandLine parse_command_line(int argc, char** argv, SystemConfig defaults) {
         else if (a == "--no-sdl-audio") c.no_sdl_audio = true;
         else if (a == "--console") c.console = true;
         else if (a == "--no-console") c.no_console = true;
+        else if (a == "--hud-key") {
+            const std::string value = need(a);
+            const auto hotkey = parse_hotkey(value);
+            if (!hotkey)
+                throw Error("--hud-key expects a modifier combination, e.g. ctrl+f1 or ctrl+alt+h: " + value);
+            c.hud_key = hotkey_name(*hotkey);
+        }
         else if (a == "--perf") c.perf = true;
         else if (a == "--no-perf") c.no_perf = true;
         else if (a == "--no-jit") c.no_jit = true;
@@ -277,7 +286,7 @@ void print_usage(const char* argv0) {
         "oldbox %s - 1998 Pentium II reference machine emulator\n"
         "usage: %s [options]\n"
         "       %s                      (no options, or --launcher: open the game library)\n\n"
-        "  --voodoo-threads N     Raster threads, 1..4 (default 4, 1 uses serial rasterization)\n"
+        "  --voodoo-threads N     Raster threads, 1..%u (default %u, 1 uses serial rasterization)\n"
         "  --no-jit               Use the interpreter for all CPU instructions\n"
         "  --cpu 233|333          Pentium II model (Klamath 233 / Deschutes 333)\n"
         "  --memory MiB           SDRAM size, power of two (default 64)\n"
@@ -294,9 +303,10 @@ void print_usage(const char* argv0) {
         "  --boot-menu            start with the built-in boot menu\n"
         "  --screenshot FILE      write the final frame as a PPM file\n"
         "  --headless             no window, no audio device\n"
-        "  --console              read CLI commands from stdin (window: F2)\n"
+        "  --console              read CLI commands from stdin (window: HUD console tab)\n"
         "  --no-console           do not read CLI commands from stdin\n"
-        "  --perf                 start with the F3 panel open, print counters on exit\n"
+        "  --hud-key COMBO        HUD hotkey, e.g. ctrl+f1 or ctrl+alt+h (default ctrl+f1)\n"
+        "  --perf                 start with the HUD profiler tab open, print counters on exit\n"
         "  --no-perf              disable the performance counters (lowest overhead)\n"
         "  --seconds N            exit after N emulated seconds (fractional ok)\n"
         "  --press-enter          inject Enter after 2 emulated seconds\n"
@@ -352,6 +362,6 @@ void print_usage(const char* argv0) {
         "  --log level            trace|debug|info|warn|error\n"
         "  --list-devices         print machine configuration and exit\n"
         "  --selftest             run on-board device self-tests and exit\n",
-        OLDBOX_VERSION, argv0, argv0);
+        OLDBOX_VERSION, argv0, argv0, Voodoo::max_raster_threads, VideoConfig{}.voodoo_threads);
 }
 }

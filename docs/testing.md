@@ -8,7 +8,7 @@ ctest --test-dir build --output-on-failure
 ./build/oldbox_tests audit_
 ```
 
-583 теста, сгруппированных по файлам:
+775 тестов, сгруппированных по файлам:
 
 | Файл | Что проверяет |
 |---|---|
@@ -27,7 +27,8 @@ ctest --test-dir build --output-on-failure
 | `test_devices.cpp` | PIC/PIT/RTC/SMBus |
 | `test_chipset.cpp` | PIIX4 function 0 маски регистров, PIRQ-стеринг, NMI/APM, PM/ACPI (PMTMR, suspend/resume, GPIO, idle/trap, global standby, alternate access), SMBus host/slave/IRQ9, IDE IDETIM/SIDETIM/UDMACTL/UDMATIM; i440BX, PAM, ATA/FDC, CMOS/NVRAM (standard + extended банк, RTCCFG/lock, образ 256 байт) |
 | `test_usb.cpp` | UHCI: регистры/reset/halt, W1C статусы, root hub (connect/reset/enable), OUT/IN TD через frame list → QH → TD, IRQ |
-| `test_machine.cpp` | сквозная загрузка FreeDOS с настоящим `EP-ZXA.bin` до промпта `A:\>`; hard reset с сохранением DRAM/CMOS; заполнение Award-геометрии primary master из подключённого HDD |
+| `test_machine.cpp` | сквозная загрузка FreeDOS с настоящим `EP-ZXA.bin` до промпта `A:\>`; hard reset с сохранением DRAM/CMOS; заполнение Award-геометрии primary master из подключённого HDD; созданный лаунчером образ виден FreeDOS как пустой FAT32 `C:` (`c:` + `dir` → «File not found»); без дискеты Award INT 19h выполняет MBR-стаб образа до сообщения «no operating system» |
+| `test_hdd_format.cpp` | образы нового HDD из лаунчера: планировка FAT32/FAT16 по размеру (спец-минимум 65525 кластеров), MBR (активный раздел от LBA 63, типы 0x04/0x0B/0x0C, CHS 16×63 с насыщением 1023), BPB (размеры кластера как у FORMAT), FSInfo с честными свободными кластерами, FAT и копии boot/FSInfo в секторах 6/7, sparse-размер до 8 ГБ; обратная проверка через `inspect_disk_image` |
 | `test_console.cpp` | токенизатор CLI, insert/eject дискет A:/B:, извлечение CD (TEST UNIT READY → `NOT READY/3Ah`), команды `floppy`/`cdrom`/`insert`/`eject`/`key`, пауза и шаг, дополнение путей, включение и перенастройка `trace` на ходу |
 
 ## Принципы

@@ -567,6 +567,120 @@ TEST(system_arpl_verr_verw_lar_lsl_mode_rules) {
     CHECK(h.flag(ZF));
 }
 
+TEST(system_arpl_real_fault_frame_and_observers) {
+    for (auto code : {std::initializer_list<u8>{0x63, 0xd8},
+                      {0x66, 0x67, 0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65,
+                       0xf2, 0xf3, 0x63, 0xd8}, {0xf0, 0x66, 0x63, 0xd8}}) {
+        CpuHarness h;
+        h.reset_real();
+        h.state().seg[1].selector = 0x70;
+        h.state().seg[1].base = 0x700;
+        h.code = 0x1700;
+        h.bus.write16(6 * 4, 0x3000);
+        h.bus.write16(6 * 4 + 2, 0);
+        h.set_r(0, 0x12340001);
+        h.set_r(3, 0x56780003);
+        const u32 flags = 2u | TF | IF | CF | OF;
+        h.state().eflags = flags;
+        const u32 dr6 = h.state().dr[6];
+        h.bytes(code);
+
+        unsigned hooks = 0, traces = 0;
+        h.cpu.set_exception_hook([&](int vector, u32 error, u32 cs, u32 ip, u16 op) {
+            ++hooks;
+            CHECK_EQ(vector, 6);
+            CHECK_EQ(error, 0u);
+            CHECK_EQ(cs, 0x70u);
+            CHECK_EQ(ip, 0x1000u);
+            CHECK_EQ(op, 0x63u);
+            CHECK_EQ(h.eip(), 0x1000u);
+            CHECK_EQ(h.r(4), 0x8000u);
+            CHECK_EQ(h.eflags(), flags);
+        });
+        h.cpu.set_trace([&](const CpuState& state, u16 op) {
+            ++traces;
+            CHECK_EQ(hooks, 1u);
+            CHECK_EQ(state.eip, 0x1000u);
+            CHECK_EQ(state.seg[1].selector, 0x70u);
+            CHECK_EQ(op, 0x63u);
+        });
+        h.cpu.step();
+
+        CHECK_EQ(hooks, 1u);
+        CHECK_EQ(traces, 1u);
+        CHECK(!h.state().shutdown);
+        CHECK_EQ(h.cpu.last_exception_vector(), 6);
+        CHECK_EQ(h.cpu.last_interrupt(), 6u); // no TF trap on the fault
+        CHECK_EQ(h.state().dr[6], dr6);
+        CHECK_EQ(h.eip(), 0x3000u);
+        CHECK_EQ(h.eflags(), flags & ~(TF | IF));
+        CHECK_EQ(h.r(0), 0x12340001u);
+        CHECK_EQ(h.r(3), 0x56780003u);
+        CHECK_EQ(h.r(4), 0x7ffau);
+        CHECK_EQ(h.bus.read16(0x7ffa), 0x1000u);
+        CHECK_EQ(h.bus.read16(0x7ffc), 0x70u);
+        CHECK_EQ(h.bus.read16(0x7ffe), flags);
+        CHECK_EQ(h.state().instructions, 1u);
+        CHECK_EQ(h.state().cycles, 1u);
+        CHECK_EQ(h.state().tsc, 1u);
+    }
+}
+
+TEST(system_arpl_fault_hook_can_throw) {
+    CpuHarness h;
+    h.reset_real();
+    h.bytes({0x66, 0x63, 0xd8});
+    h.cpu.set_exception_hook([](int, u32, u32, u32, u16) {
+        throw std::runtime_error("fault hook");
+    });
+    bool caught = false;
+    try {
+        h.cpu.step();
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    CHECK(caught);
+    CHECK(!h.state().shutdown);
+    CHECK_EQ(h.eip(), 0x1000u);
+    CHECK_EQ(h.r(4), 0x8000u);
+    CHECK_EQ(h.cpu.last_exception_vector(), 6);
+    CHECK_EQ(h.state().instructions, 0u);
+    CHECK_EQ(h.state().cycles, 0u);
+}
+
+TEST(system_arpl_protected_keeps_operand_and_lock_rules) {
+    CpuHarness h;
+    h.enter_flat_protected();
+    h.set_r(0, 0x12340001);
+    h.set_r(3, 0x56780003);
+    h.bytes({0x63, 0xd8}); // ARPL AX,BX in the ordinary CS32 decode path
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 0x12340003u);
+    CHECK(h.flag(ZF));
+    h.set_eip(0x1000);
+    h.cpu.step(); // same cached opcode, no RPL adjustment this time
+    CHECK_EQ(h.r(0), 0x12340003u);
+    CHECK(!h.flag(ZF));
+
+    h.set_eip(0x1010);
+    h.bytes({0x66, 0x63, 0x1d}); h.emit32(0x4000); // ARPL [4000h],BX
+    h.bus.write32(0x4000, 0xdead0001);
+    h.cpu.step();
+    CHECK_EQ(h.bus.read32(0x4000), 0xdead0003u);
+    CHECK(h.flag(ZF));
+    CHECK_EQ(h.cpu.last_exception_vector(), -1);
+
+    idt_gate(h, 6, 0x08, 0x3000);
+    h.set_eip(0x1020);
+    h.set_r(0, 0x12340001);
+    h.bytes({0xf0, 0x63, 0xd8}); // LOCK ARPL remains invalid in protected mode
+    h.cpu.step();
+    CHECK_EQ(h.cpu.last_exception_vector(), 6);
+    CHECK_EQ(h.r(0), 0x12340001u);
+    CHECK_EQ(h.eip(), 0x3000u);
+    CHECK_EQ(h.bus.read32(h.r(4)), 0x1020u);
+}
+
 TEST(system_pushf_popf_lahf_sahf_cmc) {
     CpuHarness h;
     h.reset_real();
