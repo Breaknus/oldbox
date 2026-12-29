@@ -11,10 +11,13 @@ struct GuestBatch {
     SdlFramePacing pacing;
     u64 ticks = 0;
     u64 step_ns = 0;
+    u64 previous_s3_render_ns = 0;
+    u64 render_start = 0;
     u64 first_step_ns = 0;
     u64 first_poll_ns = 0;
     bool measure_step = true;
     int polls = 0;
+    int audio_submissions = 0;
     bool running = true;
     bool paused = false;
     bool stop_on_first_step = false;
@@ -29,7 +32,7 @@ struct GuestBatch {
     std::vector<std::vector<Event>> input_at_step;
 
     int run() {
-        result = run_sdl_guest_frames(pacing,
+        result = run_sdl_guest_frames(pacing, previous_s3_render_ns,
             [&] {
                 if (++polls == 1) ticks += first_poll_ns;
                 for (const Event event : pending) {
@@ -44,6 +47,7 @@ struct GuestBatch {
                 const u64 duration = input_at_step.empty() && first_step_ns ? first_step_ns : step_ns;
                 ticks += duration;
                 input_at_step.push_back(dispatched);
+                ++audio_submissions;
                 if (input_at_step.size() == 1) {
                     pending.swap(arriving_during_first_step);
                     if (stop_on_first_step) running = false;
@@ -57,10 +61,13 @@ struct GuestBatch {
                 return SdlStepResult{display, measure_step ? duration : 0};
             },
             [&] { return ticks; });
+        render_start = ticks;
         return result.frames_run;
     }
 
-    u64 finish_render(u64 now) { return pace_sdl_frame(pacing, now, result); }
+    u64 finish_render(u64 now) {
+        return pace_sdl_frame(pacing, now, result, now - render_start, previous_s3_render_ns);
+    }
 
     u64 render_and_wait(u64 render_ns = 0) {
         ticks += render_ns;
@@ -190,50 +197,235 @@ TEST(sdl_frame_loop_resyncs_long_stall_before_rendering_at_swap) {
     CHECK_EQ(batch.pacing.next_frame, after_render);
 }
 
-TEST(sdl_frame_loop_s3_yields_after_two_steps_and_returns_to_normal_pacing) {
+TEST(sdl_frame_loop_s3_yields_after_every_step_and_returns_to_normal_pacing) {
     GuestBatch batch;
     batch.default_display = SdlGuestStep::S3;
     batch.ticks = 4 * sdl_frame_ns;
-    CHECK_EQ(batch.run(), 2);
-    CHECK_EQ(batch.polls, 2);
-    CHECK_EQ(batch.pacing.next_frame, 2 * sdl_frame_ns);
-    CHECK_EQ(batch.result.deferred_frames, 1);
-    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
-
-    CHECK_EQ(batch.run(), 2);
-    CHECK_EQ(batch.pacing.next_frame, 4 * sdl_frame_ns);
-    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+    for (int step = 1; step <= 4; ++step) {
+        CHECK_EQ(batch.run(), 1);
+        CHECK_EQ(batch.polls, step);
+        CHECK_EQ(batch.input_at_step.size(), step);
+        CHECK_EQ(batch.pacing.next_frame, step * sdl_frame_ns);
+        CHECK_EQ(batch.result.deferred_frames, 2);
+        CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+    }
 
     CHECK_EQ(batch.run(), 1);
     CHECK_EQ(batch.polls, 5);
+    CHECK_EQ(batch.input_at_step.size(), 5);
     CHECK_EQ(batch.result.deferred_frames, 0);
     CHECK_EQ(batch.finish_render(batch.ticks), sdl_frame_ns);
+}
+
+TEST(sdl_frame_loop_s3_keeps_guest_time_with_blocking_30hz_presents) {
+    GuestBatch batch;
+    batch.default_display = SdlGuestStep::S3;
+    batch.arriving_during_first_step = {Event::KeyDown};
+    batch.arriving_during_second_step = {Event::KeyUp};
+    for (int present = 0; present < 30; ++present) {
+        batch.run();
+        batch.ticks += 2 * sdl_frame_ns;
+        CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+    }
+    CHECK_EQ(batch.input_at_step.size(), 59u);
+    CHECK_EQ(batch.polls, 59);
+    CHECK_EQ(batch.audio_submissions, 59);
+    CHECK(batch.input_at_step.at(1) == std::vector{Event::KeyDown});
+    CHECK((batch.input_at_step.at(2) == std::vector{Event::KeyDown, Event::KeyUp}));
+    CHECK_EQ(batch.pacing.next_frame, 59 * sdl_frame_ns);
+}
+
+TEST(sdl_frame_loop_s3_keeps_guest_time_when_step_and_render_exceed_budget) {
+    GuestBatch batch;
+    batch.default_display = SdlGuestStep::S3;
+    // A slower guest still fits within one frame period. On the 30 Hz display
+    // the render time alone becomes less than one frame after a two-step batch.
+    batch.step_ns = 13'000'000ull;
+    for (int present = 0; present < 30; ++present) {
+        batch.run();
+        const u64 render_end = (present + 1) * 2 * sdl_frame_ns;
+        CHECK(batch.ticks <= render_end);
+        batch.ticks = render_end;
+        CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+    }
+    CHECK_EQ(batch.input_at_step.size(), 59u);
+    CHECK_EQ(batch.polls, 59);
+    CHECK_EQ(batch.audio_submissions, 59);
+    CHECK_EQ(batch.pacing.next_frame, 59 * sdl_frame_ns);
+}
+
+TEST(sdl_frame_loop_s3_keeps_single_step_with_60hz_presents) {
+    GuestBatch batch;
+    batch.default_display = SdlGuestStep::S3;
+    batch.step_ns = 13'000'000ull;
+    for (int present = 0; present < 60; ++present) {
+        CHECK_EQ(batch.run(), 1);
+        batch.ticks = (present + 1) * sdl_frame_ns;
+        CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+    }
+    CHECK_EQ(batch.pacing.next_frame, 60 * sdl_frame_ns);
+    CHECK_EQ(batch.polls, 60);
+    CHECK_EQ(batch.audio_submissions, 60);
+}
+
+TEST(sdl_frame_loop_s3_keeps_single_step_for_guest_bound_lag_and_recovers) {
+    GuestBatch batch;
+    batch.default_display = SdlGuestStep::S3;
+    batch.step_ns = 2 * sdl_frame_ns;
+    for (int present = 0; present < 30; ++present) {
+        CHECK_EQ(batch.run(), 1);
+        batch.ticks += 1'000'000ull;
+        CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+    }
+    // With fast presents, give each recovered guest step its own display,
+    // even while it is catching up on the remaining guest-time backlog.
+    batch.step_ns = 0;
+    u64 delay = 0;
+    for (int present = 0; present < 100 && !delay; ++present) {
+        CHECK_EQ(batch.run(), 1);
+        delay = batch.finish_render(batch.ticks);
+    }
+    CHECK(delay > 0);
+    CHECK_EQ(batch.polls, batch.audio_submissions);
+}
+
+TEST(sdl_frame_loop_s3_does_not_keep_batching_after_a_transient_slow_render) {
+    GuestBatch batch;
+    batch.default_display = SdlGuestStep::S3;
+    CHECK_EQ(batch.run(), 1);
+    batch.ticks += 4 * sdl_frame_ns;
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+
+    CHECK_EQ(batch.run(), 2);
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+    // There is still backlog, but the latest render no longer blocks.
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.finish_render(batch.ticks), sdl_frame_ns);
+}
+
+TEST(sdl_frame_loop_s3_checks_current_guest_cost_after_a_slow_render) {
+    GuestBatch batch;
+    batch.default_display = SdlGuestStep::S3;
+    CHECK_EQ(batch.run(), 1);
+    batch.ticks += 2 * sdl_frame_ns;
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+
+    batch.step_ns = 2 * sdl_frame_ns;
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+    CHECK_EQ(batch.run(), 1);
+}
+
+TEST(sdl_frame_loop_s3_discards_render_timing_on_pause) {
+    GuestBatch batch;
+    batch.default_display = SdlGuestStep::S3;
+    batch.arriving_during_first_step = {Event::Pause};
+    CHECK_EQ(batch.run(), 1);
+    batch.ticks += 2 * sdl_frame_ns;
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+
+    CHECK_EQ(batch.run(), 0);
+    batch.ticks += 2 * sdl_frame_ns;
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+    batch.paused = false;
+    CHECK_EQ(batch.run(), 1);
+}
+
+TEST(sdl_frame_loop_s3_discards_render_timing_on_display_switch) {
+    GuestBatch batch;
+    batch.default_display = SdlGuestStep::S3;
+    batch.step_displays = {SdlGuestStep::S3, SdlGuestStep::VoodooSwap, SdlGuestStep::S3};
+    CHECK_EQ(batch.run(), 1);
+    batch.ticks += 2 * sdl_frame_ns;
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+
+    // Even with render-bound lag, present the Voodoo swap immediately.
+    CHECK_EQ(batch.run(), 1);
+    batch.ticks += 2 * sdl_frame_ns;
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+    CHECK_EQ(batch.run(), 1);
+}
+
+TEST(sdl_frame_loop_s3_discards_render_timing_on_long_stall) {
+    GuestBatch batch;
+    batch.default_display = SdlGuestStep::S3;
+    CHECK_EQ(batch.run(), 1);
+    batch.ticks += 2 * sdl_frame_ns;
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+
+    batch.ticks += 500'000'001ull;
+    CHECK_EQ(batch.run(), 1);
+    batch.ticks += 2 * sdl_frame_ns;
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+    CHECK_EQ(batch.pacing.next_frame, batch.ticks);
+    CHECK_EQ(batch.run(), 1);
+}
+
+TEST(sdl_frame_loop_s3_discards_render_timing_on_excessive_render_lag) {
+    GuestBatch batch;
+    batch.default_display = SdlGuestStep::S3;
+    CHECK_EQ(batch.run(), 1);
+    batch.ticks += sdl_frame_ns + 100'000'001ull;
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+    CHECK_EQ(batch.pacing.next_frame, batch.ticks);
+
+    batch.ticks += 2 * sdl_frame_ns;
+    CHECK_EQ(batch.run(), 1);
 }
 
 TEST(sdl_frame_loop_s3_preserves_recoverable_lag_after_early_presentation) {
     GuestBatch batch;
     batch.default_display = SdlGuestStep::S3;
     batch.ticks = 3 * sdl_frame_ns + 100'000'000ull;
-    CHECK_EQ(batch.run(), 2);
-    CHECK_EQ(batch.result.deferred_frames, 1);
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.result.deferred_frames, 2);
     CHECK_EQ(batch.finish_render(batch.ticks), 0u);
-    CHECK_EQ(batch.pacing.next_frame, 2 * sdl_frame_ns);
+    CHECK_EQ(batch.pacing.next_frame, sdl_frame_ns);
 }
 
 TEST(sdl_frame_loop_s3_resyncs_excessive_lag_after_early_presentation) {
     GuestBatch batch;
     batch.default_display = SdlGuestStep::S3;
     batch.ticks = 3 * sdl_frame_ns + 100'000'001ull;
-    CHECK_EQ(batch.run(), 2);
+    CHECK_EQ(batch.run(), 1);
     CHECK_EQ(batch.finish_render(batch.ticks), 0u);
     CHECK_EQ(batch.pacing.next_frame, batch.ticks);
+}
+
+TEST(sdl_frame_loop_s3_resyncs_render_lag_after_on_time_presentation) {
+    GuestBatch batch;
+    batch.default_display = SdlGuestStep::S3;
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.result.deferred_frames, 0);
+
+    const u64 after_render = sdl_frame_ns + 100'000'001ull;
+    CHECK_EQ(batch.finish_render(after_render), 0u);
+    CHECK_EQ(batch.pacing.next_frame, after_render);
+}
+
+TEST(sdl_frame_loop_s3_resyncs_render_overrun_after_early_presentation) {
+    GuestBatch batch;
+    batch.default_display = SdlGuestStep::S3;
+    batch.ticks = 4 * sdl_frame_ns;
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.result.deferred_frames, 2);
+
+    const u64 after_render = 3 * sdl_frame_ns + 100'000'001ull;
+    CHECK_EQ(batch.finish_render(after_render), 0u);
+    CHECK_EQ(batch.pacing.next_frame, after_render);
+
+    batch.ticks = after_render;
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.finish_render(batch.ticks), sdl_frame_ns);
 }
 
 TEST(sdl_frame_loop_s3_resyncs_long_stall_before_rendering) {
     GuestBatch batch;
     batch.default_display = SdlGuestStep::S3;
-    batch.ticks = 2 * sdl_frame_ns + 500'000'001ull;
-    CHECK_EQ(batch.run(), 2);
+    batch.ticks = sdl_frame_ns + 500'000'001ull;
+    CHECK_EQ(batch.run(), 1);
     CHECK_EQ(batch.pacing.next_frame, batch.ticks);
     CHECK_EQ(batch.result.deferred_frames, 0);
 
@@ -248,23 +440,39 @@ TEST(sdl_frame_loop_s3_delivers_key_edges_across_early_presentation) {
     batch.ticks = 4 * sdl_frame_ns;
     batch.arriving_during_first_step = {Event::KeyDown};
     batch.arriving_during_second_step = {Event::KeyUp};
-    CHECK_EQ(batch.run(), 2);
-    CHECK_EQ(batch.polls, 2);
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.polls, 1);
     CHECK(batch.input_at_step.front().empty());
+    CHECK(batch.dispatched.empty());
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.polls, 2);
     CHECK(batch.input_at_step.at(1) == std::vector{Event::KeyDown});
     CHECK(batch.dispatched == std::vector{Event::KeyDown});
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
 
-    CHECK_EQ(batch.run(), 2);
-    CHECK_EQ(batch.polls, 4);
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.polls, 3);
     CHECK((batch.input_at_step.at(2) == std::vector{Event::KeyDown, Event::KeyUp}));
 }
 
 TEST(sdl_frame_loop_s3_to_voodoo_keeps_swap_driven_batching) {
     GuestBatch batch;
-    batch.ticks = 4 * sdl_frame_ns;
+    batch.ticks = 6 * sdl_frame_ns;
     batch.step_displays = {SdlGuestStep::S3, SdlGuestStep::Voodoo, SdlGuestStep::VoodooSwap};
-    CHECK_EQ(batch.run(), 3);
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.polls, 1);
+    CHECK_EQ(batch.result.deferred_frames, 2);
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+
+    CHECK_EQ(batch.run(), 2);
     CHECK_EQ(batch.polls, 3);
+    CHECK_EQ(batch.result.deferred_frames, 1);
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+
+    CHECK_EQ(batch.run(), 3);
+    CHECK_EQ(batch.polls, 6);
     CHECK_EQ(batch.result.deferred_frames, 0);
 }
 
@@ -272,9 +480,14 @@ TEST(sdl_frame_loop_s3_to_voodoo_yields_at_swap) {
     GuestBatch batch;
     batch.ticks = 4 * sdl_frame_ns;
     batch.step_displays = {SdlGuestStep::S3, SdlGuestStep::VoodooSwap};
-    CHECK_EQ(batch.run(), 2);
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.polls, 1);
+    CHECK_EQ(batch.result.deferred_frames, 2);
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
+
+    CHECK_EQ(batch.run(), 1);
     CHECK_EQ(batch.polls, 2);
-    CHECK_EQ(batch.result.deferred_frames, 1);
+    CHECK_EQ(batch.result.deferred_frames, 2);
 }
 
 TEST(sdl_frame_loop_voodoo_to_s3_yields_then_respects_next_voodoo_swap) {
@@ -282,7 +495,9 @@ TEST(sdl_frame_loop_voodoo_to_s3_yields_then_respects_next_voodoo_swap) {
     batch.ticks = 4 * sdl_frame_ns;
     batch.step_displays = {SdlGuestStep::Voodoo, SdlGuestStep::S3, SdlGuestStep::VoodooSwap};
     CHECK_EQ(batch.run(), 2);
+    CHECK_EQ(batch.polls, 2);
     CHECK_EQ(batch.result.deferred_frames, 1);
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
     CHECK_EQ(batch.run(), 1);
     CHECK_EQ(batch.polls, 3);
     CHECK_EQ(batch.result.deferred_frames, 2);
@@ -292,9 +507,12 @@ TEST(sdl_frame_loop_s3_pause_after_early_presentation_discards_backlog) {
     GuestBatch batch;
     batch.default_display = SdlGuestStep::S3;
     batch.ticks = 4 * sdl_frame_ns;
-    batch.arriving_during_second_step = {Event::Pause};
-    CHECK_EQ(batch.run(), 2);
+    batch.arriving_during_first_step = {Event::Pause};
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.polls, 1);
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
     CHECK_EQ(batch.run(), 0);
+    CHECK_EQ(batch.polls, 2);
     CHECK_EQ(batch.pacing.next_frame, batch.ticks);
 
     batch.ticks += 100 * sdl_frame_ns;
@@ -308,11 +526,24 @@ TEST(sdl_frame_loop_s3_quit_after_early_presentation_prevents_steps) {
     GuestBatch batch;
     batch.default_display = SdlGuestStep::S3;
     batch.ticks = 4 * sdl_frame_ns;
-    batch.arriving_during_second_step = {Event::Quit};
-    CHECK_EQ(batch.run(), 2);
+    batch.arriving_during_first_step = {Event::Quit};
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.polls, 1);
+    CHECK_EQ(batch.finish_render(batch.ticks), 0u);
     CHECK_EQ(batch.run(), 0);
-    CHECK_EQ(batch.polls, 3);
-    CHECK_EQ(batch.pacing.next_frame, 2 * sdl_frame_ns);
+    CHECK_EQ(batch.polls, 2);
+    CHECK_EQ(batch.pacing.next_frame, sdl_frame_ns);
+}
+
+TEST(sdl_frame_loop_s3_machine_stop_ends_batch_without_another_poll) {
+    GuestBatch batch;
+    batch.default_display = SdlGuestStep::S3;
+    batch.ticks = 4 * sdl_frame_ns;
+    batch.stop_on_first_step = true;
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.pacing.next_frame, sdl_frame_ns);
+    CHECK_EQ(batch.polls, 1);
+    CHECK_EQ(batch.result.deferred_frames, 0);
 }
 
 TEST(sdl_frame_loop_quit_prevents_further_guest_steps) {
@@ -376,8 +607,8 @@ TEST(sdl_frame_loop_preserves_accumulated_lag_across_display_modes) {
     slow_swaps(batch, 72);
     batch.step_ns = 10'000'000ull;
     batch.default_display = SdlGuestStep::S3;
-    CHECK_EQ(batch.run(), 2);
-    CHECK_EQ(batch.result.deferred_frames, 1);
+    CHECK_EQ(batch.run(), 1);
+    CHECK_EQ(batch.result.deferred_frames, 2);
     CHECK_EQ(batch.render_and_wait(), 0u);
 
     batch.default_display = SdlGuestStep::Voodoo;
@@ -388,8 +619,8 @@ TEST(sdl_frame_loop_preserves_accumulated_lag_across_display_modes) {
     CHECK_EQ(batch.run(), 1);
     CHECK_EQ(batch.result.deferred_frames, 2);
     CHECK_EQ(batch.render_and_wait(), 0u);
-    CHECK_EQ(batch.pacing.next_frame, 78 * sdl_frame_ns);
-    CHECK_EQ(batch.polls, 78);
+    CHECK_EQ(batch.pacing.next_frame, 77 * sdl_frame_ns);
+    CHECK_EQ(batch.polls, 77);
 }
 
 TEST(sdl_frame_loop_resyncs_single_stall_above_deferred_allowance_with_prior_lag) {
@@ -428,10 +659,10 @@ TEST(sdl_frame_loop_resyncs_long_render_after_reducing_prior_lag) {
         slow_swaps(batch, 4);
         batch.default_display = SdlGuestStep::S3;
         batch.step_ns = 10'000'000ull;
-        CHECK_EQ(batch.run(), 2);
-        CHECK_EQ(batch.result.deferred_frames, 1);
+        CHECK_EQ(batch.run(), 1);
+        CHECK_EQ(batch.result.deferred_frames, 2);
         const u64 deadline = batch.pacing.next_frame;
-        CHECK_EQ(batch.render_and_wait(100'000'000ull + sdl_frame_ns + excess), 0u);
+        CHECK_EQ(batch.render_and_wait(100'000'000ull + 2 * sdl_frame_ns + excess), 0u);
         CHECK_EQ(batch.pacing.next_frame, excess ? batch.ticks : deadline);
     }
 }
@@ -610,7 +841,7 @@ TEST(sdl_frame_loop_recovers_one_delayed_step_on_the_original_timeline) {
         batch.step_ns = 10'000'000ull;
         batch.arriving_during_first_step = {Event::KeyDown};
         batch.arriving_during_second_step = {Event::KeyUp};
-        const int limit = display == SdlGuestStep::VoodooSwap ? 1 : display == SdlGuestStep::S3 ? 2 : 3;
+        const int limit = display == SdlGuestStep::VoodooSwap ? 1 : display == SdlGuestStep::S3 ? 1 : 3;
         u64 delay = 0;
         while (delay == 0 && batch.polls < 22) {
             CHECK(batch.ticks >= batch.pacing.next_frame);

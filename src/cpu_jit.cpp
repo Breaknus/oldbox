@@ -118,7 +118,7 @@ public:
     bool run(Cpu& cpu, u64 deadline, u64 instruction_limit, unsigned block_limit);
 
 private:
-    enum class Op : u8 { invalid, nop, copy, immediate, lea, alu, incdec, branch, jump,
+    enum class Op : u8 { invalid, nop, copy, immediate, lea, alu, shift, incdec, branch, jump,
                          jump_indirect, push, pop, leave, call, call_indirect, ret, x87 };
     struct Instruction {
         Cpu::DecodedInstruction decoded;
@@ -211,6 +211,32 @@ private:
         else if constexpr (Kind == 5 || Kind == 7) cpu->set_sub(a, b, result, Width);
         else if constexpr (Kind == 8 || Kind == 9) cpu->set_incdec(a, result, Width, Kind == 8);
         else cpu->set_logic(result, Width);
+    }
+    template<u8 Kind>
+    static void shift(Cpu* cpu, u32 reg, u32 count) noexcept {
+        // The lowering omits masked-zero counts. Match the interpreter's
+        // deterministic OF for larger counts, and leave AF unchanged.
+        auto& dest = cpu->state_.gpr[reg];
+        const u32 value = dest;
+        bool carry, overflow;
+        constexpr u32 sign = 0x80000000u;
+        if constexpr (Kind == 4) {
+            dest = value << count;
+            carry = (value >> (32 - count)) & 1u;
+            overflow = ((dest & sign) != 0) != carry;
+        } else {
+            carry = (value >> (count - 1)) & 1u;
+            if constexpr (Kind == 5) {
+                dest = value >> count;
+                overflow = (value & sign) != 0;
+            } else {
+                dest = u32(i32(value) >> count);
+                overflow = false;
+            }
+        }
+        cpu->set_flag(CF, carry);
+        cpu->set_flag(OF, overflow);
+        cpu->set_szp(dest, 4);
     }
 };
 
@@ -306,7 +332,7 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
         break;
     case Decoded::load:
     case Decoded::store:
-        if (d.size == 4 || d.size == 2) {
+        if (!cs16 || d.size == 4) {
             ins.op = Op::copy;
             ins.reg = d.reg;
             ins.rm_dest = d.op == Decoded::store;
@@ -380,7 +406,24 @@ CpuJit::Instruction CpuJit::decode(const u8* code, bool cs16) {
             d.length = op == 0xc2 ? 3 : 1;
             ins.immediate = op == 0xc2 ? le16(code + 1) : 0;
         } else if (cs16) break; // remaining encodings are CS32 only
-        else if (op == 0x90) ins.op = Op::nop;
+        else if (op == 0xc1) {
+            Cpu::decode_ram_modrm(code, d);
+            if (d.mod == 3 && (d.reg == 4 || d.reg == 5 || d.reg == 7)) {
+                ins.op = Op::shift;
+                ins.kind = d.reg;
+                ins.reg = d.rm;
+                ins.immediate = code[d.length++] & 31u;
+            }
+        } else if (op >= 0xa0 && op <= 0xa3) {
+            // moffs32 is a DS-relative offset with no base or index register.
+            d.mod = 0;
+            d.literal = le32(code + 1);
+            d.length = 5;
+            ins.op = Op::copy;
+            ins.rm_dest = op >= 0xa2;
+            ins.write = ins.rm_dest;
+            ins.width = d.size;
+        } else if (op == 0x90) ins.op = Op::nop;
         else if (op == 0x3c || op == 0x80) {
             if (op == 0x80) {
                 Cpu::decode_ram_modrm(code, d);
@@ -627,18 +670,29 @@ void CpuJit::emit_instruction(Emitter& a, const Instruction& ins, u32 ip, unsign
         a.imm(arg1, ins.immediate);
         a.store(arg1, state, 4 * ins.reg, ins.width);
         break;
-    case Op::copy:
+    case Op::copy: {
         if (ins.rhs_imm) a.imm(arg1, ins.immediate);
         else if (memory && !ins.rm_dest) a.load(arg1, ram, 0, ins.width);
         else a.load(arg1, state, gpr_offset(ins.rm_dest ? ins.reg : d.rm, ins.width), ins.width);
         if (memory && ins.rm_dest) a.store(arg1, ram, 0, ins.width);
         else a.store(arg1, state, gpr_offset(ins.rm_dest ? d.rm : ins.reg, ins.width), ins.width);
         break;
+    }
     case Op::lea:
         emit_offset(a, d);
         a.store(arg1, state, 4 * d.reg, ins.width);
         break;
     case Op::alu: emit_alu(a, ins); break;
+    case Op::shift:
+        if (ins.immediate) {
+            a.load(arg0, context, offsetof(Context, cpu), 8);
+            a.imm(arg1, ins.reg);
+            a.imm(arg2, ins.immediate);
+            if (ins.kind == 4) a.call(shift<4>);
+            else if (ins.kind == 5) a.call(shift<5>);
+            else a.call(shift<7>);
+        }
+        break;
     case Op::incdec: {
         // Writable plain RAM also permits the read. Use the same checked
         // pointer for both accesses, before publishing any flag changes.
