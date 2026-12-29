@@ -141,6 +141,10 @@ public:
     void step();
     void set_jit_enabled(bool enabled) { jit_enabled_ = enabled; }
     [[nodiscard]] bool try_jit_block(u64 deadline, u64 instruction_limit = 0);
+    // For Machine's uninterrupted CPU phase. False means the next
+    // instruction needs step(), even if earlier blocks in this call retired.
+    // True returns control to Machine's scheduling checks.
+    [[nodiscard]] bool try_jit_slice(u64 deadline, u64 instruction_limit = 0);
     [[nodiscard]] CpuJitStats jit_stats() const { return jit_stats_; }
     void run_cycles(u64 cycles);
 
@@ -438,7 +442,7 @@ private:
     u16 opcode_cs_ = 0;
     unsigned instruction_bytes_ = 0;
     int cycles_ = 0;
-    // Only static 32-bit instruction fields, validated against live RAM
+    // Only static instruction fields, validated against CS.D and live RAM
     // before use. No address translations or host pointers survive a step.
     enum class DecodedOp : u8 { ordinary, alu, test, store, load, lea, jcc, mov_imm, incdec };
     struct DecodedInstruction {
@@ -456,8 +460,11 @@ private:
         u8 index = 4; // no index
         u8 scale = 0;
         u8 segment = u8(SegReg::ds);
+        bool cs32 = false;
     };
+    static_assert(sizeof(DecodedInstruction) == 32);
     friend class CpuJit;
+    [[nodiscard]] bool try_jit_blocks(u64 deadline, u64 instruction_limit, unsigned block_limit);
     struct JitDeleter { void operator()(CpuJit* jit) const; };
     std::unique_ptr<CpuJit, JitDeleter> jit_;
     CpuJitStats jit_stats_;
@@ -501,7 +508,7 @@ private:
     std::array<DecodedInstruction, 4096> decode_cache_{};
     u64 decode_cache_hits_ = 0;
     static void decode_ram_modrm(const u8* code, DecodedInstruction& decoded);
-    static DecodedInstruction decode_ram_instruction(const u8* code);
+    static DecodedInstruction decode_ram_instruction(const u8* code, bool cs32);
     enum class InstructionResult : u8 { completed, invalid_opcode };
     [[nodiscard]] InstructionResult execute_instruction();
     void execute_decoded(const DecodedInstruction& entry);
