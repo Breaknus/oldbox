@@ -134,4 +134,5 @@ Hardware Interface Technical Reference: статус-регистр 64h, ком�
 `CHKSYS.EXE` выводит `resident mouse driver: detected` и, после движения
 мыши, `mouse activity: detected`; статус — `Ok to run megafortress`
 (без пометки «without mouse support»). В эмуляторе мышь захватывается
-F1 (или кликом по окну) и уходит гостю как относительные перемещения.
+кликом по окну или кнопкой «Захват мыши» в HUD и уходит гостю как
+относительные перемещения.

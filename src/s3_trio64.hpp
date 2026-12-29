@@ -27,6 +27,8 @@ public:
 
     void reset();
     void tick(u64 cpu_cycles);
+    // Live scheduler-clock change; keeps the current frame phase.
+    void set_cpu_mhz(u32 mhz);
     void load_option_rom(std::span<const u8> rom);
     [[nodiscard]] std::span<const u8> option_rom() const { return rom_; }
     [[nodiscard]] u32 vram_size() const { return u32(vram_.size()); }
@@ -195,6 +197,7 @@ private:
     u64 frames_ = 0;
     u64 tick_acc_ = 0;
     mutable int width_ = 640, height_ = 480;
+    const bool crtc_pacing_; // Host setting retained across reset and snapshot load.
     bool linear_enabled_ = false;
     u32 linear_base_ = 0;
 

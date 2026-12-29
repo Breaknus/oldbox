@@ -175,6 +175,185 @@ TEST(audit_mov_to_segment_not_present_raises_np_or_ss) {
     }
 }
 
+TEST(audit_current_ss_modrm_limit_uses_resolved_segment) {
+    struct Operand { std::initializer_list<u8> bytes; u32 ebp; };
+    const Operand operands[] = {
+        {{0x8b, 0x45, 0x00}, 0x9000},             // mov eax,[ebp]
+        {{0x36, 0x8b, 0x06}, 0x9000},             // mov eax,ss:[esi]
+        {{0x67, 0x8b, 0x46, 0x00}, 0xabcd9000},  // mov eax,[bp] with 16-bit address size
+        {{0x8b, 0x04, 0x8c}, 0x9000},             // mov eax,[esp+ecx*4]
+    };
+    for (const auto& operand : operands) {
+        for (u32 limit : {0x8fffu, 0x9001u, 0x9003u}) {
+            CpuHarness h;
+            h.enter_flat_protected();
+            install_idt(h, {12});
+            gate(h, 13, 0x08, 0x3100);
+            h.state().seg[2].limit = limit;
+            h.set_r(0, 0xdeadbeef);
+            h.set_r(1, 0x400);
+            h.set_r(5, operand.ebp);
+            h.set_r(6, 0x9000);
+            h.bus.write32(0x9000, 0xabcdeff0);
+            h.bytes(operand.bytes);
+            h.cpu.step();
+            CHECK(!h.state().shutdown);
+            if (limit == 0x9003) { // last byte exactly on the limit
+                CHECK_EQ(h.cpu.last_exception_vector(), -1);
+                CHECK_EQ(h.eip(), h.code);
+                CHECK_EQ(h.r(0), 0xabcdeff0u);
+                CHECK_EQ(h.r(4), 0x8000u);
+            } else {
+                CHECK_EQ(h.cpu.last_exception_vector(), 12);
+                CHECK_EQ(h.cpu.last_exception_error(), 0u);
+                CHECK_EQ(h.eip(), 0x3000u);
+                CHECK_EQ(h.r(0), 0xdeadbeefu);
+                CHECK_EQ(h.r(4), 0x7ff0u);
+                CHECK_EQ(h.bus.read32(0x7ff0), 0u);
+                CHECK_EQ(h.bus.read32(0x7ff4), 0x1000u); // includes prefix
+                CHECK_EQ(h.bus.read32(0x7ff8), 0x08u);
+            }
+            CHECK_EQ(h.bus.read32(0x9000), 0xabcdeff0u);
+        }
+    }
+}
+
+TEST(audit_current_ss_ds_override_keeps_ds_limit_behavior) {
+    for (bool ds_fault : {false, true}) {
+        CpuHarness h;
+        h.enter_flat_protected();
+        install_idt(h, {13});
+        h.state().seg[2].limit = 0x8fff;
+        if (ds_fault) h.state().seg[3].limit = 0x8fff;
+        h.set_r(0, 0xdeadbeef);
+        h.set_r(5, 0x9000);
+        h.bus.write32(0x9000, 0xabcdeff0);
+        h.bytes({0x3e, 0x8b, 0x45, 0x00}); // mov eax,ds:[ebp]
+        h.cpu.step();
+        CHECK(!h.state().shutdown);
+        if (ds_fault) {
+            CHECK_EQ(h.cpu.last_exception_vector(), 13);
+            CHECK_EQ(h.cpu.last_exception_error(), 0x10u);
+            CHECK_EQ(h.bus.read32(h.r(4)), 0x10u);
+            CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1000u);
+            CHECK_EQ(h.r(0), 0xdeadbeefu);
+        } else {
+            CHECK_EQ(h.cpu.last_exception_vector(), -1);
+            CHECK_EQ(h.r(0), 0xabcdeff0u);
+            CHECK_EQ(h.r(4), 0x8000u);
+        }
+    }
+}
+
+TEST(audit_current_ss_pop_limit_restores_stack_and_destination) {
+    for (bool memory_destination : {false, true}) {
+        for (bool fault : {false, true}) {
+            CpuHarness h;
+            h.enter_flat_protected();
+            install_idt(h, {12, 13});
+            // POP [ESP] reads a valid dword at ESP, increments ESP and
+            // then attempts the store at ESP+4 (outside the limit on fault).
+            const u32 last_byte = memory_destination ? 0x8007 : 0x8003;
+            h.state().seg[2].limit = last_byte - (fault ? 2 : 0);
+            h.set_r(0, 0xdeadbeef);
+            h.bus.write32(0x8000, 0xabcdeff0);
+            h.bus.write32(0x8004, 0x13579bdf);
+            if (memory_destination) h.bytes({0x8f, 0x04, 0x24}); // pop [esp]
+            else h.emit(0x58); // pop eax
+            h.cpu.step();
+            CHECK(!h.state().shutdown);
+            CHECK_EQ(h.bus.read32(0x8000), 0xabcdeff0u);
+            if (fault) {
+                CHECK_EQ(h.cpu.last_exception_vector(), 12);
+                CHECK_EQ(h.cpu.last_exception_error(), 0u);
+                CHECK_EQ(h.eip(), 0x3000u);
+                CHECK_EQ(h.r(4), 0x7ff0u); // exception frame below original ESP
+                CHECK_EQ(h.bus.read32(0x7ff0), 0u);
+                CHECK_EQ(h.bus.read32(0x7ff4), 0x1000u);
+                CHECK_EQ(h.r(0), 0xdeadbeefu);
+                CHECK_EQ(h.bus.read32(0x8004), 0x13579bdfu);
+            } else {
+                CHECK_EQ(h.cpu.last_exception_vector(), -1);
+                CHECK_EQ(h.r(4), 0x8004u);
+                CHECK_EQ(h.r(0), memory_destination ? 0xdeadbeefu : 0xabcdeff0u);
+                CHECK_EQ(h.bus.read32(0x8004), memory_destination ? 0xabcdeff0u : 0x13579bdfu);
+            }
+        }
+    }
+}
+
+TEST(audit_current_ss_expand_down_segment_limit) {
+    for (bool modrm : {false, true}) {
+        // B=0: valid offsets 9000h..FFFFh, including the full width.
+        for (u32 offset : {0x8fffu, 0x9000u, 0xfffcu, 0xfffeu}) {
+            CpuHarness h;
+            h.enter_flat_protected();
+            install_idt(h, {12, 13});
+            auto& ss = h.state().seg[2];
+            ss.access = 0x96;
+            ss.flags = 0;
+            ss.limit = 0x8fff;
+            h.set_r(4, 0xa000);
+            h.set_r(5, offset);
+            h.set_r(0, 0xdeadbeef);
+            h.bus.write32(offset, 0xabcdeff0);
+            if (modrm) h.bytes({0x89, 0x45, 0x00}); // mov [ebp],eax
+            else { h.bytes({0x36, 0xa3}); h.emit32(offset); } // mov ss:[offset],eax
+            h.cpu.step();
+            CHECK(!h.state().shutdown);
+            if (offset == 0x9000 || offset == 0xfffc) {
+                CHECK_EQ(h.cpu.last_exception_vector(), -1);
+                CHECK_EQ(h.r(4), 0xa000u);
+                CHECK_EQ(h.bus.read32(offset), 0xdeadbeefu);
+            } else {
+                CHECK_EQ(h.cpu.last_exception_vector(), 12);
+                CHECK_EQ(h.cpu.last_exception_error(), 0u);
+                CHECK_EQ(h.r(4), 0x9ff0u);
+                CHECK_EQ(h.bus.read32(0x9ff0), 0u);
+                CHECK_EQ(h.bus.read32(0x9ff4), 0x1000u);
+                CHECK_EQ(h.bus.read32(offset), 0xabcdeff0u);
+                CHECK_EQ(h.r(0), 0xdeadbeefu);
+            }
+        }
+    }
+}
+
+TEST(audit_current_ss_real_and_v86_limit_behavior) {
+    {
+        CpuHarness h;
+        h.reset_real();
+        h.bus.write16(0xffff, 0xabcd);
+        h.bytes({0x36, 0xa1, 0xff, 0xff}); // mov ax,ss:[ffffh]
+        h.cpu.step();
+        CHECK_EQ(h.cpu.last_exception_vector(), -1);
+        CHECK_EQ(h.r16(0), 0xabcdu);
+    }
+    {
+        CpuHarness h;
+        h.enter_flat_protected();
+        h.state().gdtr_limit = 0x2f;
+        segment_desc(h, 0x528, 0x2000, 0x67, 0x89); // 32-bit TSS
+        h.bus.write32(0x2004, 0x9000);
+        h.bus.write16(0x2008, 0x10);
+        h.set_r(0, 0x28);
+        h.bytes({0x0f, 0x00, 0xd8}); // ltr ax
+        h.cpu.step();
+        CHECK_EQ(h.state().tr, 0x28u);
+        install_idt(h, {12});
+        enter_v86(h, 0x1100, 0, 0x2000);
+        h.set_r(0, 0xdeadbeef);
+        h.bytes({0x36, 0xa1, 0xff, 0xff});
+        h.cpu.step();
+        CHECK(!h.state().shutdown);
+        CHECK_EQ(h.cpu.last_exception_vector(), 12);
+        CHECK_EQ(h.cpu.last_exception_error(), 0x2000u); // existing V86 behavior
+        CHECK_EQ(h.eip(), 0x3000u);
+        CHECK_EQ(h.r(0), 0xdeadbeefu);
+        CHECK_EQ(h.bus.read32(h.r(4)), 0x2000u);
+        CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1100u);
+    }
+}
+
 TEST(audit_sti_delays_maskable_interrupts_by_one_instruction) {
     CpuHarness h;
     h.enter_flat_protected();
@@ -511,6 +690,157 @@ TEST(audit_sgdt_sidt_16bit_operand_masks_base) {
     CHECK_EQ(h.bus.read32(0x3022), 0x12345678u);
 }
 
+TEST(audit_descriptor_supervisor_read_miss_hit_and_tlb_collision) {
+    CpuHarness h;
+    h.enter_flat_protected(true);
+    h.state().gdtr_base = 0x4000;
+    h.state().cr0 |= 0x80000000u;
+    h.state().cr3 = 0x10000;
+    h.bus.write32(0x10000, 0x11007);
+    h.bus.write32(0x11004, 0x01007); // user code
+    h.bus.write32(0x11010, 0x20003); // supervisor GDT
+    segment_desc(h, 0x20020, 0, 0x23456, 0xf2);
+    h.set_r(0, 0x23);
+    h.bytes({0x0f, 0x03, 0xc8, 0x8e, 0xd8, 0x8e, 0xd8}); // LSL ECX,AX; MOV DS,AX twice
+    CHECK(!h.cpu.can_read_descriptor_directly(0x4000, 0x23));
+    CHECK_EQ(h.bus.read32(0x11010), 0x20003u);
+    h.cpu.step();
+    CHECK(h.flag(ZF));
+    CHECK_EQ(h.r(1), 0x23456u);
+    CHECK_EQ(h.bus.read32(0x11010), 0x20023u); // accessed, clean
+    CHECK_EQ(h.bus.read8(0x20025), 0xf2u);
+    CHECK(h.cpu.can_read_descriptor_directly(0x4000, 0x23));
+
+    segment_desc(h, 0x20020, 0x12345678, 0xabcde, 0xf2, 0xc0);
+    h.cpu.step();
+    CHECK_EQ(h.state().seg[3].base, 0x12345678u);
+    CHECK_EQ(h.state().seg[3].limit, 0xabcdefffu);
+    CHECK_EQ(h.bus.read8(0x20025), 0xf3u);
+    CHECK_EQ(h.bus.read32(0x11010), 0x20063u); // setting A dirtied the page
+
+    // A different linear page occupies the same TLB slot.
+    h.bus.write32(0x10004, 0x12007);
+    h.bus.write32(0x12010, 0x31007);
+    CHECK_EQ(h.physical(0x404020), 0x31020u);
+    CHECK(!h.cpu.can_read_descriptor_directly(0x4000, 0x23));
+    h.bus.write32(0x11010, 0x21003);
+    segment_desc(h, 0x21020, 0x76543210, 0xff, 0xf3);
+    h.cpu.step();
+    CHECK_EQ(h.state().seg[3].base, 0x76543210u);
+    CHECK_EQ(h.bus.read32(0x11010), 0x21023u);
+    CHECK_EQ(h.cpu.last_exception_vector(), -1);
+}
+
+TEST(audit_descriptor_ldt_at_end_of_page) {
+    CpuHarness h;
+    h.state().gdtr_limit = 0x2f;
+    segment_desc(h, 0x528, 0x2ff0, 0x0f, 0x82);
+    segment_desc(h, 0x2ff8, 0x89abcdef, 0x12345, 0x92, 0xc0);
+    h.set_r(0, 0x28);
+    h.bytes({0x0f, 0x00, 0xd0, 0x8e, 0xd8}); // LLDT AX; MOV DS,AX
+    h.cpu.step();
+    CHECK_EQ(h.state().ldtr, 0x28u);
+    CHECK(h.cpu.can_read_descriptor_directly(0x2ff0, 0x0c));
+    CHECK(!h.cpu.can_read_descriptor_directly(0x2ff1, 0x0c));
+    CHECK(!h.cpu.can_read_descriptor_directly(0xfffffff8u, 0x0c)); // base + offset wraps
+    h.set_r(0, 0x0c);
+    h.cpu.step();
+    const auto& ds = h.state().seg[3];
+    CHECK_EQ(ds.selector, 0x0cu);
+    CHECK_EQ(ds.base, 0x89abcdefu);
+    CHECK_EQ(ds.limit, 0x12345fffu);
+    CHECK_EQ(ds.flags, 0xc0u);
+    CHECK_EQ(ds.access, 0x92u);
+    CHECK_EQ(h.bus.read8(0x2ffd), 0x93u);
+}
+
+TEST(audit_descriptor_split_page_fault_and_restart) {
+    CpuHarness h;
+    install_idt(h, {14});
+    h.bus.write8(0x3000, 0xcf); // IRETD
+    h.state().gdtr_base = 0x4fdc;
+    h.state().cr0 |= 0x80000000u;
+    h.state().cr3 = 0x10000;
+    h.bus.write32(0x10000, 0x11003);
+    h.bus.write32(0x11000, 0x00003); // IDT
+    h.bus.write32(0x11004, 0x01003); // code
+    h.bus.write32(0x1100c, 0x03003); // handler
+    h.bus.write32(0x11010, 0x20003); // first GDT page only
+    h.bus.write32(0x1101c, 0x07003); // stack
+    segment_desc(h, 0x20fe4, 0, 0xfffff, 0x9b, 0xc0); // handler CS
+    h.bus.write32(0x20ffc, 0x5678bcde);
+    h.bus.write32(0x31000, 0x12ca9234);
+    h.set_r(0, 0x20);
+    h.bytes({0x8e, 0xd8}); // MOV DS,AX
+    h.cpu.step();
+    CHECK_EQ(h.cpu.last_exception_vector(), 14);
+    CHECK_EQ(h.cpu.last_exception_error(), 0u);
+    CHECK_EQ(h.state().cr2, 0x5000u);
+    CHECK_EQ(h.state().seg[3].selector, 0x10u);
+    CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1000u);
+    CHECK_EQ(h.bus.read32(0x11010), 0x20023u);
+    CHECK_EQ(h.bus.read32(0x11014), 0u);
+    CHECK(!h.cpu.can_read_descriptor_directly(0x4fdc, 0x20));
+
+    h.bus.write32(0x11014, 0x31003);
+    h.set_r(4, h.r(4) + 4); // discard the error code
+    h.cpu.step();
+    CHECK_EQ(h.eip(), 0x1000u);
+    h.cpu.step();
+    CHECK_EQ(h.eip(), 0x1002u);
+    CHECK_EQ(h.state().seg[3].base, 0x12345678u);
+    CHECK_EQ(h.state().seg[3].limit, 0xabcdefffu);
+    CHECK_EQ(h.bus.read32(0x11010), 0x20023u);
+    CHECK_EQ(h.bus.read32(0x11014), 0x31063u);
+    CHECK_EQ(h.bus.read8(0x31001), 0x93u);
+}
+
+TEST(audit_descriptor_live_a20_rom_and_mmio_byte_cycles) {
+    CpuHarness h;
+    h.state().gdtr_base = 0x120000;
+    segment_desc(h, 0x120010, 0x1111, 0xffff, 0x93);
+    segment_desc(h, 0x20010, 0x2222, 0xffff, 0x93);
+    h.set_r(0, 0x10);
+    auto load = [&](u32 expected) {
+        h.bytes({0x8e, 0xd8}); // MOV DS,AX
+        h.cpu.step();
+        CHECK_EQ(h.state().seg[3].base, expected);
+    };
+    load(0x1111);
+    h.cpu.drive_a20m(true);
+    load(0x2222);
+    const u8 rom[]{0xff, 0xff, 0x33, 0x33, 0, 0x93, 0, 0};
+    h.bus.map_rom(0x20010, 8, rom, "GDT ROM");
+    CHECK(!h.cpu.can_read_descriptor_directly(0x120000, 0x10));
+    load(0x3333);
+    h.bus.unmap_rom(0x20010, 8, rom);
+
+    struct DescriptorDevice : MemoryDevice {
+        u8 bytes[8]{0xff, 0xff, 0x44, 0x44, 0, 0x92, 0, 0};
+        u8 read8(u32 offset) override { return bytes[offset]; }
+        u16 read16(u32) override { CHECK(false); return 0; }
+        u32 read32(u32) override { CHECK(false); return 0; }
+        void write8(u32 offset, u8 value) override { bytes[offset] = value; }
+    } device;
+    std::vector<BusAccess> trace;
+    h.bus.set_access_trace([&](const BusAccess& cycle) { trace.push_back(cycle); });
+    h.bus.map_mmio(0x20010, 8, &device, "GDT MMIO");
+    CHECK(!h.cpu.can_read_descriptor_directly(0x120000, 0x10));
+    load(0x4444);
+    // Validation and load each read eight bytes, then set the Accessed bit.
+    CHECK_EQ(trace.size(), 18u);
+    for (size_t i = 0; i < trace.size(); ++i) {
+        CHECK(trace[i].space == BusAccess::Space::mmio);
+        CHECK_EQ(trace[i].size, 1u);
+        CHECK_EQ(trace[i].address, 0x20010u + (i < 16 ? i % 8 : 5));
+        CHECK_EQ(trace[i].write, i == 17);
+    }
+    CHECK_EQ(device.bytes[5], 0x93u);
+    h.bus.unmap_device(0x20010, 8, &device);
+    CHECK(h.cpu.can_read_descriptor_directly(0x120000, 0x10));
+    load(0x2222);
+}
+
 TEST(audit_descriptor_accessed_bit_is_set_on_segment_load) {
     CpuHarness h;
     h.enter_flat_protected();
@@ -634,6 +964,50 @@ TEST(audit_call_gate_accepts_expand_down_stack) {
     CHECK_EQ(h.cpu.cpl(), 0);
     CHECK_EQ(h.r(4), 0x8ff0u); // four dwords pushed on the ring-0 stack
     CHECK_EQ(s.eip, 0x3000u);
+}
+
+TEST(audit_current_ss_call_gate_distinguishes_old_and_new_stack_limits) {
+    for (bool old_stack_fault : {false, true}) {
+        CpuHarness h;
+        h.enter_flat_protected();
+        h.state().gdtr_limit = 0x3f;
+        segment_desc(h, 0x538, 0x2000, 0x67, 0x89); // TSS, ESP0/SS0
+        h.bus.write32(0x2004, 0x9000);
+        h.bus.write16(0x2008, 0x28);
+        h.set_r(0, 0x38);
+        h.bytes({0x0f, 0x00, 0xd8}); // ltr ax
+        h.cpu.step();
+        CHECK_EQ(h.state().tr, 0x38u);
+
+        h.enter_flat_protected(true);
+        h.state().gdtr_limit = 0x3f;
+        // On the new-stack case even the first dword of the call frame
+        // cannot be pushed: 8FFCh is at the expand-down limit.
+        segment_desc(h, 0x528, 0, old_stack_fault ? 0x1000 : 0x8ffc, 0x96, 0x40);
+        call_gate_desc(h, 0x530, 0x08, 0x3000, 0xec, old_stack_fault ? 1 : 0);
+        h.state().idtr_base = 0x600;
+        h.state().idtr_limit = 0x7ff;
+        gate(h, 12, 0x1b, 0x3100); // handle #SS on the original ring-3 stack
+        h.set_eip(0x1100);
+        h.set_r(4, 0x7000);
+        if (old_stack_fault) h.state().seg[2].limit = 0x7001; // parameter read crosses limit
+        h.bus.write32(0x7000, 0x12345678);
+        h.bus.write32(0x8ffc, 0x89abcdef);
+        h.emit(0x9a); h.emit32(0); h.emit16(0x0030); // call far 30h:0
+        h.cpu.step();
+        CHECK(!h.state().shutdown);
+        CHECK_EQ(h.cpu.last_exception_vector(), 12);
+        const u32 error = old_stack_fault ? 0 : 0x28;
+        CHECK_EQ(h.cpu.last_exception_error(), error);
+        CHECK_EQ(h.cpu.cpl(), 3);
+        CHECK_EQ(h.state().seg[2].selector, 0x23u);
+        CHECK_EQ(h.eip(), 0x3100u);
+        CHECK_EQ(h.r(4), 0x6ff0u);
+        CHECK_EQ(h.bus.read32(0x6ff0), error);
+        CHECK_EQ(h.bus.read32(0x6ff4), 0x1100u);
+        CHECK_EQ(h.bus.read32(0x7000), 0x12345678u);
+        CHECK_EQ(h.bus.read32(0x8ffc), 0x89abcdefu);
+    }
 }
 
 TEST(audit_task_switch_accepts_expand_down_stack) {
@@ -1145,316 +1519,268 @@ TEST(audit_pii_decode_cache_restores_flags_on_cached_write_fault) {
     CHECK_EQ(h.bus.read32(h.r(4) + 12), 2u);
 }
 
-TEST(audit_pii_decode_cache_cs16_distinguishes_code_size) {
-    CpuHarness h;
-    h.bytes({0xb8, 0x34, 0x12, 0x78, 0x56}); // MOV AX/EAX, imm16/imm32
-    h.bus.write8(0x1020, 0x8a); // MOV AL, [ESP] or [SI]
-    h.bus.write16(0x1021, 0x2404);
-    h.set_r(6, 0x43215000);
-    h.set_r(4, 0x6000);
-    h.bus.write8(0x5000, 0x12);
-    h.bus.write8(0x6000, 0x34);
-    auto run = [&](u32 ip, u32 end, u32 result, u64 hits) {
-        h.state().eip = ip;
-        h.set_r(0, 0xabcd0000);
-        h.cpu.step();
-        CHECK_EQ(h.eip(), end);
-        CHECK_EQ(h.r(0), result);
-        CHECK_EQ(h.cpu.decode_cache_hits(), hits);
-    };
-    run(0x1000, 0x1005, 0x56781234, 0);
-    run(0x1020, 0x1023, 0xabcd0034, 0);
-    run(0x1000, 0x1005, 0x56781234, 1);
-    run(0x1020, 0x1023, 0xabcd0034, 2);
-    h.state().seg[1].flags &= ~0x40u;
-    run(0x1000, 0x1003, 0xabcd1234, 2);
-    run(0x1020, 0x1022, 0xabcd0012, 2);
-    run(0x1000, 0x1003, 0xabcd1234, 3);
-    run(0x1020, 0x1022, 0xabcd0012, 4);
-    h.bus.write8_raw(0x1003, 0x90); // outside the CS16 instruction
-    run(0x1000, 0x1003, 0xabcd1234, 5);
-    h.bus.write8_raw(0x1002, 0xee);
-    run(0x1000, 0x1003, 0xabcdee34, 5);
-    run(0x1000, 0x1003, 0xabcdee34, 6);
-    h.state().seg[1].flags |= 0x40u;
-    run(0x1000, 0x1005, 0x5690ee34, 6);
-    run(0x1020, 0x1023, 0xabcd0034, 6);
-    run(0x1000, 0x1005, 0x5690ee34, 7);
-    run(0x1020, 0x1023, 0xabcd0034, 8);
+namespace oldbox {
+struct CpuModRmProbe {
+    static const u8* lookup(Cpu& cpu, bool addr32 = true, unsigned used = 1, bool lock = false) {
+        cpu.addrsize32_ = addr32;
+        cpu.instruction_bytes_ = used;
+        cpu.lock_ = lock;
+        return cpu.lookup_modrm_ram();
+    }
+    static unsigned length(const Cpu& cpu) { return cpu.instruction_bytes_; }
+};
 }
 
-TEST(audit_pii_decode_cache_cs16_modrm_addressing) {
-    CpuHarness h;
-    h.state().seg[1].flags &= ~0x40u;
-    h.state().seg[3].base = 0x10000; // DS
-    h.state().seg[2].base = 0x30000; // SS
-    h.set_r(3, 0x1234fff0); // BX
-    h.set_r(5, 0x5678fffc); // BP
-    h.set_r(6, 0x9abc0020); // SI
-    h.set_r(7, 0xdef00008); // DI
-    constexpr u16 offsets[] = {0x10, 0xfff8, 0x1c, 4, 0x20, 8, 0xfffc, 0xfff0};
-    u64 hits = 0;
-    auto run = [&](u32 end, u32 result, u64 expected_hits) {
-        h.state().eip = 0x1000;
-        h.set_r(0, 0xbeef0000);
-        h.cpu.step();
-        CHECK_EQ(h.eip(), end);
-        CHECK_EQ(h.r(0), result);
-        CHECK_EQ(h.cpu.decode_cache_hits(), expected_hits);
-    };
-    for (u8 mod = 0; mod < 3; ++mod) {
-        for (u8 rm = 0; rm < 8; ++rm) {
-            const bool direct = mod == 0 && rm == 6;
-            const bool uses_bp = !direct && (rm == 2 || rm == 3 || rm == 6);
-            const u16 offset = direct ? 0x1234 : u16(offsets[rm] + (mod == 1 ? -32 : mod == 2 ? 0x1234 : 0));
-            const u32 length = mod == 1 ? 3 : (mod == 2 || direct ? 4 : 2);
-            const u32 address = (uses_bp ? 0x30000 : 0x10000) + offset;
-            h.bus.write8(0x1000, 0x8b); // MOV AX, r/m16
-            h.bus.write8(0x1001, (mod << 6) | rm);
-            h.bus.write16(0x1002, mod == 1 ? 0xe0 : 0x1234);
-            h.bus.write16(address, 0x1234);
-            run(0x1000 + length, 0xbeef1234, hits);
-            // Cached addresses depend on live memory and segment bases.
-            h.bus.write16(address, 0xabcd);
-            run(0x1000 + length, 0xbeefabcd, ++hits);
-            h.bus.write8(0x1000, 0x8d); // LEA AX, r/m16
-            const auto old_ds = h.state().seg[3];
-            const auto old_ss = h.state().seg[2];
-            h.state().seg[3].valid = false;
-            h.state().seg[3].limit = 0;
-            h.state().seg[2].limit = 0;
-            run(0x1000 + length, 0xbeef0000 | offset, hits);
-            run(0x1000 + length, 0xbeef0000 | offset, ++hits);
-            h.state().seg[3] = old_ds;
-            h.state().seg[2] = old_ss;
-        }
+TEST(audit_modrm_ram_window_uses_address_size_and_exact_bounds) {
+    for (bool addr32 : {false, true}) {
+        CpuHarness h;
+        const unsigned width = addr32 ? 6 : 3;
+        auto& cs = h.state().seg[1];
+        cs.base = 3;
+        cs.limit = 0x10ffc; // last linear byte is 10fffh
+        h.set_eip(cs.limit + 1 - width);
+        const auto* bytes = h.bus.ram_data() + 0x11000 - width;
+        CHECK(CpuModRmProbe::lookup(h.cpu, addr32, 15 - width) == bytes);
+        CHECK_EQ(CpuModRmProbe::length(h.cpu), 15 - width);
+        CHECK_EQ(h.eip(), h.code);
+        CHECK(!CpuModRmProbe::lookup(h.cpu, addr32, 16 - width));
+        CHECK(!CpuModRmProbe::lookup(h.cpu, addr32, 2, true));
+        --cs.limit;
+        CHECK(!CpuModRmProbe::lookup(h.cpu, addr32));
+        cs.limit += 2;
+        ++h.state().eip;
+        CHECK(!CpuModRmProbe::lookup(h.cpu, addr32)); // crosses only the page
+        h.reset_real();
+        h.set_eip(0x1000);
+        CHECK(!CpuModRmProbe::lookup(h.cpu, addr32));
+        enter_v86(h);
+        CHECK(!CpuModRmProbe::lookup(h.cpu, addr32));
     }
+}
 
-    h.bus.write16(0x1000, 0x4089); // MOV [BX+SI+disp8], AX
-    h.bus.write8(0x1002, 0xe0);
-    h.state().eip = 0x1000;
-    h.set_r(0, 0xface5678);
-    h.cpu.step();
-    CHECK_EQ(h.bus.read16(0x1fff0), 0x5678u);
-    h.set_r(6, 0x24680030); // same instruction, new address and DS base
+TEST(audit_modrm_ram_probe_never_walks_page_tables) {
+    CpuHarness h;
+    h.state().cr0 |= 0x80000000u;
+    h.state().cr3 = 0x10000;
+    h.state().cr2 = 0xdeadbeef;
+    h.bus.write32(0x10000, 0x11007);
+    h.bus.write32(0x11004, 0x20003); // supervisor only
+    h.bus.write8(0x20000, 0x90);
+    CHECK(!CpuModRmProbe::lookup(h.cpu));
+    CHECK_EQ(h.bus.read32(0x10000), 0x11007u);
+    CHECK_EQ(h.bus.read32(0x11004), 0x20003u);
+    h.cpu.step(); // warm the code translation
+    CHECK(CpuModRmProbe::lookup(h.cpu) == h.bus.ram_data() + 0x20001);
+    h.state().seg[1].access = 0xfa; // CPL3
+    CHECK(!CpuModRmProbe::lookup(h.cpu));
+    CHECK_EQ(h.bus.read32(0x11004), 0x20023u);
+    CHECK_EQ(h.state().cr2, 0xdeadbeefu);
+}
+
+TEST(audit_modrm_ram_sib_segments_and_pop) {
+    CpuHarness h;
+    h.state().seg[2].base = 0x10000;
     h.state().seg[3].base = 0x20000;
-    h.state().eip = 0x1000;
-    h.set_r(0, 0xbeef4321);
+    h.set_r(1, 2);
+    h.set_r(5, 0x100);
+    h.bus.write32(0x10104, 11);
+    h.bus.write32(0x20104, 13);
+    h.bytes({0x6b, 0x44, 0x8d, 0xfc, 3}); // IMUL EAX,[EBP+ECX*4-4],3 (SS)
     h.cpu.step();
-    CHECK_EQ(h.bus.read16(0x20000), 0x4321u);
-    CHECK_EQ(h.bus.read16(0x1fff0), 0x5678u);
-    CHECK_EQ(h.r(0), 0xbeef4321u);
-    CHECK_EQ(h.cpu.decode_cache_hits(), ++hits);
+    CHECK_EQ(h.r(0), 33u);
+    CHECK_EQ(h.eip(), h.code);
+    h.bytes({0x3e, 0x8b, 0x84, 0x8d, 0xfc, 0xff, 0xff, 0xff}); // DS override, disp32
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 13u);
+    CHECK_EQ(h.eip(), h.code);
+    h.bytes({0x6b, 0x04, 0x8d, 0xfc, 0, 0, 0, 5}); // no base, DS:[ECX*4+fch]
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 65u);
+    CHECK_EQ(h.eip(), h.code);
+    h.bus.write32(0x18000, 0xabcdef01);
+    h.bytes({0x8f, 0x44, 0x24, 8}); // POP [ESP+8] uses the incremented ESP
+    h.cpu.step();
+    CHECK_EQ(h.r(4), 0x8004u);
+    CHECK_EQ(h.bus.read32(0x1800c), 0xabcdef01u);
+    CHECK_EQ(h.eip(), h.code);
 }
 
-TEST(audit_pii_decode_cache_cs16_flags_and_branches) {
+TEST(audit_modrm_ram_address16_wrap_and_full_protected_eip) {
     CpuHarness h;
+    h.state().seg[2].base = 0x10000;
+    h.state().seg[3].base = 0x20000;
+    h.set_r(5, 0xabcdffff);
+    h.set_r(6, 5);
+    h.bus.write32(0x10002, 0x11223344);
+    h.bus.write16(0x20002, 0x5678);
+    h.bytes({0x67, 0x8b, 0x42, 0xfe}); // MOV EAX,[BP+SI-2] (SS)
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 0x11223344u);
+    CHECK_EQ(h.eip(), h.code);
     h.state().seg[1].flags &= ~0x40u;
-    h.bytes({0xb8, 0xff, 0x7f, 0x40, 0x48, 0x01, 0xc8, 0x19, 0xc8,
-             0x39, 0xc8, 0x85, 0xc0, 0xb4, 0x12, 0x88, 0xe3});
-    for (int pass = 0; pass < 2; ++pass) {
-        const u64 hits = h.cpu.decode_cache_hits();
-        const u64 cycles = h.state().cycles;
-        h.state().eip = 0x1000;
-        h.state().eflags = 2 | CF;
-        h.set_r(0, 0xbeef0000);
-        h.set_r(1, 0xcafe8001);
-        h.set_r(3, 0xfeed0000);
-        h.cpu.step(); // MOV AX,7fffh
-        CHECK_EQ(h.r(0), 0xbeef7fffu);
-        h.cpu.step(); // INC AX
-        CHECK_EQ(h.r(0), 0xbeef8000u);
-        CHECK((h.eflags() & (CF | OF | SF)) == (CF | OF | SF));
-        h.cpu.step(); // DEC AX
-        CHECK_EQ(h.r(0), 0xbeef7fffu);
-        CHECK((h.eflags() & (CF | OF | SF)) == (CF | OF));
-        h.cpu.step(); // ADD AX,CX
-        CHECK_EQ(h.r(0), 0xbeef0000u);
-        check_flags(h, ref_add(0x7fff, 0x8001, 0, 2), __LINE__);
-        h.cpu.step(); // SBB AX,CX with CF
-        CHECK_EQ(h.r(0), 0xbeef7ffeu);
-        check_flags(h, ref_sub(0, 0x8001, 0x7ffe, 2, true), __LINE__);
-        h.cpu.step(); // CMP AX,CX
-        CHECK_EQ(h.r(0), 0xbeef7ffeu);
-        check_flags(h, ref_sub(0x7ffe, 0x8001, 0xfffd, 2), __LINE__);
-        h.cpu.step(); // TEST AX,AX
-        check_flags(h, ref_logic(0x7ffe, 2), __LINE__);
-        h.cpu.step(); // MOV AH,12h
-        h.cpu.step(); // MOV BL,AH
-        CHECK_EQ(h.r(0), 0xbeef12feu);
-        CHECK_EQ(h.r(3), 0xfeed0012u);
-        CHECK_EQ(h.eip(), 0x1011u);
-        CHECK_EQ(h.state().cycles - cycles, 18u);
-        CHECK_EQ(h.cpu.decode_cache_hits() - hits, pass ? 9u : 0u);
-    }
-
-    // CS base puts the 64 KiB EIP boundary in the middle of a RAM page.
-    h.state().seg[1].base = 0x100;
-    h.bus.write16(0x100fe, 0x0174); // JZ +1 at EIP fffeh
-    h.bus.write16(0x11100, 0xfd74); // JZ -3 at EIP 11000h
-    const u64 hits = h.cpu.decode_cache_hits();
-    auto branch = [&](u32 ip, bool taken, u32 end, u64 expected_hits) {
-        h.cpu.set_flag(ZF, taken);
-        h.state().eip = ip;
-        h.cpu.step();
-        CHECK_EQ(h.eip(), end);
-        CHECK_EQ(h.cpu.decode_cache_hits(), expected_hits);
-    };
-    branch(0xfffe, false, 0x10000, hits);
-    branch(0xfffe, true, 1, hits + 1);
-    branch(0x11000, false, 0x11002, hits + 1);
-    branch(0x11000, true, 0x0fff, hits + 2);
+    h.set_eip(0x11000);
+    h.state().seg[1].limit = 0x11003;
+    h.bytes({0x8b, 0x06, 2, 0}); // MOV AX,[disp16] (DS)
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 0x11225678u);
+    CHECK_EQ(h.eip(), h.code);
 }
 
-TEST(audit_pii_decode_cache_cs16_fallback_modes_prefixes_and_devices) {
+TEST(audit_modrm_ram_register_reads_live_code_and_a20) {
     CpuHarness h;
-    h.state().seg[1].flags &= ~0x40u;
-    h.bytes({0x8b, 0xc3}); // MOV AX,BX
-    h.bus.write16(0x1010, 0x8b66); // operand override: MOV EAX,EBX
-    h.bus.write8(0x1012, 0xc3);
-    h.bus.write16(0x1020, 0x8b67); // address override: MOV AX,[EBX]
-    h.bus.write8(0x1022, 0x03);
-    h.bus.write8(0x1030, 0x90); // unsupported by decoded executor
-    h.bus.write16(0x5000, 0x2468);
-    auto run = [&](u32 ip, u32 end, u32 eax, u32 ebx, u64 hits) {
-        h.state().eip = ip;
-        h.set_r(0, 0xbeef0000);
-        h.set_r(3, ebx);
+    h.set_r(1, 7);
+    h.set_r(3, 11);
+    h.bytes({0x6b, 0xc1, 3}); // IMUL EAX,ECX,3
+    h.set_eip(0x101000);
+    h.bytes({0x6b, 0xc3, 3}); // IMUL EAX,EBX,3
+    auto run = [&](u32 expected) {
+        h.state().eip = 0x101000;
         h.cpu.step();
-        CHECK_EQ(h.r(0), eax);
-        CHECK_EQ(h.eip(), end);
-        CHECK_EQ(h.cpu.decode_cache_hits(), hits);
+        CHECK_EQ(h.r(0), expected);
+        CHECK_EQ(h.eip(), h.code);
+        CHECK_EQ(CpuModRmProbe::length(h.cpu), 3u);
     };
-    run(0x1000, 0x1002, 0xbeef5678, 0x12345678, 0);
-    run(0x1000, 0x1002, 0xbeef5678, 0x12345678, 1);
-    for (int pass = 0; pass < 2; ++pass) {
-        run(0x1010, 0x1013, 0x12345678, 0x12345678, 1);
-        run(0x1020, 0x1023, 0xbeef2468, 0x5000, 1);
-        run(0x1030, 0x1031, 0xbeef0000, 0, 1);
-    }
-    struct CodeDevice : MemoryDevice {
-        Bus& bus;
+    run(33);
+    h.cpu.drive_a20m(true);
+    run(21);
+    h.bus.write8_raw(0x1001, 0xc3);
+    run(33);
+}
+
+TEST(audit_modrm_ram_fetches_immediate_after_mmio_operand) {
+    CpuHarness h;
+    struct Operand : MemoryDevice {
         Cpu& cpu;
-        std::vector<u32> offsets;
-        CodeDevice(Bus& b, Cpu& c) : bus(b), cpu(c) {}
+        unsigned reads = 0;
+        explicit Operand(Cpu& c) : cpu(c) {}
+        u32 read32(u32) override {
+            CHECK_EQ(cpu.state().eip, 0x101002u);
+            CHECK(!cpu.bus().code_fetch());
+            ++reads;
+            cpu.drive_a20m(true); // subsequent code fetches see the low alias
+            return 11;
+        }
+        u8 read8(u32) override { CHECK(false); return 0; }
+        void write8(u32, u8) override { CHECK(false); }
+    } operand(h.cpu);
+    h.bus.map_mmio(0x20000, 4, &operand, "operand");
+    h.set_r(3, 0x20000);
+    h.bus.write8(0x1002, 7);
+    h.set_eip(0x101000);
+    h.bytes({0x6b, 0x03, 3}); // IMUL EAX,[EBX],imm8
+    h.cpu.step();
+    CHECK_EQ(operand.reads, 1u);
+    CHECK_EQ(h.r(0), 77u);
+    CHECK_EQ(h.eip(), h.code);
+}
+
+TEST(audit_modrm_ram_mmio_code_reads_only_consumed_bytes) {
+    CpuHarness h;
+    struct Code : MemoryDevice {
+        Cpu& cpu;
+        unsigned reads = 0;
+        explicit Code(Cpu& c) : cpu(c) {}
         u8 read8(u32 offset) override {
-            CHECK(bus.code_fetch());
+            CHECK(cpu.bus().code_fetch());
             CHECK_EQ(cpu.state().eip, 0x1000u + offset);
-            offsets.push_back(offset);
-            return offset == 0 ? 0x8b : 0xc1; // MOV AX,CX
+            CHECK_EQ(offset, reads);
+            ++reads;
+            return offset == 0 ? 0x8b : 0xc3; // MOV EAX,EBX
         }
         u16 read16(u32) override { CHECK(false); return 0; }
         u32 read32(u32) override { CHECK(false); return 0; }
         void write8(u32, u8) override { CHECK(false); }
-    } device(h.bus, h.cpu);
-    h.bus.map_mmio(0x1000, 2, &device, "CS16 instruction test");
-    h.set_r(1, 0x43219abc);
-    run(0x1000, 0x1002, 0xbeef9abc, 0, 1);
-    CHECK((device.offsets == std::vector<u32>{0, 1}));
-    h.bus.unmap_device(0x1000, 2, &device);
-    CHECK(!h.bus.code_fetch());
-    run(0x1000, 0x1002, 0xbeef5678, 0x12345678, 2);
-
-    h.reset_real();
-    h.state().seg[1].flags |= 0x40u; // ignored outside protected mode
-    run(0x1000, 0x1002, 0xbeef5678, 0x12345678, 2);
-    enter_v86(h);
-    h.state().seg[1].flags |= 0x40u;
-    run(0x1000, 0x1002, 0xbeef5678, 0x12345678, 2);
+    } code(h.cpu);
+    h.bus.map_mmio(0x1000, 8, &code, "code");
+    h.set_r(3, 42);
+    CHECK(!CpuModRmProbe::lookup(h.cpu));
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 42u);
+    CHECK_EQ(h.eip(), 0x1002u);
+    CHECK_EQ(code.reads, 2u);
 }
 
-TEST(audit_pii_decode_cache_cs16_precise_faults) {
-    CpuHarness h;
-    install_idt(h, {13, 6});
-    h.state().seg[1].flags &= ~0x40u;
-    h.bytes({0x01, 0x08}); // ADD [BX+SI], CX
-    h.set_r(3, 0xbeef4000);
-    h.set_r(6, 0x12340000);
-    h.set_r(1, 0x56780001);
-    h.bus.write16(0x4000, 0xffff);
-    h.cpu.step();
-    CHECK_EQ(h.bus.read16(0x4000), 0u);
-    CHECK_EQ(h.cpu.decode_cache_hits(), 0u);
-
-    h.state().eip = 0x1000;
-    h.state().eflags = 2;
-    h.state().seg[3].access &= ~0x02u; // read succeeds, then write faults
-    h.bus.write16(0x4000, 0xffff);
-    h.cpu.step();
-    CHECK_EQ(h.cpu.decode_cache_hits(), 1u);
-    CHECK_EQ(h.cpu.last_exception_vector(), 13);
-    CHECK_EQ(h.bus.read16(0x4000), 0xffffu);
-    CHECK_EQ(h.r(1), 0x56780001u);
-    CHECK_EQ(h.r(3), 0xbeef4000u);
-    CHECK_EQ(h.r(6), 0x12340000u);
-    CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1000u);
-    CHECK_EQ(h.bus.read32(h.r(4) + 12), 2u);
-
-    // Invalid register-form LEA is decoded but still takes its precise #UD.
-    h.state().seg[1].flags &= ~0x40u;
-    h.bus.write16(0x1010, 0xc08d);
-    for (u64 expected_hits : {1u, 2u}) {
-        h.state().eip = 0x1010;
-        h.state().seg[1].flags &= ~0x40u;
-        h.set_r(4, 0x8000);
-        h.set_r(0, 0x12345678);
-        h.cpu.step();
-        CHECK_EQ(h.cpu.last_exception_vector(), 6);
-        CHECK_EQ(h.r(0), 0x12345678u);
-        CHECK_EQ(h.bus.read32(h.r(4)), 0x1010u);
-        CHECK_EQ(h.cpu.decode_cache_hits(), expected_hits);
-    }
-}
-
-TEST(audit_pii_decode_cache_cs16_fetch_limits_and_page_split) {
-    for (bool limit_fault : {false, true}) {
+TEST(audit_modrm_ram_page_fault_priority_and_restart) {
+    for (u32 start : {0x1ffdu, 0x1fffu}) for (bool limit_fault : {false, true}) {
         CpuHarness h;
         install_idt(h, {13, 14});
-        h.state().seg[1].flags &= ~0x40u;
         h.state().cr0 |= 0x80000000u;
         h.state().cr3 = 0x10000;
         h.state().cr2 = 0xdeadbeef;
         h.bus.write32(0x10000, 0x11003);
-        h.bus.write32(0x11000, 0x00003); // IDT and GDT
-        h.bus.write32(0x11004, 0x20003);
-        h.bus.write32(0x1100c, 0x03003); // handler
-        h.bus.write32(0x1101c, 0x07003); // exception stack
-        h.bus.write16(0x20000, 0x34b8);
-        h.bus.write8(0x20002, 0x12);
-        for (int i = 0; i < 3; ++i) {
-            h.state().eip = 0x1000;
-            h.cpu.step(); // fetch TLB, cache miss, cache hit
-        }
-        CHECK_EQ(h.cpu.decode_cache_hits(), 1u);
-        h.state().seg[1].limit = 0x1002; // instruction fits, 8-byte probe does not
-        h.state().eip = 0x1000;
-        h.set_r(0, 0xaabb0000);
-        h.cpu.step();
-        CHECK_EQ(h.r(0), 0xaabb1234u);
-        CHECK_EQ(h.eip(), 0x1003u);
-        CHECK_EQ(h.cpu.decode_cache_hits(), 1u);
-        h.state().seg[1].limit = 0xffffffffu;
-
-        h.bus.write16(0x20ffe, 0xc38b); // MOV AX,BX fits on the mapped page
-        h.set_r(3, 0x87654321);
-        for (int i = 0; i < 2; ++i) {
-            h.state().eip = 0x1ffe;
-            h.cpu.step();
-            CHECK_EQ(h.r(0), 0xaabb4321u);
-            CHECK_EQ(h.eip(), 0x2000u);
-            CHECK_EQ(h.cpu.decode_cache_hits(), 1u);
-        }
+        for (u32 page : {0u, 1u, 3u, 7u}) h.bus.write32(0x11000 + page * 4, (page << 12) | 3);
+        h.bus.write8(0x3000, 0xcf); // IRETD
+        h.set_r(3, 42);
         h.set_eip(0x1ffe);
-        h.set_r(0, 0xaabbccdd);
-        h.bus.write16(0x20ffe, 0x78b8); // MOV AX, imm16 crosses the page
+        h.bytes({0x8b, 0xc3}); // MOV EAX,EBX fits even though the window does not
         if (limit_fault) h.state().seg[1].limit = 0x1fff;
+        h.cpu.step();
+        CHECK_EQ(h.cpu.last_exception_vector(), -1);
+        CHECK_EQ(h.r(0), 42u);
+        CHECK_EQ(h.eip(), 0x2000u);
+        // LEA EAX,[disp32] first needs the missing page for disp32 or ModR/M.
+        h.set_eip(start);
+        h.bytes({0x8d, 0x05, 0x78, 0x56, 0x34, 0x12});
         h.cpu.step();
         CHECK_EQ(h.cpu.last_exception_vector(), limit_fault ? 13 : 14);
         CHECK_EQ(h.cpu.last_exception_error(), 0u);
         CHECK_EQ(h.state().cr2, limit_fault ? 0xdeadbeefu : 0x2000u);
-        CHECK_EQ(h.r(0), 0xaabbccddu);
-        CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1ffeu);
-        CHECK_EQ(h.cpu.decode_cache_hits(), 1u);
+        CHECK_EQ(h.r(0), 42u);
+        CHECK_EQ(h.bus.read32(h.r(4) + 4), start);
+        CHECK_EQ(h.bus.read32(0x11004), 0x1023u);
+        CHECK_EQ(h.bus.read32(0x11008), 0u);
+        h.bus.write32(0x11008, 0x2003);
+        h.set_r(4, h.r(4) + 4);
+        h.cpu.step();
+        CHECK_EQ(h.eip(), start);
+        h.cpu.step();
+        CHECK_EQ(h.r(0), 0x12345678u);
+        CHECK_EQ(h.eip(), h.code);
+        CHECK_EQ(h.bus.read32(0x11008), 0x2023u);
+    }
+}
+
+TEST(audit_modrm_ram_length_counts_only_decoded_bytes) {
+    for (bool sib : {false, true}) {
+        CpuHarness h;
+        install_idt(h, {13});
+        h.set_r(3, 0x4001);
+        h.bus.write32(0x4000, 11);
+        for (int i = 0; i < 8; ++i) h.emit(0x3e);
+        h.emit(0x69); // IMUL EAX,[EBX-1],imm32; exactly six bytes remain
+        if (sib) h.bytes({0x44, 0x23}); else h.emit(0x43);
+        h.emit(0xff);
+        h.emit32(3);
+        h.cpu.step();
+        CHECK_EQ(CpuModRmProbe::length(h.cpu), 15u);
+        CHECK_EQ(h.cpu.last_exception_vector(), sib ? 13 : -1);
+        CHECK_EQ(h.r(0), sib ? 0u : 33u);
+        if (sib) CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1000u);
+        else CHECK_EQ(h.eip(), h.code);
+    }
+
+    CpuHarness h;
+    install_idt(h, {13});
+    h.state().seg[3].limit = 0x100;
+    h.bytes({0x69, 0x84, 0x23, 0, 2, 0, 0}); // DS fault precedes the immediate
+    h.cpu.step();
+    CHECK_EQ(h.cpu.last_exception_vector(), 13);
+    CHECK_EQ(h.cpu.last_exception_error(), 0x10u);
+    CHECK_EQ(CpuModRmProbe::length(h.cpu), 7u);
+    CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1000u);
+}
+
+TEST(audit_modrm_ram_real_and_v86_wrap_ip) {
+    for (bool v86 : {false, true}) {
+        CpuHarness h;
+        if (v86) enter_v86(h); else h.reset_real();
+        h.set_eip(0xfffd);
+        h.bytes({0x8b, 0x06, 0x34}); // MOV AX,[disp16], high byte at IP=0
+        h.bus.write8(0, 0x12);
+        h.bus.write16(0x1234, 0xabcd);
+        h.cpu.step();
+        CHECK_EQ(h.r(0), 0xabcdu);
+        CHECK_EQ(h.eip(), 1u);
     }
 }
 
@@ -1931,4 +2257,521 @@ TEST(audit_pii_pmullw_high_unsigned_products_wrap_without_signed_overflow) {
     h.state().mmx[1] = 0xffffffffffffffffull;
     h.bytes({0x0f, 0xd5, 0xc1}); h.cpu.step();
     CHECK_EQ(h.state().mmx[0], 0x0001000100010001ull);
+}
+
+// Exercise the interpreter's side-effect-free probe separately from MOV via step().
+namespace oldbox {
+struct CpuRamProbe {
+    static u8* lookup(Cpu& cpu, u32 offset, u32 size, SegReg seg, bool write) {
+        return cpu.lookup_operand_ram(offset, size, seg, write);
+    }
+};
+}
+
+TEST(audit_operand_ram_widths_segments_and_page_edges) {
+    for (u32 size : {1u, 2u, 4u}) {
+        CpuHarness h;
+        h.state().seg[3].base = 0x20000;
+        h.state().seg[2].base = 0x30000;
+        const u32 offset = 0x1000 - size;
+        const u32 mask = 0xffffffffu >> (32 - 8 * size);
+        for (auto seg : {SegReg::ds, SegReg::ss}) {
+            const u32 addr = h.state().seg[unsigned(seg)].base + offset;
+            for (bool write : {true, false}) {
+                CHECK(CpuRamProbe::lookup(h.cpu, offset, size, seg, write) == h.bus.ram_data() + addr);
+                if (size > 1) CHECK(!CpuRamProbe::lookup(h.cpu, offset + 1, size, seg, write));
+                if (seg == SegReg::ss) h.emit(0x36);
+                if (size == 2) h.emit(0x66);
+                h.emit(u8((write ? 0xa2 : 0xa0) + (size != 1)));
+                h.emit32(offset);
+            }
+            const u32 value = seg == SegReg::ds ? 0x12345678u : 0xabcdef01u;
+            h.bus.write32(addr, 0);
+            h.set_r(0, value);
+            h.cpu.step();
+            CHECK_EQ(h.bus.read32(addr), value & mask);
+            h.set_r(0, 0);
+            h.cpu.step();
+            CHECK_EQ(h.r(0), value & mask);
+            CHECK_EQ(h.eip(), h.code);
+        }
+    }
+}
+
+TEST(audit_operand_ram_tlb_dirty_wp_and_restart) {
+    CpuHarness h;
+    install_idt(h, {14});
+    h.state().cr3 = 0x10000;
+    h.bus.write32(0x10000, 0x11007);
+    for (u32 page : {0u, 1u, 7u}) h.bus.write32(0x11000 + page * 4, (page << 12) | 7);
+    h.bus.write32(0x11010, 0x20001); // supervisor, read-only, initially WP=0
+    h.bus.write32(0x20010, 0x11223344);
+    h.state().cr0 |= 0x80000000u;
+    for (u8 op : {0xa1, 0xa3, 0xa3, 0xa3}) { h.emit(op); h.emit32(0x4010); }
+    auto lookup = [&](bool write) { return CpuRamProbe::lookup(h.cpu, 0x4010, 4, SegReg::ds, write); };
+    CHECK(!lookup(false));
+    CHECK_EQ(h.bus.read32(0x11010), 0x20001u);
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 0x11223344u);
+    CHECK(lookup(false) == h.bus.ram_data() + 0x20010);
+    CHECK(!lookup(true));
+    CHECK_EQ(h.bus.read32(0x11010), 0x20021u);
+    h.set_r(0, 1);
+    h.cpu.step();
+    CHECK_EQ(h.bus.read32(0x11010), 0x20061u);
+    CHECK_EQ(h.bus.read32(0x20010), 1u);
+    CHECK(lookup(true) == h.bus.ram_data() + 0x20010);
+    h.set_r(0, 2);
+    h.cpu.step();
+    CHECK_EQ(h.bus.read32(0x20010), 2u);
+    h.state().seg[1].access = 0xfa; // same translation, CPL3
+    CHECK(!lookup(false));
+    CHECK(!lookup(true));
+    h.state().seg[1].access = 0x9a;
+    h.state().cr0 |= 0x10000u;
+    h.state().cr2 = 0xfeed;
+    CHECK(!lookup(true));
+    CHECK_EQ(h.state().cr2, 0xfeedu);
+    h.set_r(0, 3);
+    const u32 fault_ip = h.eip();
+    h.cpu.step();
+    CHECK_EQ(h.cpu.last_exception_vector(), 14);
+    CHECK_EQ(h.cpu.last_exception_error(), 3u);
+    CHECK_EQ(h.state().cr2, 0x4010u);
+    CHECK_EQ(h.bus.read32(h.r(4) + 4), fault_ip);
+    CHECK_EQ(h.bus.read32(0x20010), 2u);
+}
+
+TEST(audit_operand_ram_split_pages_use_both_translations) {
+    CpuHarness h;
+    h.state().cr3 = 0x10000;
+    h.bus.write32(0x10000, 0x11007);
+    h.bus.write32(0x11004, 0x1007);
+    h.bus.write32(0x11010, 0x20007);
+    h.bus.write32(0x11014, 0x30007);
+    h.state().cr0 |= 0x80000000u;
+    h.cpu.write_linear8(0x4fff, 0x78); // warm, writable first page
+    h.bus.write32(0x30000, 0x123456);
+    h.emit(0xa1); h.emit32(0x4fff);
+    h.emit(0xa3); h.emit32(0x4fff);
+    h.cpu.step();
+    CHECK_EQ(h.r(0), 0x12345678u);
+    h.set_r(0, 0xaabbccdd);
+    h.cpu.step();
+    CHECK_EQ(h.bus.read8(0x20fff), 0xddu);
+    CHECK_EQ(h.bus.read32(0x30000), 0xaabbccu);
+    CHECK_EQ(h.bus.read32(0x21000), 0u);
+}
+
+TEST(audit_operand_ram_live_a20_mapping_and_write_watch) {
+    CpuHarness h;
+    struct Device : MemoryDevice {
+        int reads = 0, writes = 0;
+        u8 value = 0x18;
+        u8 read8(u32) override { ++reads; return value; }
+        void write8(u32, u8 v) override { ++writes; value = v; }
+    } device;
+    h.bus.write8(0x120000, 0x12);
+    h.bus.write8(0x20000, 0x34);
+    for (u8 op : {0xa0, 0xa0, 0xa0, 0xa2, 0xa2}) { h.emit(op); h.emit32(0x120000); }
+    h.cpu.step();
+    CHECK_EQ(h.r8(0), 0x12u);
+    h.bus.set_a20(false);
+    h.cpu.step();
+    CHECK_EQ(h.r8(0), 0x34u);
+    h.bus.map_mmio(0x20000, 1, &device, "operand");
+    h.cpu.step();
+    CHECK_EQ(h.r8(0), 0x18u);
+    h.set_r(0, 0x5a);
+    h.cpu.step();
+    CHECK_EQ(device.reads, 1);
+    CHECK_EQ(device.writes, 1);
+    CHECK_EQ(device.value, 0x5au);
+    h.bus.unmap_device(0x20000, 1, &device);
+    CHECK_EQ(h.bus.read8(0x20000), 0x34u);
+    int writes = 0;
+    h.bus.set_write_watch(0x20000, 0x20000, [&](u32 addr, u32 v, int bits) {
+        ++writes;
+        CHECK_EQ(addr, 0x20000u);
+        CHECK_EQ(v, 0x5au);
+        CHECK_EQ(bits, 8);
+    });
+    h.cpu.step();
+    CHECK_EQ(writes, 1);
+    CHECK_EQ(h.bus.read8(0x20000), 0x5au);
+    h.bus.set_a20(true);
+    CHECK_EQ(h.bus.read8(0x120000), 0x12u);
+}
+
+TEST(audit_operand_ram_segment_faults_precede_paging) {
+    for (auto seg : {SegReg::ds, SegReg::ss}) {
+        CpuHarness h;
+        install_idt(h, {12, 13});
+        auto& s = h.state().seg[unsigned(seg)];
+        s.access = 0x96; // expand down
+        s.limit = 0x4000;
+        if (seg == SegReg::ss) h.emit(0x36);
+        h.emit(0xa3); h.emit32(0x4000);
+        h.state().cr3 = 0x10000;
+        h.bus.write32(0x10000, 0x11007);
+        for (u32 page : {0u, 1u, 7u}) h.bus.write32(0x11000 + page * 4, (page << 12) | 7);
+        h.state().cr0 |= 0x80000000u;
+        h.state().cr2 = 0xfeed;
+        h.cpu.step();
+        CHECK_EQ(h.cpu.last_exception_vector(), seg == SegReg::ss ? 12 : 13);
+        CHECK_EQ(h.cpu.last_exception_error(), seg == SegReg::ss ? 0u : 0x10u);
+        CHECK_EQ(h.state().cr2, 0xfeedu);
+        CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1000u);
+    }
+    CpuHarness h;
+    install_idt(h, {13});
+    h.state().seg[3].base = 0x20003; // wrapped linear address would be plain RAM
+    h.emit(0xa3); h.emit32(0xfffffffe);
+    h.set_r(0, 0x12345678);
+    h.cpu.step();
+    CHECK_EQ(h.cpu.last_exception_vector(), 13);
+    CHECK_EQ(h.bus.read32(0x20001), 0u);
+}
+
+TEST(audit_operand_ram_alignment_and_debug_checks) {
+    CpuHarness h;
+    h.enter_flat_protected(true);
+    h.state().seg[3].base = 0x20001;
+    h.state().cr0 |= 0x40000u;
+    h.state().eflags |= AC;
+    h.state().idtr_base = 0x600;
+    h.state().idtr_limit = 0x7ff;
+    gate(h, 17, 0x1b, 0x3000);
+    h.emit(0xa3); h.emit32(0);
+    h.set_r(0, 0x11223344);
+    h.cpu.step();
+    CHECK_EQ(h.cpu.last_exception_vector(), 17);
+    CHECK_EQ(h.bus.read32(0x20001), 0u);
+    CHECK_EQ(h.bus.read32(h.r(4)), 0x1000u);
+
+    CpuHarness g;
+    install_idt(g, {1});
+    g.state().seg[3].base = 0x20000;
+    g.state().dr[0] = 0x20002;
+    g.state().dr[7] = 0x00010001u; // one byte within the store
+    g.emit(0xa3); g.emit32(0);
+    g.set_r(0, 0x11223344);
+    g.cpu.step();
+    CHECK_EQ(g.cpu.last_interrupt(), 1u);
+    CHECK(g.state().dr[6] & 1u);
+    CHECK_EQ(g.bus.read32(0x20000), 0x11223344u);
+    CHECK_EQ(g.bus.read32(g.r(4)), g.code); // trap after the completed store
+}
+
+TEST(audit_pii_decode_cache_cs16_distinguishes_code_size) {
+    CpuHarness h;
+    h.bytes({0xb8, 0x34, 0x12, 0x78, 0x56}); // MOV AX/EAX, imm16/imm32
+    h.bus.write8(0x1020, 0x8a); // MOV AL, [ESP] or [SI]
+    h.bus.write16(0x1021, 0x2404);
+    h.set_r(6, 0x43215000);
+    h.set_r(4, 0x6000);
+    h.bus.write8(0x5000, 0x12);
+    h.bus.write8(0x6000, 0x34);
+    auto run = [&](u32 ip, u32 end, u32 result, u64 hits) {
+        h.state().eip = ip;
+        h.set_r(0, 0xabcd0000);
+        h.cpu.step();
+        CHECK_EQ(h.eip(), end);
+        CHECK_EQ(h.r(0), result);
+        CHECK_EQ(h.cpu.decode_cache_hits(), hits);
+    };
+    run(0x1000, 0x1005, 0x56781234, 0);
+    run(0x1020, 0x1023, 0xabcd0034, 0);
+    run(0x1000, 0x1005, 0x56781234, 1);
+    run(0x1020, 0x1023, 0xabcd0034, 2);
+    h.state().seg[1].flags &= ~0x40u;
+    run(0x1000, 0x1003, 0xabcd1234, 2);
+    run(0x1020, 0x1022, 0xabcd0012, 2);
+    run(0x1000, 0x1003, 0xabcd1234, 3);
+    run(0x1020, 0x1022, 0xabcd0012, 4);
+    h.bus.write8_raw(0x1003, 0x90); // outside the CS16 instruction
+    run(0x1000, 0x1003, 0xabcd1234, 5);
+    h.bus.write8_raw(0x1002, 0xee);
+    run(0x1000, 0x1003, 0xabcdee34, 5);
+    run(0x1000, 0x1003, 0xabcdee34, 6);
+    h.state().seg[1].flags |= 0x40u;
+    run(0x1000, 0x1005, 0x5690ee34, 6);
+    run(0x1020, 0x1023, 0xabcd0034, 6);
+    run(0x1000, 0x1005, 0x5690ee34, 7);
+    run(0x1020, 0x1023, 0xabcd0034, 8);
+}
+
+TEST(audit_pii_decode_cache_cs16_modrm_addressing) {
+    CpuHarness h;
+    h.state().seg[1].flags &= ~0x40u;
+    h.state().seg[3].base = 0x10000; // DS
+    h.state().seg[2].base = 0x30000; // SS
+    h.set_r(3, 0x1234fff0); // BX
+    h.set_r(5, 0x5678fffc); // BP
+    h.set_r(6, 0x9abc0020); // SI
+    h.set_r(7, 0xdef00008); // DI
+    constexpr u16 offsets[] = {0x10, 0xfff8, 0x1c, 4, 0x20, 8, 0xfffc, 0xfff0};
+    u64 hits = 0;
+    auto run = [&](u32 end, u32 result, u64 expected_hits) {
+        h.state().eip = 0x1000;
+        h.set_r(0, 0xbeef0000);
+        h.cpu.step();
+        CHECK_EQ(h.eip(), end);
+        CHECK_EQ(h.r(0), result);
+        CHECK_EQ(h.cpu.decode_cache_hits(), expected_hits);
+    };
+    for (u8 mod = 0; mod < 3; ++mod) {
+        for (u8 rm = 0; rm < 8; ++rm) {
+            const bool direct = mod == 0 && rm == 6;
+            const bool uses_bp = !direct && (rm == 2 || rm == 3 || rm == 6);
+            const u16 offset = direct ? 0x1234 : u16(offsets[rm] + (mod == 1 ? -32 : mod == 2 ? 0x1234 : 0));
+            const u32 length = mod == 1 ? 3 : (mod == 2 || direct ? 4 : 2);
+            const u32 address = (uses_bp ? 0x30000 : 0x10000) + offset;
+            h.bus.write8(0x1000, 0x8b); // MOV AX, r/m16
+            h.bus.write8(0x1001, (mod << 6) | rm);
+            h.bus.write16(0x1002, mod == 1 ? 0xe0 : 0x1234);
+            h.bus.write16(address, 0x1234);
+            run(0x1000 + length, 0xbeef1234, hits);
+            // Cached addresses depend on live memory and segment bases.
+            h.bus.write16(address, 0xabcd);
+            run(0x1000 + length, 0xbeefabcd, ++hits);
+            h.bus.write8(0x1000, 0x8d); // LEA AX, r/m16
+            const auto old_ds = h.state().seg[3];
+            const auto old_ss = h.state().seg[2];
+            h.state().seg[3].valid = false;
+            h.state().seg[3].limit = 0;
+            h.state().seg[2].limit = 0;
+            run(0x1000 + length, 0xbeef0000 | offset, hits);
+            run(0x1000 + length, 0xbeef0000 | offset, ++hits);
+            h.state().seg[3] = old_ds;
+            h.state().seg[2] = old_ss;
+        }
+    }
+
+    h.bus.write16(0x1000, 0x4089); // MOV [BX+SI+disp8], AX
+    h.bus.write8(0x1002, 0xe0);
+    h.state().eip = 0x1000;
+    h.set_r(0, 0xface5678);
+    h.cpu.step();
+    CHECK_EQ(h.bus.read16(0x1fff0), 0x5678u);
+    h.set_r(6, 0x24680030); // same instruction, new address and DS base
+    h.state().seg[3].base = 0x20000;
+    h.state().eip = 0x1000;
+    h.set_r(0, 0xbeef4321);
+    h.cpu.step();
+    CHECK_EQ(h.bus.read16(0x20000), 0x4321u);
+    CHECK_EQ(h.bus.read16(0x1fff0), 0x5678u);
+    CHECK_EQ(h.r(0), 0xbeef4321u);
+    CHECK_EQ(h.cpu.decode_cache_hits(), ++hits);
+}
+
+TEST(audit_pii_decode_cache_cs16_flags_and_branches) {
+    CpuHarness h;
+    h.state().seg[1].flags &= ~0x40u;
+    h.bytes({0xb8, 0xff, 0x7f, 0x40, 0x48, 0x01, 0xc8, 0x19, 0xc8,
+             0x39, 0xc8, 0x85, 0xc0, 0xb4, 0x12, 0x88, 0xe3});
+    for (int pass = 0; pass < 2; ++pass) {
+        const u64 hits = h.cpu.decode_cache_hits();
+        const u64 cycles = h.state().cycles;
+        h.state().eip = 0x1000;
+        h.state().eflags = 2 | CF;
+        h.set_r(0, 0xbeef0000);
+        h.set_r(1, 0xcafe8001);
+        h.set_r(3, 0xfeed0000);
+        h.cpu.step(); // MOV AX,7fffh
+        CHECK_EQ(h.r(0), 0xbeef7fffu);
+        h.cpu.step(); // INC AX
+        CHECK_EQ(h.r(0), 0xbeef8000u);
+        CHECK((h.eflags() & (CF | OF | SF)) == (CF | OF | SF));
+        h.cpu.step(); // DEC AX
+        CHECK_EQ(h.r(0), 0xbeef7fffu);
+        CHECK((h.eflags() & (CF | OF | SF)) == (CF | OF));
+        h.cpu.step(); // ADD AX,CX
+        CHECK_EQ(h.r(0), 0xbeef0000u);
+        check_flags(h, ref_add(0x7fff, 0x8001, 0, 2), __LINE__);
+        h.cpu.step(); // SBB AX,CX with CF
+        CHECK_EQ(h.r(0), 0xbeef7ffeu);
+        check_flags(h, ref_sub(0, 0x8001, 0x7ffe, 2, true), __LINE__);
+        h.cpu.step(); // CMP AX,CX
+        CHECK_EQ(h.r(0), 0xbeef7ffeu);
+        check_flags(h, ref_sub(0x7ffe, 0x8001, 0xfffd, 2), __LINE__);
+        h.cpu.step(); // TEST AX,AX
+        check_flags(h, ref_logic(0x7ffe, 2), __LINE__);
+        h.cpu.step(); // MOV AH,12h
+        h.cpu.step(); // MOV BL,AH
+        CHECK_EQ(h.r(0), 0xbeef12feu);
+        CHECK_EQ(h.r(3), 0xfeed0012u);
+        CHECK_EQ(h.eip(), 0x1011u);
+        CHECK_EQ(h.state().cycles - cycles, 18u);
+        CHECK_EQ(h.cpu.decode_cache_hits() - hits, pass ? 9u : 0u);
+    }
+
+    // CS base puts the 64 KiB EIP boundary in the middle of a RAM page.
+    h.state().seg[1].base = 0x100;
+    h.bus.write16(0x100fe, 0x0174); // JZ +1 at EIP fffeh
+    h.bus.write16(0x11100, 0xfd74); // JZ -3 at EIP 11000h
+    const u64 hits = h.cpu.decode_cache_hits();
+    auto branch = [&](u32 ip, bool taken, u32 end, u64 expected_hits) {
+        h.cpu.set_flag(ZF, taken);
+        h.state().eip = ip;
+        h.cpu.step();
+        CHECK_EQ(h.eip(), end);
+        CHECK_EQ(h.cpu.decode_cache_hits(), expected_hits);
+    };
+    branch(0xfffe, false, 0x10000, hits);
+    branch(0xfffe, true, 1, hits + 1);
+    branch(0x11000, false, 0x11002, hits + 1);
+    branch(0x11000, true, 0x0fff, hits + 2);
+}
+
+TEST(audit_pii_decode_cache_cs16_fallback_modes_prefixes_and_devices) {
+    CpuHarness h;
+    h.state().seg[1].flags &= ~0x40u;
+    h.bytes({0x8b, 0xc3}); // MOV AX,BX
+    h.bus.write16(0x1010, 0x8b66); // operand override: MOV EAX,EBX
+    h.bus.write8(0x1012, 0xc3);
+    h.bus.write16(0x1020, 0x8b67); // address override: MOV AX,[EBX]
+    h.bus.write8(0x1022, 0x03);
+    h.bus.write8(0x1030, 0x90); // unsupported by decoded executor
+    h.bus.write16(0x5000, 0x2468);
+    auto run = [&](u32 ip, u32 end, u32 eax, u32 ebx, u64 hits) {
+        h.state().eip = ip;
+        h.set_r(0, 0xbeef0000);
+        h.set_r(3, ebx);
+        h.cpu.step();
+        CHECK_EQ(h.r(0), eax);
+        CHECK_EQ(h.eip(), end);
+        CHECK_EQ(h.cpu.decode_cache_hits(), hits);
+    };
+    run(0x1000, 0x1002, 0xbeef5678, 0x12345678, 0);
+    run(0x1000, 0x1002, 0xbeef5678, 0x12345678, 1);
+    for (int pass = 0; pass < 2; ++pass) {
+        run(0x1010, 0x1013, 0x12345678, 0x12345678, 1);
+        run(0x1020, 0x1023, 0xbeef2468, 0x5000, 1);
+        run(0x1030, 0x1031, 0xbeef0000, 0, 1);
+    }
+    struct CodeDevice : MemoryDevice {
+        Bus& bus;
+        Cpu& cpu;
+        std::vector<u32> offsets;
+        CodeDevice(Bus& b, Cpu& c) : bus(b), cpu(c) {}
+        u8 read8(u32 offset) override {
+            CHECK(bus.code_fetch());
+            CHECK_EQ(cpu.state().eip, 0x1000u + offset);
+            offsets.push_back(offset);
+            return offset == 0 ? 0x8b : 0xc1; // MOV AX,CX
+        }
+        u16 read16(u32) override { CHECK(false); return 0; }
+        u32 read32(u32) override { CHECK(false); return 0; }
+        void write8(u32, u8) override { CHECK(false); }
+    } device(h.bus, h.cpu);
+    h.bus.map_mmio(0x1000, 2, &device, "CS16 instruction test");
+    h.set_r(1, 0x43219abc);
+    run(0x1000, 0x1002, 0xbeef9abc, 0, 1);
+    CHECK((device.offsets == std::vector<u32>{0, 1}));
+    h.bus.unmap_device(0x1000, 2, &device);
+    CHECK(!h.bus.code_fetch());
+    run(0x1000, 0x1002, 0xbeef5678, 0x12345678, 2);
+
+    h.reset_real();
+    h.state().seg[1].flags |= 0x40u; // ignored outside protected mode
+    run(0x1000, 0x1002, 0xbeef5678, 0x12345678, 2);
+    enter_v86(h);
+    h.state().seg[1].flags |= 0x40u;
+    run(0x1000, 0x1002, 0xbeef5678, 0x12345678, 2);
+}
+
+TEST(audit_pii_decode_cache_cs16_precise_faults) {
+    CpuHarness h;
+    install_idt(h, {13, 6});
+    h.state().seg[1].flags &= ~0x40u;
+    h.bytes({0x01, 0x08}); // ADD [BX+SI], CX
+    h.set_r(3, 0xbeef4000);
+    h.set_r(6, 0x12340000);
+    h.set_r(1, 0x56780001);
+    h.bus.write16(0x4000, 0xffff);
+    h.cpu.step();
+    CHECK_EQ(h.bus.read16(0x4000), 0u);
+    CHECK_EQ(h.cpu.decode_cache_hits(), 0u);
+
+    h.state().eip = 0x1000;
+    h.state().eflags = 2;
+    h.state().seg[3].access &= ~0x02u; // read succeeds, then write faults
+    h.bus.write16(0x4000, 0xffff);
+    h.cpu.step();
+    CHECK_EQ(h.cpu.decode_cache_hits(), 1u);
+    CHECK_EQ(h.cpu.last_exception_vector(), 13);
+    CHECK_EQ(h.bus.read16(0x4000), 0xffffu);
+    CHECK_EQ(h.r(1), 0x56780001u);
+    CHECK_EQ(h.r(3), 0xbeef4000u);
+    CHECK_EQ(h.r(6), 0x12340000u);
+    CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1000u);
+    CHECK_EQ(h.bus.read32(h.r(4) + 12), 2u);
+
+    // Invalid register-form LEA is decoded but still takes its precise #UD.
+    h.state().seg[1].flags &= ~0x40u;
+    h.bus.write16(0x1010, 0xc08d);
+    for (u64 expected_hits : {1u, 2u}) {
+        h.state().eip = 0x1010;
+        h.state().seg[1].flags &= ~0x40u;
+        h.set_r(4, 0x8000);
+        h.set_r(0, 0x12345678);
+        h.cpu.step();
+        CHECK_EQ(h.cpu.last_exception_vector(), 6);
+        CHECK_EQ(h.r(0), 0x12345678u);
+        CHECK_EQ(h.bus.read32(h.r(4)), 0x1010u);
+        CHECK_EQ(h.cpu.decode_cache_hits(), expected_hits);
+    }
+}
+
+TEST(audit_pii_decode_cache_cs16_fetch_limits_and_page_split) {
+    for (bool limit_fault : {false, true}) {
+        CpuHarness h;
+        install_idt(h, {13, 14});
+        h.state().seg[1].flags &= ~0x40u;
+        h.state().cr0 |= 0x80000000u;
+        h.state().cr3 = 0x10000;
+        h.state().cr2 = 0xdeadbeef;
+        h.bus.write32(0x10000, 0x11003);
+        h.bus.write32(0x11000, 0x00003); // IDT and GDT
+        h.bus.write32(0x11004, 0x20003);
+        h.bus.write32(0x1100c, 0x03003); // handler
+        h.bus.write32(0x1101c, 0x07003); // exception stack
+        h.bus.write16(0x20000, 0x34b8);
+        h.bus.write8(0x20002, 0x12);
+        for (int i = 0; i < 3; ++i) {
+            h.state().eip = 0x1000;
+            h.cpu.step(); // fetch TLB, cache miss, cache hit
+        }
+        CHECK_EQ(h.cpu.decode_cache_hits(), 1u);
+        h.state().seg[1].limit = 0x1002; // instruction fits, 8-byte probe does not
+        h.state().eip = 0x1000;
+        h.set_r(0, 0xaabb0000);
+        h.cpu.step();
+        CHECK_EQ(h.r(0), 0xaabb1234u);
+        CHECK_EQ(h.eip(), 0x1003u);
+        CHECK_EQ(h.cpu.decode_cache_hits(), 1u);
+        h.state().seg[1].limit = 0xffffffffu;
+
+        h.bus.write16(0x20ffe, 0xc38b); // MOV AX,BX fits on the mapped page
+        h.set_r(3, 0x87654321);
+        for (int i = 0; i < 2; ++i) {
+            h.state().eip = 0x1ffe;
+            h.cpu.step();
+            CHECK_EQ(h.r(0), 0xaabb4321u);
+            CHECK_EQ(h.eip(), 0x2000u);
+            CHECK_EQ(h.cpu.decode_cache_hits(), 1u);
+        }
+        h.set_eip(0x1ffe);
+        h.set_r(0, 0xaabbccdd);
+        h.bus.write16(0x20ffe, 0x78b8); // MOV AX, imm16 crosses the page
+        if (limit_fault) h.state().seg[1].limit = 0x1fff;
+        h.cpu.step();
+        CHECK_EQ(h.cpu.last_exception_vector(), limit_fault ? 13 : 14);
+        CHECK_EQ(h.cpu.last_exception_error(), 0u);
+        CHECK_EQ(h.state().cr2, limit_fault ? 0xdeadbeefu : 0x2000u);
+        CHECK_EQ(h.r(0), 0xaabbccddu);
+        CHECK_EQ(h.bus.read32(h.r(4) + 4), 0x1ffeu);
+        CHECK_EQ(h.cpu.decode_cache_hits(), 1u);
+    }
 }

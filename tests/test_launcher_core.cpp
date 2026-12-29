@@ -474,16 +474,24 @@ TEST(settings_json_output_keeps_canonical_key_order) {
     std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     const std::string expected =
         "{\n"
+        "  \"audio_enabled\": true,\n"
         "  \"cd_only\": true,\n"
+        "  \"cpu\": \"233\",\n"
         "  \"dump_dirs\": [\n"
         "    \"C:/Isos\"\n"
         "  ],\n"
+        "  \"hud_key\": \"Ctrl+F1\",\n"
         "  \"last_floppy\": \"\",\n"
         "  \"last_game\": \"starcraft-brood-war\",\n"
         "  \"last_hdd\": \"\",\n"
+        "  \"memory_mb\": 64,\n"
+        "  \"perf_counters\": true,\n"
         "  \"scan_on_start\": true,\n"
+        "  \"sched_mhz\": 48,\n"
         "  \"theme\": \"neon-punk-blade-runner\",\n"
-        "  \"tile_zoom\": 0.6499999761581421\n"
+        "  \"tile_zoom\": 0.6499999761581421,\n"
+        "  \"voodoo_enabled\": true,\n"
+        "  \"voodoo_threads\": 4\n"
         "}\n";
     CHECK_EQ(text, expected);
 }
@@ -511,6 +519,108 @@ TEST(settings_theme_roundtrip) {
     CHECK(!legacy.cd_only);
     CHECK(std::fabs(legacy.tile_zoom - 1.0f) < 0.0001f);
     CHECK(!legacy.scan_on_start);
+    CHECK_EQ(legacy.cpu, std::string("233"));
+    CHECK_EQ(legacy.sched_mhz, 48u);
+    CHECK_EQ(legacy.memory_mb, 64u);
+    CHECK_EQ(legacy.hud_key, std::string("Ctrl+F1"));
+    CHECK(legacy.audio_enabled);
+    CHECK(legacy.voodoo_enabled);
+    CHECK_EQ(legacy.voodoo_threads, 4u);
+    CHECK(legacy.perf_counters);
+}
+
+TEST(launcher_settings_emulator_defaults_roundtrip) {
+    TempDir temp("settings_emu");
+    const fs::path path = temp.path / "settings.json";
+    LauncherSettings settings;
+    settings.cpu = "333";
+    settings.sched_mhz = 96;
+    settings.memory_mb = 128;
+    settings.hud_key = "Ctrl+Alt+F1";
+    settings.audio_enabled = false;
+    settings.voodoo_enabled = false;
+    settings.voodoo_threads = 6;
+    settings.perf_counters = false;
+    CHECK(save_settings(path.string(), settings));
+    LauncherSettings loaded;
+    CHECK(load_settings(path.string(), loaded));
+    CHECK_EQ(loaded.cpu, std::string("333"));
+    CHECK_EQ(loaded.sched_mhz, 96u);
+    CHECK_EQ(loaded.memory_mb, 128u);
+    CHECK_EQ(loaded.hud_key, std::string("Ctrl+Alt+F1"));
+    CHECK(!loaded.audio_enabled);
+    CHECK(!loaded.voodoo_enabled);
+    CHECK_EQ(loaded.voodoo_threads, 6u);
+    CHECK(!loaded.perf_counters);
+
+    // Invalid values in a hand-edited file fall back to safe defaults; the
+    // hotkey is re-canonicalised.
+    write_file(path, "{\"cpu\":\"999\",\"sched_mhz\":100000,\"memory_mb\":100,\"hud_key\":\"ctrl+alt+del\","
+                     "\"voodoo_threads\":99,\"audio_enabled\":\"yes\"}");
+    LauncherSettings fixed;
+    CHECK(load_settings(path.string(), fixed));
+    CHECK_EQ(fixed.cpu, std::string("233"));
+    CHECK_EQ(fixed.sched_mhz, 48u);
+    CHECK_EQ(fixed.memory_mb, 64u);
+    CHECK_EQ(fixed.hud_key, std::string("Ctrl+Alt+Delete"));
+    CHECK_EQ(fixed.voodoo_threads, 4u);
+    CHECK(fixed.audio_enabled);
+
+    write_file(path, "{\"hud_key\":\"f1\"}");
+    LauncherSettings bad_key;
+    CHECK(load_settings(path.string(), bad_key));
+    CHECK_EQ(bad_key.hud_key, std::string("Ctrl+F1"));
+}
+
+TEST(launch_plan_applies_emulator_defaults) {
+    GameRecord game;
+    game.id = "empty";
+    game.title = "Empty";
+    LaunchContext context;
+    context.game = &game;
+    context.executable = "oldbox.exe";
+    context.cpu = "333";
+    context.sched_mhz = 96;
+    context.memory_mb = 128;
+    context.hud_key = "Ctrl+Alt+H";
+    context.audio_enabled = false;
+    context.voodoo_enabled = false;
+    context.voodoo_threads = 6;
+    context.perf_enabled = false;
+    const LaunchPlan plan = make_launch_plan(context);
+    auto has_arg = [&](const std::string& flag) {
+        return std::find(plan.args.begin(), plan.args.end(), flag) != plan.args.end();
+    };
+    auto has_pair = [&](const std::string& flag, const std::string& value) {
+        for (std::size_t i = 0; i + 1 < plan.args.size(); ++i)
+            if (plan.args[i] == flag && plan.args[i + 1] == value) return true;
+        return false;
+    };
+    CHECK(has_pair("--cpu", "333"));
+    CHECK(has_pair("--sched", "96"));
+    CHECK(has_pair("--memory", "128"));
+    CHECK(has_pair("--hud-key", "Ctrl+Alt+H"));
+    CHECK(has_arg("--no-audio"));
+    CHECK(has_arg("--no-voodoo"));
+    CHECK(!has_pair("--voodoo-threads", "6")); // disabled Voodoo: threads are irrelevant
+    CHECK(has_arg("--no-perf"));
+
+    // With defaults and no explicit values the legacy plan is unchanged.
+    LaunchContext plain;
+    plain.game = &game;
+    plain.executable = "oldbox.exe";
+    const LaunchPlan plain_plan = make_launch_plan(plain);
+    for (const char* flag : {"--cpu", "--sched", "--memory", "--hud-key", "--no-audio", "--no-voodoo",
+                             "--no-perf", "--voodoo-threads"}) {
+        CHECK(std::find(plain_plan.args.begin(), plain_plan.args.end(), flag) == plain_plan.args.end());
+    }
+
+    context.voodoo_enabled = true;
+    const LaunchPlan voodoo_plan = make_launch_plan(context);
+    bool threads = false;
+    for (std::size_t i = 0; i + 1 < voodoo_plan.args.size(); ++i)
+        if (voodoo_plan.args[i] == "--voodoo-threads" && voodoo_plan.args[i + 1] == "6") threads = true;
+    CHECK(threads);
 }
 
 TEST(scan_cover_deskew_and_crop) {

@@ -8,6 +8,13 @@ namespace oldbox {
 
 Lm78::Lm78() { reset(); }
 
+void Lm78::set_cpu_mhz(u32 mhz) {
+    mhz = mhz ? mhz : 1;
+    if (mhz == cpu_mhz_) return;
+    tick_acc_ = rescale_clock_remainder(tick_acc_, cpu_mhz_, mhz);
+    cpu_mhz_ = mhz;
+}
+
 void Lm78::reset() { apply_power_on_defaults(); }
 
 void Lm78::apply_power_on_defaults() {
