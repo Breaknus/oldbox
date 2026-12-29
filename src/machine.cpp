@@ -780,7 +780,7 @@ void Machine::run_to(u64 target_cycles) {
     while (running_ && cpu_.state().cycles < target_cycles) {
         const u64 deadline = cpu_.state().cycles +
             std::min(target_cycles - cpu_.state().cycles, 512 - (cpu_.state().cycles - last_tick));
-        if (!cpu_.try_jit_block(deadline, cfg_.max_instructions))
+        if (!cpu_.try_jit_slice(deadline, cfg_.max_instructions))
             cpu_.step();
         const u64 now = cpu_.state().cycles;
         if (cpu_.state().reset_pending || cpu_.state().init_pending) {
