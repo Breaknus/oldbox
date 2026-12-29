@@ -49,7 +49,7 @@ public:
     void reset();
 
     // Scheduler clock used to convert CPU cycles to elapsed emulated time.
-    void set_cpu_mhz(u32 mhz) { cpu_mhz_ = mhz ? mhz : 1; }
+    void set_cpu_mhz(u32 mhz);
 
     // Advances the monitoring loop, the RESET# pulse and the Chassis
     // Intrusion clear pulse.  Called from Machine::tick_devices().

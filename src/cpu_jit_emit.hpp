@@ -46,8 +46,8 @@ class Emitter : public CodeBuffer {
         return registers[unsigned(reg)];
     }
     void access(u32 read, Reg data, Reg base, u32 offset, unsigned width) {
-        const unsigned scale = width == 8 ? 3 : width == 4 ? 2 : 0;
-        if ((width != 1 && width != 4 && width != 8) ||
+        const unsigned scale = width == 8 ? 3 : width == 4 ? 2 : width == 2 ? 1 : 0;
+        if ((width != 1 && width != 2 && width != 4 && width != 8) ||
             (offset & (width - 1)) || (offset >> scale) >= 4096) {
             valid = false;
             return;
@@ -148,12 +148,13 @@ class Emitter : public CodeBuffer {
         byte(u8(0xc0 | ((src & 7) << 3) | (dst & 7)));
     }
     void access(u8 opcode, Reg data, Reg base, u32 offset, unsigned width) {
-        if (width != 1 && width != 4 && width != 8) { valid = false; return; }
+        if (width != 1 && width != 2 && width != 4 && width != 8) { valid = false; return; }
         const unsigned r = host_reg(data), b = host_reg(base);
+        if (width == 2 && opcode == 0x89) byte(0x66);
         // Byte stores need REX for the low bytes of host registers 4..7.
         rex(width == 8, r, b, width == 1 && opcode == 0x89);
-        if (width == 1 && opcode == 0x8b) {
-            byte(0x0f); byte(0xb6); // MOVZX r32, byte [base+disp32]
+        if (width <= 2 && opcode == 0x8b) {
+            byte(0x0f); byte(width==1 ? 0xb6 : 0xb7);
         } else {
             byte(width == 1 ? 0x88 : opcode);
         }

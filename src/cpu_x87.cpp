@@ -51,6 +51,35 @@ namespace {
     return r;
 }
 
+// FXAM class bits C3/C2/C0 (Intel PRM Vol. 2, FXAM and section 7.4.4).
+[[nodiscard]] u16 fxam_class(const FpuReg& r) {
+    if (r.empty) return 0x4100;
+    if (r.ext80_valid) {
+        const u16 exp = r.ext80_sign_exp & 0x7fffu;
+        const u64 mant = r.ext80_significand;
+        constexpr u64 integer_bit = u64(1) << 63;
+        if (exp == 0) {
+            if (mant == 0) return 0x4000; // zero
+            // The manual treats the exponent of a pseudo-denormal (J=1)
+            // as one when used as an operand.
+            return (mant & integer_bit) ? 0x0400 : 0x4400;
+        }
+        if (!(mant & integer_bit)) return 0x0000; // unsupported encoding
+        if (exp == 0x7fff) return mant == integer_bit ? 0x0500 : 0x0100;
+        return 0x0400; // normal
+    }
+    switch (std::fpclassify(r.value)) {
+    case FP_NAN: return 0x0100;
+    case FP_INFINITE: return 0x0500;
+    case FP_ZERO: return 0x4000;
+    case FP_SUBNORMAL:
+        // On a binary64 host, a subnormal host value is still normal in
+        // the extended-real format. Compare against the x87 exponent limit.
+        return std::ilogb(r.value) < -16382 ? 0x4400 : 0x0400;
+    default: return 0x0400;
+    }
+}
+
 // Convert a preserved extended-real transfer to an integer without using the
 // host floating-point mantissa. The remainder is retained for guest RC even
 // when the host has already rounded the cached value to a different integer.
@@ -138,15 +167,45 @@ void to_ext80(const FpuReg& r, u8* p) {
     p[9] = u8(r.ext80_sign_exp >> 8);
 }
 
+// The cached host value may round 2^63 - 0.5 to 2^63. For a preserved
+// finite normalized operand the biased exponent decides the range exactly.
+[[nodiscard]] bool single_trig_out_of_range(const FpuReg& r) {
+    const int exp = r.ext80_sign_exp & 0x7fff;
+    if (r.ext80_valid && exp != 0x7fff && (r.ext80_significand >> 63))
+        return exp >= 16383 + 63;
+    return std::fabs(r.value) >= 9223372036854775808.0L;
+}
+
 }
 
 void Cpu::execute_x87(u8 opcode) {
     if ((state_.cr0 & 0x0cu) != 0) throw CpuException{7, 0, false};
-    const ModRm m = decode_modrm(4);
+    const ModRm m = decode_modrm(4, false);
     const bool reg_form = m.mod == 3;
-    if (!reg_form && (opcode == 0xdb || opcode == 0xdd || opcode == 0xdf) && m.reg_field == 1)
-        raise_exception(6); // FISTTP belongs to SSE3, not Pentium II
-    if (!reg_form && opcode == 0xdb && m.reg_field == 4) raise_exception(6);
+    const bool env32 = opsize32_;
+    if (!reg_form) {
+        // Escape opcode and ModR/M.reg select the operand, not the default
+        // integer width. Positive sizes read, negative sizes write, and
+        // zero denotes an undefined memory encoding (including SSE3 FISTTP).
+        static constexpr int sizes[8][8] = {
+            {4, 4,  4,  4,   4,  4,    4,   4}, // D8
+            {4, 0, -4, -4,  28,  2,  -28,  -2}, // D9
+            {4, 4,  4,  4,   4,  4,    4,   4}, // DA
+            {4, 0, -4, -4,   0, 10,    0, -10}, // DB
+            {8, 8,  8,  8,   8,  8,    8,   8}, // DC
+            {8, 0, -8, -8, 108,  0, -108,  -2}, // DD
+            {2, 2,  2,  2,   2,  2,    2,   2}, // DE
+            {2, 0, -2, -2,  10,  8,  -10,  -8}, // DF
+        };
+        const int access = sizes[opcode - 0xd8][m.reg_field];
+        if (!access) raise_exception(6);
+        u32 width = u32(std::abs(access));
+        // 16-bit environment and save images are 14 bytes shorter.
+        if (!env32 && width >= 28) width -= 14;
+        // Validate the entire operand before any transfer or x87 state
+        // change (including last-instruction metadata and TOP).
+        check_segment(m.segment, m.offset, width, access < 0);
+    }
     const bool control = (!reg_form && ((opcode == 0xd9 && m.reg_field >= 4) ||
         (opcode == 0xdd && m.reg_field >= 4))) ||
         (reg_form && ((opcode == 0xdb && m.raw >= 0xe0 && m.raw <= 0xe4) ||
@@ -162,7 +221,6 @@ void Cpu::execute_x87(u8 opcode) {
     // 32-bit operand size.  Real/V86 and protected layouts differ, and the
     // 32-bit real format has no selectors (Intel PRM Vol. 2, Figures 7-13
     // through 7-16).
-    const bool env32 = opsize32_;
     const bool env_protected = state_.mode == CpuMode::protected_mode;
     const u32 env_size = env32 ? 28u : 14u;
     auto write_env = [&](u32 base, SegReg seg) {
@@ -377,7 +435,14 @@ void Cpu::execute_x87(u8 opcode) {
             case 0xe0: fpu_set_st(0, change_sign(fpu_st_register(0), false)); break;                 // FCHS
             case 0xe1: fpu_set_st(0, change_sign(fpu_st_register(0), true)); break;       // FABS
             case 0xe4: compare_status(st0(), 0.0L); break; // FTST
-            case 0xe5: set_c(std::signbit(st0()), !std::isfinite(st0()), std::isnan(st0())); break; // FXAM
+            case 0xe5: { // FXAM
+                const FpuReg& r = fpu_st_register(0);
+                const bool negative = r.ext80_valid ? (r.ext80_sign_exp & 0x8000u) != 0
+                                                     : std::signbit(r.value);
+                fs = u16((fs & ~0x4700u) | fxam_class(r) | (negative ? 0x0200u : 0));
+                // FXAM neither modifies the stack/tag word nor raises an x87 exception.
+                return;
+            }
             case 0xe8: fpu_push(1.0L); break;
             case 0xe9: fpu_push(3.32192809488736234787L); break;
             case 0xea: fpu_push(1.44269504088896340736L); break;
@@ -481,8 +546,13 @@ void Cpu::execute_x87(u8 opcode) {
                 }
                 break;
             }
-            case 0xfe: if (std::fabs(st0()) >= 9223372036854775808.0L) { fs |= 0x0400u; break; } fpu_set_st(0, std::sin(st0())); break;
-            case 0xff: if (std::fabs(st0()) >= 9223372036854775808.0L) { fs |= 0x0400u; break; } fpu_set_st(0, std::cos(st0())); break;
+            case 0xfe: case 0xff: { // FSIN / FCOS
+                const auto& r = fpu_st_register(0);
+                if (single_trig_out_of_range(r)) { fs |= 0x0400u; break; }
+                if (std::isfinite(r.value)) fs = u16(fs & ~0x0400u);
+                fpu_set_st(0, m.raw == 0xfe ? std::sin(r.value) : std::cos(r.value));
+                break;
+            }
             default: invalid(); break;
             }
         }

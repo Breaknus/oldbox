@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "fingerprint_version": "v1",
-  "updated": "2026-12-22T20:28:03Z",
+  "updated": "2026-12-27T20:38:23Z",
   "games": [
     {
       "id": "starcraft-brood-war",
@@ -24,7 +24,30 @@
       "community_media_bootable": false,
       "sound_blaster_irq": 0,
       "extra_args": [],
-      "dumps": [],
+      "dumps": [
+        {
+          "id": "starcraft-brood-war-d1",
+          "label": "CD [BROODWAR]",
+          "media": "cd",
+          "format": "cue",
+          "fingerprint": "v1:b0fbf7464f1c15e82bb313e245c2c2559211f5c72db0e1c9df44a740fd8ec8a9",
+          "bootable": false,
+          "files": [
+            {
+              "role": "cue",
+              "name": "CD [BROODWAR].cue",
+              "size": 298,
+              "sample_sha256": "4b34c92444f7b1f90b19647765c97444c5a40ecb4c30d61feb3a15565927555a"
+            },
+            {
+              "role": "bin",
+              "name": "CD [BROODWAR].bin",
+              "size": 705945744,
+              "sample_sha256": "ecc2222b04c895da23847809f931f55bc7fee16ac1d33f3d7145fbb32ba3e565"
+            }
+          ]
+        }
+      ],
       "artwork": {
         "cover": "launcher/scans/starcraft-brood-war/cover.jpg",
         "back": "launcher/scans/starcraft-brood-war/back.jpg",
@@ -38,7 +61,7 @@
         ]
       },
       "created": "2026-12-22T09:54:17Z",
-      "modified": "2026-12-22T09:54:17Z"
+      "modified": "2026-12-27T20:38:23Z"
     },
     {
       "id": "mechcommander",
@@ -265,7 +288,30 @@
       "community_media_bootable": false,
       "sound_blaster_irq": 0,
       "extra_args": [],
-      "dumps": [],
+      "dumps": [
+        {
+          "id": "reanimator-xp-9-d1",
+          "label": "CD [REANIMATOR]",
+          "media": "cd",
+          "format": "cue",
+          "fingerprint": "v1:0e32f9f050e1ad5d34577ae421b5b28bef5e7fff55664e54965f3a80817a5881",
+          "bootable": false,
+          "files": [
+            {
+              "role": "cue",
+              "name": "CD [REANIMATOR].cue",
+              "size": 300,
+              "sample_sha256": "def220306b142405308a212aa07512f9abe5be7ecbbb7c4036bc68a7c630ac04"
+            },
+            {
+              "role": "bin",
+              "name": "CD [REANIMATOR].bin",
+              "size": 827080800,
+              "sample_sha256": "d65baeaaf353cb614906c0f1f339f9e9c87cc10213e62d55d01c0f25ed28e26d"
+            }
+          ]
+        }
+      ],
       "artwork": {
         "cover": "launcher/scans/reanimator-xp-9/cover.jpg",
         "back": "launcher/scans/reanimator-xp-9/back.jpg",
@@ -279,7 +325,7 @@
         ]
       },
       "created": "2026-12-22T09:54:17Z",
-      "modified": "2026-12-22T09:54:17Z"
+      "modified": "2026-12-27T20:38:02Z"
     },
     {
       "id": "chaos-legion",

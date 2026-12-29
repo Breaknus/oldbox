@@ -150,6 +150,7 @@ u32 crtc_h_sync_end(const std::array<u8, 256>& c) {
 S3Trio64::S3Trio64(Bus& bus, u32 vram_mb, u32 cpu_mhz, IrqFn irq)
     : PciDevice(0x5333, 0x8811, 0x03, 0x00, 0x00, 0x00),
       bus_(bus), cpu_mhz_(cpu_mhz ? cpu_mhz : 1), vram_mb_(vram_mb ? vram_mb : 1),
+      crtc_pacing_(std::getenv("OLDBOX_S3_CRTC_PACING") != nullptr),
       irq_(std::move(irq)) {
     set_name("S3 Trio64 (86C764)");
     if (vram_mb_ > 32) vram_mb_ = 32;
@@ -1256,10 +1257,7 @@ double S3Trio64::refresh_hz() const {
 
 void S3Trio64::update_frame_period() const {
     update_clock();
-    // The host surface is paced at 60 Hz by default (like the emulator's
-    // other video devices); OLDBOX_S3_CRTC_PACING=1 drives the frame clock at
-    // the real CRTC refresh rate instead.
-    const double hz = std::getenv("OLDBOX_S3_CRTC_PACING") ? crtc_refresh_hz() : 60.0;
+    const double hz = crtc_pacing_ ? crtc_refresh_hz() : 60.0;
     cycles_per_frame_ = std::max<u64>(1, u64(double(cpu_mhz_) * 1.0e6 / hz));
 }
 
@@ -2333,6 +2331,14 @@ void S3Trio64::tick(u64 cpu_cycles) {
         render_frame();
         frames_ += elapsed;
     }
+}
+
+void S3Trio64::set_cpu_mhz(u32 mhz) {
+    mhz = mhz ? mhz : 1;
+    if (mhz == cpu_mhz_) return;
+    tick_acc_ = tick_acc_ * u64(mhz) / u64(cpu_mhz_);
+    cpu_mhz_ = mhz;
+    update_frame_period();
 }
 
 // ---------------------------------------------------------------------------

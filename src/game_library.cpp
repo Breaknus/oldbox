@@ -1,4 +1,5 @@
 #include "game_library.hpp"
+#include "hotkey.hpp"
 #include "sha256.hpp"
 
 #include <algorithm>
@@ -356,6 +357,32 @@ std::string make_unique_game_id(const Library& library, const std::string& title
     return base + "-" + std::to_string(std::time(nullptr));
 }
 
+std::vector<ScanViewItem> main_scan_items(const GameRecord& game, const std::string& disc_path) {
+    std::vector<ScanViewItem> items;
+    items.reserve(3);
+    auto add = [&items](const std::string& path, const std::string& caption) {
+        if (path.empty()) return;
+        for (const ScanViewItem& item : items)
+            if (item.path == path) return;
+        items.push_back(ScanViewItem{path, caption});
+    };
+    add(game.cover, "Обложка");
+    {
+        std::string caption = "Диск";
+        // The resolved path may point at any disc of a multi-disc set; label
+        // it with the matching DiscArtwork when there is one.
+        for (const DiscArtwork& disc : game.discs) {
+            if (disc.path == disc_path && !disc.label.empty()) {
+                caption += " · " + disc.label;
+                break;
+            }
+        }
+        add(disc_path, caption);
+    }
+    add(game.back, "Задняя обложка");
+    return items;
+}
+
 bool load_library(const std::string& path, Library& out, std::string& error) {
     out = Library{};
     std::error_code ec;
@@ -415,6 +442,23 @@ bool load_settings(const std::string& path, LauncherSettings& out) {
         if (root.contains("tile_zoom") && root["tile_zoom"].is_number())
             out.tile_zoom = root["tile_zoom"].get<float>();
         out.scan_on_start = jbool(root, "scan_on_start", true);
+        const std::string cpu = jstring(root, "cpu", "233");
+        out.cpu = cpu == "333" ? "333" : "233";
+        const int sched = jint(root, "sched_mhz", 48);
+        out.sched_mhz = sched >= 4 && sched <= 1024 ? std::uint32_t(sched) : 48u;
+        const int memory = jint(root, "memory_mb", 64);
+        const bool valid_memory = memory >= 8 && memory <= 512 && (memory & (memory - 1)) == 0;
+        out.memory_mb = valid_memory ? std::uint32_t(memory) : 64u;
+        const std::string hud_key = jstring(root, "hud_key", kDefaultHudHotkey);
+        const auto parsed_key = parse_hotkey(hud_key);
+        const auto default_key = parse_hotkey(kDefaultHudHotkey);
+        out.hud_key = parsed_key ? hotkey_name(*parsed_key)
+                                 : (default_key ? hotkey_name(*default_key) : std::string("Ctrl+F1"));
+        out.audio_enabled = jbool(root, "audio_enabled", true);
+        out.voodoo_enabled = jbool(root, "voodoo_enabled", true);
+        const int threads = jint(root, "voodoo_threads", 4);
+        out.voodoo_threads = threads >= 1 && threads <= 8 ? unsigned(threads) : 4u;
+        out.perf_counters = jbool(root, "perf_counters", true);
     } catch (...) {
         return false;
     }
@@ -425,14 +469,22 @@ bool save_settings(const std::string& path, const LauncherSettings& settings) {
     // Alphabetical insertion order: settings.json has always been written
     // with sorted keys and user files must not churn.
     json root;
+    root["audio_enabled"] = settings.audio_enabled;
     root["cd_only"] = settings.cd_only;
+    root["cpu"] = settings.cpu;
     root["dump_dirs"] = settings.dump_dirs;
+    root["hud_key"] = settings.hud_key;
     root["last_floppy"] = settings.last_floppy;
     root["last_game"] = settings.last_game;
     root["last_hdd"] = settings.last_hdd;
+    root["memory_mb"] = settings.memory_mb;
+    root["perf_counters"] = settings.perf_counters;
     root["scan_on_start"] = settings.scan_on_start;
+    root["sched_mhz"] = settings.sched_mhz;
     root["theme"] = settings.theme;
     root["tile_zoom"] = settings.tile_zoom;
+    root["voodoo_enabled"] = settings.voodoo_enabled;
+    root["voodoo_threads"] = settings.voodoo_threads;
     std::string error;
     return write_text_atomic(path, root.dump(2) + "\n", error);
 }
