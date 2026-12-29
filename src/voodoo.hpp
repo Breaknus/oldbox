@@ -15,7 +15,8 @@ class Voodoo : public PciDevice, public MemoryDevice, public VideoSource {
 public:
     enum class TextureLodLayout { Sst1, Extended28 };
 
-    static constexpr unsigned max_raster_threads = 4;
+    static constexpr unsigned default_raster_threads = 4;
+    static constexpr unsigned max_raster_threads = 8;
 
     struct RasterStats {
         unsigned threads = 1;
@@ -25,7 +26,7 @@ public:
     };
 
     Voodoo(Bus& bus, u32 memory_mb, TextureLodLayout lod_layout = TextureLodLayout::Sst1,
-           unsigned raster_threads = max_raster_threads);
+           unsigned raster_threads = default_raster_threads);
     ~Voodoo() override;
 
     void reset();
@@ -36,6 +37,32 @@ public:
     [[nodiscard]] bool passthrough() const { return passthrough_; }
     [[nodiscard]] u64 frames() const { return frames_; }
     [[nodiscard]] u64 display_swap_generation() const { return display_swap_generation_; }
+    [[nodiscard]] u64 scanout_revision() const { return scanout_revision_; }
+
+    // Host-only observer. Called synchronously on the thread executing a
+    // visible SWAPBUFFER, after the raster work and scanout conversion.
+    // Pixels may be overwritten as soon as the consumer returns. It must not
+    // reenter emulation or retain the borrowed frame.
+    using DisplayConsumer = std::function<void(const VideoFrame&, u64 revision)>;
+    class ScopedDisplayConsumer {
+    public:
+        ScopedDisplayConsumer(Voodoo* device, DisplayConsumer consumer)
+            : device_(device), consumer_(std::move(consumer)) {
+            if (device_) {
+                previous_ = device_->display_consumer_;
+                device_->display_consumer_ = &consumer_;
+            }
+        }
+        ~ScopedDisplayConsumer() {
+            if (device_) device_->display_consumer_ = previous_;
+        }
+        ScopedDisplayConsumer(const ScopedDisplayConsumer&) = delete;
+        ScopedDisplayConsumer& operator=(const ScopedDisplayConsumer&) = delete;
+    private:
+        Voodoo* device_;
+        DisplayConsumer consumer_;
+        const DisplayConsumer* previous_ = nullptr;
+    };
     [[nodiscard]] u64 triangles() const { return triangles_; }
     [[nodiscard]] u32 status() const;
     [[nodiscard]] RasterStats raster_stats() const;
@@ -132,7 +159,7 @@ private:
     void execute_triangle();
     void fast_fill();
     void swap_buffers();
-    void update_output();
+    void update_output(bool refresh = false);
     void reap_raster() const;
     void dispatch_raster_if_ready();
     void flush_raster() const;
@@ -181,6 +208,11 @@ private:
     u64 frames_ = 0;
     // Host presentation marker. It survives guest resets and snapshot loads.
     u64 display_swap_generation_ = 0;
+    // Host-only scanout identity, including refreshes that change pixels,
+    // geometry changes and restored/reset surfaces. Neither marker nor
+    // consumer is part of the guest snapshot.
+    u64 scanout_revision_ = 0;
+    const DisplayConsumer* display_consumer_ = nullptr;
     u64 tick_acc_ = 0;
     bool output_enabled_ = false;
     bool passthrough_ = true;

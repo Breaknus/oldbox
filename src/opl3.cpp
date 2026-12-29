@@ -159,7 +159,14 @@ void Opl3::reset() {
 }
 
 void Opl3::set_cpu_mhz(u32 mhz) {
-    cpu_mhz_ = std::max(1u, mhz);
+    mhz = std::max(1u, mhz);
+    if (cpu_mhz_ && cpu_mhz_ != mhz) {
+        // Timer accumulators count CPU cycles; rescale the unfinished cycles
+        // so the elapsed part of the current 80/320 us period is preserved.
+        t1_acc_ = t1_acc_ * u64(mhz) / u64(cpu_mhz_);
+        t2_acc_ = t2_acc_ * u64(mhz) / u64(cpu_mhz_);
+    }
+    cpu_mhz_ = mhz;
     // Timer 1 resolution 80 us, timer 2 resolution 320 us (datasheet page 8).
     t1_period_ = u64(cpu_mhz_) * 80u;
     t2_period_ = u64(cpu_mhz_) * 320u;

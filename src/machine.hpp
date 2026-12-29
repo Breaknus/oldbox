@@ -59,6 +59,10 @@ public:
     void run_slice(double seconds);
     void run_instructions(u64 count);
     void run_frame();
+    // Live scheduler clock change (MHz, 1..1024).  The CPU starts executing
+    // more or fewer instructions per host frame while the device timers keep
+    // the same emulated-time pace; emulated_seconds() stays continuous.
+    void set_sched_mhz(u32 mhz);
 
     // Core machine snapshot (CPU, RAM, chipset, storage controller, video).
     // The audio device is re-initialised on load; see docs/state.md.
@@ -125,6 +129,7 @@ private:
     SystemConfig cfg_;
     u32 cpu_mhz_;
     u32 sched_mhz_;
+    double time_offset_seconds_ = 0.0;
     u32 ram_mb_;
     std::vector<u8> bios_;
     std::vector<u8> vga_bios_;
@@ -190,6 +195,7 @@ private:
     // the devices every 512 cycles.  Shared by run_frame()/run_slice() so the
     // performance counters see identical code on both paths.
     void run_to(u64 target_cycles);
+    void apply_sched_mhz(u32 mhz);
     // One device tick batch: PIIX4 sub-blocks, video, storage, APIC and audio,
     // each wrapped in its own profiler scope.
     void tick_devices(u64 cycles);
