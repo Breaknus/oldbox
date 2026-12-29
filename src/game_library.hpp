@@ -102,6 +102,15 @@ struct LauncherSettings {
     bool cd_only = false;
     float tile_zoom = 1.0f;
     bool scan_on_start = true;
+    // Emulator defaults edited by the "Настройки" overlay of the launcher.
+    std::string cpu = "233";            // "233" or "333"
+    std::uint32_t sched_mhz = 48;       // --sched (4..1024)
+    std::uint32_t memory_mb = 64;       // --memory (8..512, power of two)
+    std::string hud_key = "Ctrl+F1";    // canonical HUD hotkey, e.g. "Ctrl+F1"
+    bool audio_enabled = true;          // false -> --no-audio
+    bool voodoo_enabled = true;         // false -> --no-voodoo
+    unsigned voodoo_threads = 4;        // --voodoo-threads (1..8)
+    bool perf_counters = true;          // false -> --no-perf
 };
 bool load_settings(const std::string& path, LauncherSettings& out);
 bool save_settings(const std::string& path, const LauncherSettings& settings);

@@ -209,6 +209,8 @@ public:
 
     void reset();
     void tick(u64 cpu_cycles);
+    // Live scheduler-clock change: FM/DMA and the OPL timers follow the CPU.
+    void set_cpu_mhz(u32 mhz);
     // Renders the card output.  `cd_in` is the analog CD-DA stream arriving
     // over the drive's 4-pin audio cable; it is mixed through the CT1745 CD
     // input level (registers 0x28/0x36/0x37) just like the real card.

@@ -15,6 +15,7 @@
 #include "storage.hpp"
 
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 
@@ -78,8 +79,9 @@ public:
     }
 
     static void save(const Machine& m, StateWriter& w) {
-        // Version 3 carries the new Voodoo section. Keep v2 when it is absent.
-        w.pod<u32>(m.voodoo_ ? 3 : 2);
+        // Version 4 carries the exact guest-time CD-DA phase. The optional
+        // Voodoo section retains the version 3 layout.
+        w.pod<u32>(4);
         save_machine(m, w);
         save_cpu(m.cpu_, w);
         save_bus(m.bus_, w);
@@ -113,7 +115,7 @@ public:
 
     static void load(Machine& m, StateReader& r, u32 file_version) {
         const u32 ver = [&] { u32 v = 0; r.pod(v); return v; }();
-        if (ver != 2 && ver != 3) throw Error("unsupported save-state section version");
+        if (ver != 2 && ver != 3 && ver != 4) throw Error("unsupported save-state section version");
         load_machine_and_cpu_registers(m, r, file_version);
         load_cpu_context(m.cpu_, r);
         load_bus(m.bus_, r);
@@ -125,12 +127,12 @@ public:
         m.northbridge_.refresh_mappings();
         load_piix4(m.piix4_, r);
         load_usb(m.usb_, r);
-        load_ata(m.ata_, r);
+        load_ata(m.ata_, r, ver >= 4);
         load_floppy(m.floppy_, r);
         load_s3(m.s3_, r);
         if (const u8 has = [&] { u8 v = 0; r.pod(v); return v; }()) {
             if (!m.voodoo_) throw Error("save state has Voodoo data but Voodoo is disabled");
-            load_voodoo(*m.voodoo_, r, ver == 3);
+            load_voodoo(*m.voodoo_, r, ver >= 3);
         }
         load_superio(m.superio_, r);
         load_lm78(m.lm78_, r);
@@ -153,6 +155,7 @@ public:
         m.usb_.iose_ = (m.usb_.cfg_[0x04] & 0x01u) != 0;
         m.usb_.remap();
         m.ata_.remap_bars();
+        m.ata_.rebase_cd_clock();
         m.s3_.dirty_ = true;
         m.s3_.frame_.clear();
         m.running_ = true;
@@ -814,7 +817,7 @@ private:
         w.pod(d.cd.leadout_lba); w.pod(d.cd.bytes);
         w.pod(d.cd_play.active); w.pod(d.cd_play.paused); w.pod(d.cd_play.completed);
         w.pod(d.cd_play.pos); w.pod(d.cd_play.end); w.pod(d.cd_play.start_lba); w.pod(d.cd_play.end_lba);
-        w.pod(d.cd_play.cached_lba);
+        w.pod(d.cd_play.clock_remainder);
         w.pod(d.error); w.pod(d.feature); w.pod(d.sector_count);
         w.pod(d.lba_low); w.pod(d.lba_mid); w.pod(d.lba_high);
         w.pod(d.sector_count_hi); w.pod(d.lba_low_hi); w.pod(d.lba_mid_hi); w.pod(d.lba_high_hi);
@@ -830,7 +833,8 @@ private:
         w.pod(d.atapi_phase_cmd); w.pod(d.atapi_phase_data); w.pod(d.atapi_check);
         w.pod(d.atapi_bc_limit);
     }
-    static void load_ide_drive(AtaController::IdeDrive& d, StateReader& r) {
+    static void load_ide_drive(AtaController::IdeDrive& d, StateReader& r,
+                               bool exact_cd_clock, u64 cd_clock_hz) {
         // The host-side disk bytes are intentionally not in the snapshot: the
         // image file remains the source of truth for ATA payload data.
         r.str(d.path); r.pod(d.sectors); r.pod(d.present); r.pod(d.atapi); r.pod(d.removable);
@@ -847,10 +851,42 @@ private:
             d.cd.tracks.push_back(std::move(t));
         }
         r.pod(d.cd.leadout_lba); r.pod(d.cd.bytes);
-        r.pod(d.cd_play.active); r.pod(d.cd_play.paused); r.pod(d.cd_play.completed);
-        r.pod(d.cd_play.pos); r.pod(d.cd_play.end); r.pod(d.cd_play.start_lba); r.pod(d.cd_play.end_lba);
-        r.pod(d.cd_play.cached_lba);
-        d.cd_play.cache.clear();
+        // Native CD cache and host-output queue are transient, even on a
+        // restore into the same machine. Reload the sector at the next tick.
+        d.cd_play = AtaController::CdPlayback{};
+        auto& p = d.cd_play;
+        constexpr u64 max_frames = u64(0xffffffffu) * AtaController::cd_sector_frames;
+        r.pod(p.active); r.pod(p.paused); r.pod(p.completed);
+        if (exact_cd_clock) {
+            r.pod(p.pos); r.pod(p.end);
+            r.pod(p.start_lba); r.pod(p.end_lba); r.pod(p.clock_remainder);
+        } else {
+            // Payload v2/v3 stored floating-point source positions and the
+            // cached LBA (without its bytes). Convert the fractional position
+            // to the current scheduler's sample clock and discard that cache.
+            double pos = 0, end = 0;
+            u64 cached_lba = 0;
+            r.pod(pos); r.pod(end);
+            r.pod(p.start_lba); r.pod(p.end_lba); r.pod(cached_lba);
+            if (!std::isfinite(pos) || !std::isfinite(end) || pos < 0 || end < 0 ||
+                pos > double(max_frames) || end > double(max_frames))
+                throw Error("invalid save-state CD-DA position");
+            pos = std::min(pos, end);
+            p.pos = u64(pos);
+            p.end = u64(end);
+            p.clock_remainder = u64(std::llround((pos - double(p.pos)) * double(cd_clock_hz)));
+            if (p.clock_remainder == cd_clock_hz) {
+                ++p.pos;
+                p.clock_remainder = 0;
+            }
+            if (p.active && p.pos >= p.end) {
+                p.active = p.paused = false;
+                p.completed = true;
+                p.clock_remainder = 0;
+            }
+        }
+        if (p.pos > p.end || p.end > max_frames || p.clock_remainder >= cd_clock_hz)
+            throw Error("invalid save-state CD-DA clock");
         r.pod(d.error); r.pod(d.feature); r.pod(d.sector_count);
         r.pod(d.lba_low); r.pod(d.lba_mid); r.pod(d.lba_high);
         r.pod(d.sector_count_hi); r.pod(d.lba_low_hi); r.pod(d.lba_mid_hi); r.pod(d.lba_high_hi);
@@ -882,11 +918,11 @@ private:
         w.array(a.mapped_bar_); w.array(a.mapped_size_);
         w.array(a.idetim_); w.pod(a.udma_ctl_); w.pod(a.tick_acc_);
     }
-    static void load_ata(AtaController& a, StateReader& r) {
+    static void load_ata(AtaController& a, StateReader& r, bool exact_cd_clock) {
         load_pci_base(a, r);
         for (auto& ch : a.channels_) {
             r.pod(ch.io_base); r.pod(ch.ctrl_base); r.pod(ch.irq);
-            for (auto& d : ch.drives) load_ide_drive(d, r);
+            for (auto& d : ch.drives) load_ide_drive(d, r, exact_cd_clock, a.cd_clock_hz_);
             r.pod(ch.control); r.pod(ch.irq_reason); r.pod(ch.selected);
             r.pod(ch.irq_pending); r.pod(ch.irq_asserted); r.pod(ch.nien);
             r.pod(ch.irq_due_at); r.pod(ch.bm_command); r.pod(ch.bm_status); r.pod(ch.bm_dtp);

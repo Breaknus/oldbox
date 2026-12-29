@@ -342,17 +342,17 @@ TEST(state_voodoo_repacks_legacy_color_depth_and_latched_scanout) {
     v.write_reg(0x11c, (5u << 16) | 29u);
 
     constexpr std::array samples{std::pair{126u, 0u}, std::pair{0u, 1u}, std::pair{126u, 31u}};
-    const auto lfb = [](u32 pitch, u32 x, u32 y) { return 0x400000u + 2u * (pitch * y + x); };
+    const auto lfb = [](u32 x, u32 y) { return 0x400000u + 2u * (1024u * y + x); };
     v.write_reg(0x114, 1u << 4); // Write the back buffer, then latch blue output.
-    for (const auto [x, y] : samples) v.write16(lfb(127, x, y), 0x001fu);
+    for (const auto [x, y] : samples) v.write16(lfb(x, y), 0x001fu);
     v.write_reg(0x128, 0);
     for (const auto [x, y] : samples) {
         v.write_reg(0x114, 0); // The displayed plane has changed since the swap.
-        v.write16(lfb(127, x, y), 0x07e0u);
+        v.write16(lfb(x, y), 0x07e0u);
         v.write_reg(0x114, 1u << 4);
-        v.write16(lfb(127, x, y), 0xf800u);
+        v.write16(lfb(x, y), 0xf800u);
         v.write_reg(0x114, 15u); // Depth-only LFB write format.
-        v.write16(lfb(127, x, y), u16(0x1234u + y));
+        v.write16(lfb(x, y), u16(0x1234u + y));
     }
     save_legacy_voodoo_mode(machine, files.snapshot, 2);
 
@@ -377,8 +377,8 @@ TEST(state_voodoo_repacks_legacy_color_depth_and_latched_scanout) {
             const std::array expected{0x07e0u, 0xf800u, 0x1234u + y};
             for (u32 plane = 0; plane < expected.size(); ++plane) {
                 v.write_reg(0x114, plane << 6);
-                CHECK_EQ(v.read16(lfb(128, x, y)), expected[plane]);
-                CHECK_EQ(v.read16(lfb(128, 127, y)), 0u);
+                CHECK_EQ(v.read16(lfb(x, y)), expected[plane]);
+                CHECK_EQ(v.read16(lfb(127, y)), 0u);
             }
         }
         machine.save_state(files.snapshot); // A widened snapshot must load unchanged.
@@ -391,7 +391,10 @@ TEST(state_voodoo_keeps_legacy_pitch_when_depth_plane_is_partial) {
     auto& v = *machine.voodoo();
     v.write_reg(0x20c, (512u << 16) | 767u);
     v.write_reg(0x218, 192u << 11);
-    constexpr u32 last_depth = 0x400000u + (512u << 10) - 2;
+    // The final depth pixel in the partial physical plane has coordinates
+    // in the legacy 767-pixel layout; the PCI LFB still has 1024 pixels/row.
+    constexpr u32 last_pixel = (512u << 9) - 1u;
+    constexpr u32 last_depth = 0x400000u + 2u * (1024u * (last_pixel / 767u) + last_pixel % 767u);
     v.write_reg(0x114, 15u);
     v.write16(last_depth, 0x4321u);
     v.write_reg(0x114, 2u << 6);

@@ -213,6 +213,9 @@ public:
     [[nodiscard]] u64 mcg_status() const { return mcg_status_; }
     [[nodiscard]] u64 perf_counter(int i) const { return (i >= 0 && i < 2) ? perf_[i] : 0; }
     [[nodiscard]] u64 decode_cache_hits() const { return decode_cache_hits_; }
+    [[nodiscard]] bool can_read_descriptor_directly(u32 base, u16 selector) const {
+        return descriptor_ram(base, selector) != nullptr;
+    }
     void enter_smm();
     void resume_smm();
     [[nodiscard]] bool in_smm() const { return state_.smm; }
@@ -247,6 +250,12 @@ public:
         tsc_scale_ = mhz_ ? ((u64(tsc_mhz_) << 32) / mhz_) : 0;
     }
     [[nodiscard]] u32 tsc_mhz() const { return tsc_mhz_; }
+    // Live scheduler clock change: instruction costs stay in cycles, and the
+    // TSC keeps ticking at the nominal CPU frequency.
+    void set_sched_mhz(u32 mhz) {
+        mhz_ = mhz ? mhz : 1;
+        tsc_scale_ = tsc_mhz_ ? ((u64(tsc_mhz_) << 32) / mhz_) : 0;
+    }
     void advance_tsc(u64 cycles);
     void set_deschutes(bool v) { deschutes_ = v; }
     [[nodiscard]] bool deschutes() const { return deschutes_; }
@@ -493,9 +502,10 @@ private:
     u64 decode_cache_hits_ = 0;
     static void decode_ram_modrm(const u8* code, DecodedInstruction& decoded);
     static DecodedInstruction decode_ram_instruction(const u8* code);
-    void execute_instruction();
+    enum class InstructionResult : u8 { completed, invalid_opcode };
+    [[nodiscard]] InstructionResult execute_instruction();
     void execute_decoded(const DecodedInstruction& entry);
-    void execute_opcode(u8 op);
+    [[nodiscard]] InstructionResult execute_opcode(u8 op);
     [[nodiscard]] bool lookup_fetch_address(u32 linear, u32& phys) const;
     template<u32 Size>
     [[nodiscard]] const u8* lookup_code_ram(u32 off, u32 limit) const;
@@ -513,7 +523,10 @@ private:
     int opsize() const { return opsize32_ ? 4 : 2; }
 
     ModRm decode_modrm(int operand_size, bool check_limit = true);
-    ModRm decode_modrm_raw(int operand_size, bool check_limit = true);
+    friend struct CpuModRmProbe;
+    [[nodiscard]] const u8* lookup_modrm_ram() const;
+    template<bool FromRam>
+    ModRm decode_modrm_raw(int operand_size, bool check_limit, const u8* code);
     void resolve_modrm_segment(ModRm& m, SegReg segment, bool check_limit);
     void execute_alu_modrm(u8 opcode, int size, const ModRm& m);
     u32 modrm_offset_16(u8 rm);
@@ -535,6 +548,8 @@ private:
     u32 pop_value(int size);
     [[nodiscard]] u32 read_rm(const ModRm& m, int size);
     void write_rm(const ModRm& m, u32 v, int size);
+    friend struct CpuRamProbe;
+    [[nodiscard]] u8* lookup_operand_ram(u32 offset, u32 size, SegReg seg, bool write) const noexcept;
     [[nodiscard]] u32 read_mem(u32 offset, int size, SegReg seg);
     void write_mem(u32 offset, u32 v, int size, SegReg seg);
     [[nodiscard]] u32 read_reg_field(const ModRm& m, int size);
@@ -562,6 +577,7 @@ private:
     void load_cs_far(u16 selector, u32 offset, int cpl_override = -1);
     void load_cs_far_raw(u16 selector, u32 offset, int cpl_override = -1);
     void load_cs_far_8086(u16 selector, u32 offset, bool wide);
+    [[nodiscard]] const u8* descriptor_ram(u32 base, u16 selector) const;
     [[nodiscard]] Descriptor read_descriptor(u32 base, u16 selector);
     [[nodiscard]] Descriptor read_descriptor_checked(u16 selector);
     void set_descriptor_accessed(u16 selector);
@@ -598,7 +614,7 @@ private:
     void v86_redirect_interrupt(u8 vector);
     [[nodiscard]] bool v86_redirect_bit(u8 vector);
     bool vme_policy_fault_ = false;
-    void execute_one();
+    [[nodiscard]] InstructionResult execute_one();
     void execute_0f();
     void execute_grp1(u8 modrm_byte);
     void execute_grp2(u8 modrm_byte);
