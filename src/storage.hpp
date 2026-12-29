@@ -3,6 +3,7 @@
 #include "pci.hpp"
 #include <functional>
 #include <fstream>
+#include <deque>
 #include <map>
 
 namespace oldbox {
@@ -15,11 +16,20 @@ class AtaController : public PciDevice, public IoDevice {
     friend class StateCodec;
 public:
     using IrqFn = std::function<void(int, bool)>;
-    AtaController(Bus& bus, IrqFn irq);
+    AtaController(Bus& bus, IrqFn irq, u32 sched_mhz = 48);
     ~AtaController() override;
+
+    // Live scheduler-clock change: the CD-DA sample clock follows the CPU
+    // clock, and the fractional sample remainder is rescaled with it.
+    void set_sched_mhz(u32 mhz);
 
     void reset();
     void tick(u64 cpu_cycles);
+    // With a CPU cycle source, CD-DA is also synchronized at packet arrival
+    // inside a device tick batch. Rebase when the CPU clock is reset/restored.
+    void set_cd_cycle_source(std::function<u64()> source);
+    void sync_cd_clock();
+    void rebase_cd_clock();
     bool attach_primary_master(const std::string& path);
     bool attach_primary_slave(const std::string& path);
     bool attach_secondary_master(const std::string& path);
@@ -66,11 +76,13 @@ public:
     }
     [[nodiscard]] u32 cdrom_audio_lba() const {
         const auto& p = channels_[1].drives[0].cd_play;
-        return u32(p.pos / 588.0);
+        return u32(p.pos / cd_sector_frames);
     }
-    // Renders up to `out.size()/2` interleaved stereo CD-DA samples at
-    // `host_rate`.  The sound card mixes this stream through its CD input
-    // (CT1745 register 0x28), exactly like the analog cable on real hardware.
+    [[nodiscard]] bool cdrom_audio_pending() const {
+        return !channels_[1].drives[0].cd_play.samples.empty();
+    }
+    // Consumes only previously generated CD-DA samples (or silence on
+    // underrun), resampled to host_rate. This cannot move the transport.
     void render_cd_audio(std::span<i16> out, u32 host_rate);
     [[nodiscard]] std::string status() const;
 
@@ -140,19 +152,26 @@ private:
         u64 bytes = 0;
     };
 
-    // CD-DA transport.  Positions are in 44100 Hz stereo source frames so a
-    // fractional resampler can follow any host sample rate.  Each CD sector
-    // carries 588 frames (2352 bytes of little-endian S16 stereo).
+    // CD-DA transport: 75 sectors/s, each carrying 588 stereo frames
+    // (2352 bytes of little-endian S16). The fractional guest clock belongs
+    // to the transport; the bounded host-output queue has its own resampler.
+    static constexpr u32 cd_sample_rate = 44100;
+    static constexpr u32 cd_sector_frames = 588;
+    static constexpr size_t cd_queue_frames = 4096;
     struct CdPlayback {
         bool active = false;
         bool paused = false;
         bool completed = false;
-        double pos = 0.0;
-        double end = 0.0;
+        u64 pos = 0; // next source frame
+        u64 end = 0; // exclusive end frame
+        u64 clock_remainder = 0; // (guest cycles * 44100) modulo scheduler Hz
         u32 start_lba = 0;
         u32 end_lba = 0;
         u64 cached_lba = ~u64(0);
         std::vector<u8> cache;
+        std::deque<std::array<i16, 2>> samples;
+        u64 mix_phase = 0;
+        u32 mix_rate = 0;
     };
 
     struct IdeDrive {
@@ -241,6 +260,9 @@ private:
     u8 udma_ctl_ = 0;
     u16 udmatim_ = 0;
     u64 tick_acc_ = 0;
+    u64 cd_clock_hz_;
+    std::function<u64()> cd_cycle_source_;
+    u64 cd_last_cycle_ = 0;
     std::map<std::string, std::fstream> host_files_;
     void flush_host_files();
 
@@ -297,6 +319,8 @@ private:
     bool cd_read_user_range(const IdeDrive& d, u32 lba, u32 count, u8* out) const;
     bool cd_play(IdeDrive& d, u32 start_lba, u32 length_lba);
     void cd_stop(IdeDrive& d, bool completed);
+    void advance_cd_audio(u64 cpu_cycles);
+    static void clear_cd_output(CdPlayback& p);
     [[nodiscard]] static u8 cd_audio_status(const CdPlayback& p);
     bool attach_drive(int channel, int unit, const std::string& path, bool atapi);
     void remap_bars();
