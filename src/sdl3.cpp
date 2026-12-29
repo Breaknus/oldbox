@@ -1263,6 +1263,7 @@ int run_sdl_frontend(Machine& machine) {
         if (use_stdin_console && running()) drain_stdin(st, *feed);
     };
     SdlFramePacing pacing{SDL_GetTicksNS(), 0, st.audio && machine.audio()};
+    u64 previous_s3_render_ns = 0;
     u64 title_timer = 0;
     SdlVoodooPresentation presentation;
     while (running()) {
@@ -1273,7 +1274,8 @@ int run_sdl_frontend(Machine& machine) {
         const u64 cycles_before = machine.cpu().state().cycles;
         const u64 instr_before = machine.cpu().instruction_count();
         perf().begin_frame();
-        const auto batch = run_sdl_guest_frames(pacing, service_events, running,
+        const auto batch = run_sdl_guest_frames(pacing, previous_s3_render_ns,
+            service_events, running,
             [&] { return console.paused(); },
             [&] {
                 auto* voodoo = machine.voodoo();
@@ -1299,10 +1301,14 @@ int run_sdl_frontend(Machine& machine) {
         auto* voodoo = machine.voodoo();
         const std::optional<u64> revision = voodoo && machine.active_video() == voodoo
             ? std::optional{voodoo->scanout_revision()} : std::nullopt;
+        u64 render_ns = 0;
         presentation.finish(revision, running(), [&] {
             // S3 may compose its image on demand. Keep its own profiler scope
             // outside the host video-out scope.
-            return render_frame(st, machine, console, machine.display_frame());
+            const u64 render_begin = SDL_GetTicksNS();
+            const bool rendered = render_frame(st, machine, console, machine.display_frame());
+            render_ns = SDL_GetTicksNS() - render_begin;
+            return rendered;
         });
         if (running()) {
             title_timer += sdl_frame_ns;
@@ -1329,7 +1335,8 @@ int run_sdl_frontend(Machine& machine) {
             }
             const u64 now = SDL_GetTicksNS();
             PerfScope scope(PerfNode::Idle);
-            if (const u64 delay = pace_sdl_frame(pacing, now, batch))
+            if (const u64 delay = pace_sdl_frame(pacing, now, batch, render_ns,
+                                                previous_s3_render_ns))
                 SDL_DelayNS(delay);
         }
         if (batch.frames_run > 0) {

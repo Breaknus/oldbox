@@ -915,6 +915,222 @@ TEST(s3_engine_solid_fill_and_blit) {
         }
 }
 
+namespace {
+
+struct Copy8 {
+    int stride = 640;
+    int sx = 5, sy = 12, dx = 25, dy = 15;
+    int width = 17, height = 4;
+    u16 cmd = 0xC0B1;
+    u32 src_mb = 0, dst_mb = 0;
+    bool legacy_bases = false;
+    int clip_l = 0, clip_t = 0, clip_r = 4095, clip_b = 4095;
+    u32 rd_mask = 0xFFFFFFFFu, wrt_mask = 0xFFFFFFFFu;
+    u16 misc = 0;
+    u8 key = 0;
+};
+
+// Reference SRCCOPY visits pixels in command order. Read from the *updated*
+// backing store so overlapping rows/columns can propagate previous writes.
+void check_copy8(const char* name, const Copy8& c) {
+    Fix f;
+    f.set_bar_windows();
+    f.linear_mode(8);
+    f.crtc(0x13, u8(c.stride / 8));
+    f.crtc(0x51, u8(((c.stride / 8) >> 8) << 4));
+    std::vector<u8> expected(f.s3.vram_size());
+    for (u32 i = 0; i < expected.size(); ++i) {
+        // Vary page, row and column so accidental aliases are visible.
+        expected[i] = u8((i >> 20) * 31u + (i >> 8) * 17u + i * 13u);
+        f.s3.write_vram8(i, expected[i]);
+    }
+
+    const int xstep = (c.cmd & 0x20) ? 1 : -1;
+    const int ystep = (c.cmd & 0x80) ? 1 : -1;
+    for (int j = 0; j < c.height; ++j) {
+        const int sy = c.sy + j * ystep, dy = c.dy + j * ystep;
+        for (int i = 0; i < c.width; ++i) {
+            const int sx = c.sx + i * xstep, dx = c.dx + i * xstep;
+            const bool inside = dx >= c.clip_l && dx <= c.clip_r &&
+                                dy >= c.clip_t && dy <= c.clip_b;
+            if (inside == bool(c.misc & 0x20)) continue;
+            const u32 src = c.src_mb * MB + u32(sy * c.stride + sx);
+            const u32 dst = c.dst_mb * MB + u32(dy * c.stride + dx);
+            const u8 color = sx >= 0 && sy >= 0 && src < expected.size()
+                           ? u8(expected[src] & c.rd_mask) : 0;
+            if (dst >= expected.size()) continue;
+            if ((c.misc & 0x100) && ((color == c.key) != bool(c.misc & 0x80))) continue;
+            expected[dst] = u8((expected[dst] & ~c.wrt_mask) | (color & c.wrt_mask));
+        }
+    }
+
+    f.bus.write32(0xF0008134, 0x00670007); // display memory, NEW
+    f.bus.write32(0xF0008128, c.wrt_mask);
+    f.bus.write32(0xF000812C, c.rd_mask);
+    f.bus.write32(0xF0008130, c.key);
+    f.bus.write32(0xF0008138, (u32(c.clip_l) << 16) | u32(c.clip_t));
+    f.bus.write32(0xF000813C, (u32(c.clip_r) << 16) | u32(c.clip_b));
+    const u32 base2 = c.legacy_bases ? 0 : (c.src_mb << 4) | c.dst_mb;
+    const u32 base1 = c.legacy_bases ? (c.src_mb << 2) | c.dst_mb : 0;
+    f.bus.write32(0xF0008140, (base2 << 16) | 0xA000u);
+    f.bus.write16(0xF0008144, u16(c.misc | base1));
+    const u32 source = (u32(c.sx) << 16) | u32(c.sy);
+    const u32 dest = (u32(c.dx) << 16) | u32(c.dy);
+    const u32 size = (u32(c.width - 1) << 16) | u32(c.height - 1);
+    f.bus.write32(0xF0008100, source);
+    f.bus.write32(0xF0008108, dest);
+    f.bus.write32(0xF0008148, size);
+    f.bus.write16(0xF0008118, c.cmd);
+    CHECK_EQ(f.bus.read32(0xF0008100), source);
+    CHECK_EQ(f.bus.read32(0xF0008108), dest);
+    CHECK_EQ(f.bus.read32(0xF0008148), size);
+    CHECK_EQ(f.bus.read16(0xF0009AE8) & 0x0400, 0x0400);
+    for (u32 i = 0; i < expected.size(); ++i) {
+        const u8 actual = f.s3.read_vram8(i);
+        if (actual != expected[i]) {
+            test::fail(__FILE__, __LINE__, std::format("{} at {:#x}: {} != {}",
+                                                       name, i, actual, expected[i]));
+            break;
+        }
+    }
+}
+
+} // namespace
+
+TEST(s3_engine_blit8_rows_and_bases) {
+    check_copy8("800x600", {.stride = 800, .sx = 0, .sy = 697, .dx = 0, .dy = 0,
+                            .width = 800, .height = 600, .clip_r = 799});
+    check_copy8("adjacent unaligned rows", {.sy = 12, .dx = 22, .dy = 12});
+    check_copy8("extended bases", {.stride = 1024, .src_mb = 2, .dst_mb = 1});
+    check_copy8("legacy bases", {.stride = 768, .src_mb = 1, .dst_mb = 3, .legacy_bases = true});
+    check_copy8("low-byte full masks", {.rd_mask = 0xFF, .wrt_mask = 0xFF});
+    check_copy8("clip edges inclusive", {.clip_l = 25, .clip_t = 15, .clip_r = 41, .clip_b = 18});
+}
+
+TEST(s3_engine_blit8_overlap_order) {
+    check_copy8("forward horizontal overlap", {.dx = 8, .dy = 12});
+    check_copy8("reverse-safe horizontal overlap", {.sx = 24, .dx = 27, .dy = 12, .cmd = 0xC091});
+    check_copy8("reverse horizontal propagation", {.sx = 27, .dx = 24, .dy = 12, .cmd = 0xC091});
+    check_copy8("forward row propagation", {.dx = 5, .dy = 13});
+    check_copy8("forward rows above", {.dx = 5, .dy = 11});
+    check_copy8("reverse rows below", {.dx = 5, .dy = 13, .cmd = 0xC031});
+    check_copy8("both axes reverse", {.sx = 26, .dx = 23, .dy = 11, .cmd = 0xC011});
+    check_copy8("rows alias across bases", {.stride = 512, .sy = 2047, .dx = 5, .dy = 0, .dst_mb = 1});
+    check_copy8("columns alias across bases", {.stride = 512, .sy = 2048, .dx = 8, .dy = 0, .dst_mb = 1});
+    check_copy8("identical physical range", {.stride = 512, .sy = 2048, .dx = 5, .dy = 0, .dst_mb = 1});
+    check_copy8("stride smaller than copy width", {.stride = 8, .sy = 1, .dx = 5, .dy = 4});
+}
+
+TEST(s3_engine_blit8_clip_masks_key_and_bounds) {
+    check_copy8("partial clip", {.clip_l = 27, .clip_t = 16, .clip_r = 38, .clip_b = 17});
+    check_copy8("inverted clip", {.clip_l = 27, .clip_t = 16, .clip_r = 38, .clip_b = 17, .misc = 0x20});
+    check_copy8("read mask", {.rd_mask = 0xF0});
+    check_copy8("write mask", {.wrt_mask = 0x0F});
+    // The source at (5,12) has colour 0x3F with the pattern above.
+    check_copy8("key excludes matches", {.misc = 0x100, .key = 0x3F});
+    check_copy8("key includes matches", {.misc = 0x180, .key = 0x3F});
+    check_copy8("source outside VRAM", {.stride = 2048, .sx = 2040, .sy = 1535, .src_mb = 1});
+    check_copy8("destination outside VRAM", {.stride = 2048, .dx = 2040, .dy = 1535, .dst_mb = 1});
+    check_copy8("last source byte", {.stride = 2048, .sx = 2040, .sy = 1535,
+                                    .width = 8, .height = 1, .src_mb = 1});
+    check_copy8("last destination byte", {.stride = 2048, .dx = 2040, .dy = 1535,
+                                         .width = 8, .height = 1, .dst_mb = 1});
+    check_copy8("negative coordinates", {.sx = 1, .sy = 1, .dx = 6, .dy = 1, .cmd = 0xC011});
+}
+
+TEST(s3_engine_blit8_keeps_pixel_stream) {
+    Fix f;
+    f.set_bar_windows();
+    f.linear_mode(8);
+    f.bus.write32(0xF0008120, 0xAA);            // background colour
+    f.bus.write32(0xF0008134, 0x00670007);      // fg from VRAM, bg constant
+    for (u32 x = 0; x < 8; ++x) f.s3.write_vram8(x, u8(0x10 + x));
+    f.ww(0xE2E8, 0xA53C);                      // 00111100, then 10100101
+    f.bus.write16(0xF0008140, 0xA080);          // stream selects foreground/background
+    f.bus.write32(0xF0008100, 0);
+    f.bus.write32(0xF0008108, 1);
+    f.bus.write32(0xF0008148, 2u << 16);        // consume only first three bits
+    f.bus.write16(0xF0008118, 0xC0B1);
+    CHECK_EQ(f.s3.read_vram8(640), 0xAA);
+    CHECK_EQ(f.s3.read_vram8(641), 0xAA);
+    CHECK_EQ(f.s3.read_vram8(642), 0x12);
+
+    f.bus.write16(0xF0008140, 0xA000);          // ordinary copy keeps partial byte
+    f.bus.write32(0xF0008108, 2);
+    f.bus.write32(0xF0008148, 7u << 16);
+    f.bus.write16(0xF0008118, 0xC0B1);
+    for (u32 x = 0; x < 8; ++x) CHECK_EQ(f.s3.read_vram8(1280 + x), 0x10 + x);
+
+    f.bus.write16(0xF0008140, 0xA080);
+    f.bus.write32(0xF0008108, 3);
+    f.bus.write16(0xF0008118, 0xC0B1);          // remaining 11100, then 101
+    const u8 want[] = {0x10, 0x11, 0x12, 0xAA, 0xAA, 0x15, 0xAA, 0x17};
+    for (u32 x = 0; x < 8; ++x) CHECK_EQ(f.s3.read_vram8(1920 + x), want[x]);
+}
+
+TEST(s3_engine_blit8_other_mixes) {
+    Fix f;
+    f.set_bar_windows();
+    f.linear_mode(8);
+    f.s3.write_vram8(0, 0xFF);
+    f.s3.write_vram8(1, 0x03);
+    f.s3.write_vram8(640, 0x12);
+    f.s3.write_vram8(641, 0x34);
+    f.bus.write32(0xF0008120, 0x55);
+    f.bus.write32(0xF0008124, 0xAA);
+    f.bus.write32(0xF0008100, 0);
+    f.bus.write32(0xF0008108, 1);
+    f.bus.write32(0xF0008148, 1u << 16);
+    f.bus.write32(0xF0008134, 0x00650007);      // display memory XOR dst
+    f.bus.write16(0xF0008118, 0xC0B1);
+    CHECK_EQ(f.s3.read_vram8(640), 0xED);
+    CHECK_EQ(f.s3.read_vram8(641), 0x37);
+    f.bus.write32(0xF0008134, 0x00270007);      // constant colour, NEW
+    f.bus.write16(0xF0008118, 0xC0B1);
+    CHECK_EQ(f.s3.read_vram8(640), 0xAA);
+    CHECK_EQ(f.s3.read_vram8(641), 0xAA);
+    f.bus.write32(0xF0008134, 0x00670007);      // display memory, NEW
+    f.bus.write16(0xF0008140, 0xA0C0);          // source selects foreground/background
+    f.bus.write16(0xF0008118, 0xC0B1);
+    CHECK_EQ(f.s3.read_vram8(640), 0xFF);
+    CHECK_EQ(f.s3.read_vram8(641), 0x55);
+}
+
+TEST(s3_engine_blit16_direct_copy) {
+    Fix f;
+    f.set_bar_windows();
+    f.linear_mode(16);
+    const u8 pixels[] = {0x12, 0x34, 0x56, 0x78};
+    for (u32 i = 0; i < 4; ++i) f.s3.write_vram8(2 + i, pixels[i]);
+    f.bus.write32(0xF0008134, 0x00670007);
+    f.bus.write32(0xF0008100, 1u << 16);
+    f.bus.write32(0xF0008108, (3u << 16) | 1);
+    f.bus.write32(0xF0008148, 1u << 16);
+    f.bus.write16(0xF0008118, 0xC0B1);
+    for (u32 i = 0; i < 4; ++i) CHECK_EQ(f.s3.read_vram8(1286 + i), pixels[i]);
+}
+
+TEST(s3_engine_blit8_updates_frame) {
+    Fix f;
+    f.set_bar_windows();
+    f.linear_mode(8);
+    f.dac(1, 63, 0, 0);
+    f.dac(2, 0, 63, 0);
+    f.s3.write_vram8(MB + 5, 1);
+    f.s3.write_vram8(MB + 6, 2);
+    f.bus.write32(0xF0008134, 0x00670007);
+    f.bus.write32(0xF0008140, 0x0010A000);      // source base 1 MiB
+    f.bus.write32(0xF0008100, 5u << 16);
+    f.bus.write32(0xF0008108, (7u << 16) | 1);
+    f.bus.write32(0xF0008148, 1u << 16);
+    const VideoFrame before = f.s3.frame();      // clear dirty flag before blit
+    CHECK_EQ(before.pixels[before.stride + 7], 0u);
+    f.bus.write16(0xF0008118, 0xC0B1);
+    const VideoFrame after = f.s3.frame();       // no tick needed to see new pixels
+    CHECK_EQ(after.pixels[after.stride + 7], 0x00FF0000u);
+    CHECK_EQ(after.pixels[after.stride + 8], 0x0000FF00u);
+}
+
 TEST(s3_engine_lines_and_short_stroke) {
     Fix f;
     f.set_bar_windows();
