@@ -39,8 +39,8 @@ RESET# процессора; PIIX4 (CF9h, порт 92h FAST_INIT, RCIN# от 804
 | LINT1/NMI | `pulse_nmi()` | NMI-логика PIIX4E (`set_nmi_callback`, фронт SERR#/IOCHK#) | Фиксация фронта, доставка вектора 2 |
 | SMI# | `assert_smi()` | `set_smi_callback` (в т.ч. USB-контроллер PIIX4E) | Фиксация, вход в SMM на границе инструкции |
 | INTA-циклы | `set_inta_cycle(IntaCycle)` | Хост-шина → PIIX4E → PIC | Два INTA-цикла, PIC отдаёт вектор |
-| INIT# | `assert_init()` | ResetFn PIIX4E (FAST_INIT, RCIN#) | Фиксация в `CpuState.init_pending`; машинный цикл выполняет `Machine::init()` в безопасной точке |
-| RESET# | `assert_reset()` | ResetFn PIIX4E (CF9h RCPU), супервизор/кнопка | Фиксация в `CpuState.reset_pending`; `Machine::hard_reset()` (на плате RESET# сбрасывает и чипсет) |
+| INIT# | `assert_init()` | ResetFn PIIX4E (FAST_INIT, RCIN#, CF9h RCPU при SRST=0) | Фиксация в `CpuState.init_pending`; машинный цикл выполняет `Machine::init()` в безопасной точке |
+| RESET# | `assert_reset()` | ResetFn PIIX4E (CF9h RCPU при SRST=1), супервизор/кнопка | Фиксация в `CpuState.reset_pending`; `Machine::hard_reset()` (на плате RESET# сбрасывает и чипсет) |
 | A20M# | `drive_a20m(bool)` | Гейт PIIX4E (порт 92h FAST_A20 + 8042 A20GATE) через `set_a20m_callback` | Маска бита 20 адресов процессора; шинные мастера (DMA) не гейтятся — как на плате |
 | STPCLK# | `drive_stpclk(bool)` | Не подключён на плате-референсе (зарезервирован PIIX4E throttle) | Stop-Grant: ядро стоит, SMI#/NMI/INTR распознаются |
 | FLUSH# | `assert_flush()` | Не подключён (не активен) | Запись назад + инвалидация кэшей → в модели полная очистка TLB |
@@ -51,6 +51,14 @@ RESET# процессора; PIIX4 (CF9h, порт 92h FAST_INIT, RCIN# от 804
 Состояние пинов (`a20m`, `ignne`, `stpclk`, latch-и INIT#/RESET#) хранится в
 `CpuState` и попадает в save-state; уровни входов переживают `reset()`
 (RESET# сбрасывает ядро, а не разъём), latch-и потребляются сбросом.
+
+При обработке INIT# или RESET# в `run_frame()` и `run_slice()` машина
+сначала передаёт устройствам такты с последнего обновления, включая команду,
+вызвавшую сброс. Счётчики CPU обнуляются, а до конца вызова остаются только
+неизрасходованные такты. Если последняя команда исчерпала или превысила
+бюджет, сброс завершается, а код по вектору сброса начнёт выполняться при
+следующем вызове. В `run_instructions()` тот же принцип действует для числа
+команд. Этот режим отладчика по-прежнему не продвигает время устройств.
 
 ## A20M# и выборка BIOS после сброса
 

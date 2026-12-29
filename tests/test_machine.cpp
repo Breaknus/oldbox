@@ -1,9 +1,11 @@
 #include "tests/test.hpp"
 #include "console.hpp"
+#include "hdd_format.hpp"
 #include "machine.hpp"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <format>
 #include <iterator>
 #include <string>
 
@@ -49,7 +51,134 @@ Machine machine_with_test_bios(const std::vector<u8>& image) {
     return Machine(cfg);
 }
 
+struct ResetRom {
+    const std::filesystem::path path = std::filesystem::path("temp") /
+        std::format("reset-{}.bin", std::chrono::steady_clock::now().time_since_epoch().count());
+
+    explicit ResetRom(u8 request = 0) {
+        std::vector<u8> rom(0x40000, 0xff); // W29C020
+        if (!request) {
+            rom[0x3fff0] = 0xfa; // CLI
+            rom[0x3fff1] = 0xf4; // HLT
+        } else {
+            // The DRAM countdown bounds the number of resets even with a
+            // broken scheduler. After that, spin without HLT for debugger steps.
+            rom[0x3fff0] = 0xeb;
+            rom[0x3fff1] = 0xce; // JMP FFC0
+            const u8 code[] = {
+                0xfe, 0x0e, 0x00, 0x02, // DEC byte [0200]
+                0x78, 0x0e,             // JS spin
+                0xb9, 0x00, 0x01,       // MOV CX,256
+                0xe2, 0xfe,             // LOOP $ (cross a 512-cycle device tick)
+                0xba, 0xf9, 0x0c,       // MOV DX,CF9h
+                0xb0, 0x00, 0xee,       // MOV AL,0 / OUT DX,AL (rearm RCPU)
+                0xb0, request, 0xee,    // MOV AL,request / OUT DX,AL
+                0xeb, 0xfe,             // spin: JMP $
+            };
+            std::copy(std::begin(code), std::end(code), rom.begin() + 0x3ffc0);
+        }
+        std::filesystem::create_directories(path.parent_path());
+        write_file(path.string(), rom);
+    }
+
+    ~ResetRom() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+
+    SystemConfig config() const {
+        SystemConfig cfg;
+        cfg.firmware.bios_path = path.string();
+        cfg.headless = cfg.no_sdl_audio = cfg.no_jit = true;
+        cfg.audio.enabled = cfg.video.voodoo_enabled = false;
+        cfg.memory.size_mb = 16;
+        cfg.sched_mhz = 1; // one scheduler cycle per microsecond
+        return cfg;
+    }
+
+    // From the vector through the second OUT, including both I/O costs.
+    static constexpr u64 instructions = 256 + 9;
+    static constexpr u64 cycles = instructions * 2 + 2 * 24;
+};
+
 } // namespace
+
+TEST(machine_reset_budget_frame_and_slice_ignore_prior_uptime) {
+    ResetRom rom;
+    for (u8 request : {0x04, 0x06}) {
+        for (bool frame : {false, true}) {
+            for (int warmup : {1, 4}) {
+                Machine m(rom.config());
+                m.bus().io_write8(0x92, 0x02); // FAST_A20
+                for (int i = 0; i < warmup; ++i) m.run_frame();
+                CHECK(m.cpu().state().halted);
+                CHECK_EQ(m.cpu().state().cycles, warmup * (1'000'000 / 60));
+                m.bus().write8(0x200000, 0xa5);
+                m.set_cmos(0x30, 0x5a);
+                m.bus().io_write8(0xcf9, request);
+                if (frame) m.run_frame();
+                else m.run_slice(0.001);
+                // One halted cycle elapses before the latched pin is serviced.
+                CHECK_EQ(m.cpu().state().cycles, (frame ? 1'000'000 / 60 : 1000) - 1);
+                CHECK(m.cpu().state().halted);
+                CHECK_EQ(m.bus().read8(0x200000), 0xa5u);
+                CHECK_EQ(m.cmos(0x30), 0x5au);
+            }
+        }
+    }
+}
+
+TEST(machine_reset_budget_guest_out_charges_devices_and_remaining_cycles) {
+    for (u8 request : {0x04, 0x06}) {
+        ResetRom rom(request);
+        // End just inside the second OUT, exactly on it, or in the final spin.
+        constexpr u64 two_resets = 2 * ResetRom::cycles;
+        for (u64 budget : {two_resets - 1, two_resets, two_resets + 16}) {
+            Machine m(rom.config());
+            m.bus().io_write8(0x92, 0x02);
+            m.bus().write8(0x200, 2);
+            const u64 elapsed = std::max(two_resets, budget);
+            const u64 after = elapsed - two_resets;
+            // The RTC survives both pin types. Put its next update exactly
+            // one cycle beyond the expected elapsed time to detect lost or
+            // double-counted tick batches on either side of a reset.
+            auto& rtc = m.piix4().rtc();
+            rtc.set_cmos(0, 0);
+            rtc.tick(1'000'000 - elapsed - 1);
+            m.run_slice((double(budget) + 0.5) / 1'000'000);
+            CHECK_EQ(m.cpu().state().cycles, after);
+            CHECK_EQ(rtc.cmos(0), 0u);
+            rtc.tick(1);
+            CHECK_EQ(rtc.cmos(0), 1u);
+            // PCIRST# clears the PIT, INIT leaves it counting.
+            const u64 pit_cycles = request == 0x06 ? after : elapsed;
+            CHECK_EQ(m.piix4().pit().channel_ticks(0), pit_cycles * 1'193'182 / 1'000'000);
+            m.run_slice(0.000016);
+            CHECK_EQ(m.cpu().state().cycles, after + 16);
+            CHECK_EQ(m.bus().read8(0x200), 0xffu);
+        }
+    }
+}
+
+TEST(machine_reset_budget_debugger_counts_instructions_across_repeated_resets) {
+    for (u8 request : {0x04, 0x06}) {
+        ResetRom rom(request);
+        for (u64 tail : {0, 8}) {
+            Machine m(rom.config());
+            m.bus().io_write8(0x92, 0x02);
+            m.bus().write8(0x200, 2);
+            m.run_instructions(100);
+            CHECK_EQ(m.cpu().instruction_count(), 100u);
+            m.run_instructions(2 * ResetRom::instructions - 100 + tail);
+            CHECK_EQ(m.cpu().instruction_count(), tail);
+            CHECK_EQ(m.cpu().state().cycles, 2 * tail);
+            m.run_instructions(8);
+            CHECK_EQ(m.cpu().instruction_count(), tail + 8);
+            CHECK_EQ(m.bus().read8(0x200), 0xffu);
+            CHECK_EQ(m.piix4().pit().channel_ticks(0), 0u);
+        }
+    }
+}
 
 // End-to-end firmware test: the reference Award image boots the FreeDOS floppy
 // and the shell reaches its command prompt.  This is the regression that caught
@@ -175,6 +304,132 @@ TEST(machine_high_bios_alias_shares_flash_and_respects_pam) {
     CHECK_EQ(bus.read8(0xffff0000u), 0xdau);
     CHECK_EQ(bus.read8_raw(0xffff0000u), 0xdau);
     CHECK(!machine.flash()->dirty());
+}
+
+namespace {
+
+// Types into the guest through the emulated keyboard controller.  Covers
+// what the boot-path tests need: letters, digits, space, colon and Enter.
+void type_into_machine(Machine& machine, const char* text) {
+    for (const char* p = text; *p; ++p) {
+        const char c = *p;
+        int sdl = -1;
+        bool shift = false;
+        if (c >= 'a' && c <= 'z') sdl = 4 + (c - 'a');
+        else if (c >= '0' && c <= '9') sdl = 30 + (c - '0');
+        else if (c == ' ') sdl = 44;
+        else if (c == '\r') sdl = 40;
+        else if (c == ':') { sdl = 51; shift = true; }
+        else if (c == '.') sdl = 55;
+        if (sdl < 0) continue;
+        if (shift) machine.key_event(225, true);
+        machine.key_event(sdl, true);
+        machine.run_slice(0.03);
+        machine.key_event(sdl, false);
+        machine.run_slice(0.03);
+        if (shift) machine.key_event(225, false);
+        machine.run_slice(0.02);
+    }
+}
+
+std::string make_formatted_hdd(const char* tag) {
+    std::string error;
+    static int counter = 0;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              std::format("oldbox_fmt_{}_{}_{}.img", tag, stamp, ++counter))
+                                 .string();
+    if (!create_formatted_hdd(path, 64ull << 20, error)) {
+        oldbox::test::fail(__FILE__, __LINE__, "create_formatted_hdd failed: " + error);
+        return {};
+    }
+    return path;
+}
+
+void drop_file(const std::string& path) {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+} // namespace
+
+// End-to-end formatter test: a freshly created launcher image already
+// carries the on-disk state a guest FDISK + FORMAT C: pass leaves behind,
+// so FreeDOS mounts C: as an empty FAT volume straight away.
+TEST(formatted_hdd_mounts_as_empty_fat32_in_freedos) {
+    const std::string bios = find_asset("assets/bios/EP-ZXA.bin");
+    const std::string floppy = find_asset("assets/floppy/freedos1440.img");
+    const std::string vga = find_asset("assets/vga/S3Trio64_1_14-04.bin");
+    if (bios.empty() || floppy.empty() || vga.empty()) {
+        std::printf("[ SKIP ] formatted HDD integration: firmware/floppy assets missing\n");
+        return;
+    }
+    const std::string hdd = make_formatted_hdd("freedos");
+    if (hdd.empty()) return;
+
+    SystemConfig cfg;
+    cfg.firmware.bios_path = bios;
+    cfg.firmware.vga_bios_path = vga;
+    cfg.storage.floppy_path = floppy;
+    cfg.storage.hdd_path = hdd;
+    cfg.headless = true;
+    cfg.no_sdl_audio = true;
+    cfg.audio.enabled = false;
+    cfg.video.voodoo_enabled = false;
+
+    Machine machine(cfg);
+    // Full Award POST, IDE detect with the new disk and floppy boot, as in
+    // the reference FreeDOS test above.
+    machine.run_slice(40.0);
+    if (screen_text(machine).find("A:\\>") == std::string::npos) {
+        drop_file(hdd);
+        std::printf("[ SKIP ] formatted HDD integration: no A:\\> prompt (installer floppy)\n");
+        return;
+    }
+
+    type_into_machine(machine, "c:\r"); // switch to the new drive
+    machine.run_slice(3.0);
+    type_into_machine(machine, "dir\r");
+    machine.run_slice(6.0);
+    const std::string text = screen_text(machine);
+    drop_file(hdd);
+    // FreeCOM reads our boot sector (label + serial) and lists an empty
+    // root: the disk is formatted, not blank.
+    if (text.find("Volume in drive C has no label") == std::string::npos ||
+        text.find("File not found") == std::string::npos) {
+        oldbox::test::fail(__FILE__, __LINE__, "FreeDOS did not see the formatted C:\n" + text);
+    }
+}
+
+// The boot code written by the formatter is real machine code: with no
+// other boot device the Award INT 19h loads our MBR, the MBR loads the
+// volume boot sector by CHS and both stubs report that the disk has no OS.
+TEST(formatted_hdd_boots_to_not_bootable_message) {
+    const std::string bios = find_asset("assets/bios/EP-ZXA.bin");
+    const std::string vga = find_asset("assets/vga/S3Trio64_1_14-04.bin");
+    if (bios.empty() || vga.empty()) {
+        std::printf("[ SKIP ] formatted HDD boot integration: firmware assets missing\n");
+        return;
+    }
+    const std::string hdd = make_formatted_hdd("boot");
+    if (hdd.empty()) return;
+
+    SystemConfig cfg;
+    cfg.firmware.bios_path = bios;
+    cfg.firmware.vga_bios_path = vga;
+    cfg.storage.hdd_path = hdd;
+    cfg.headless = true;
+    cfg.no_sdl_audio = true;
+    cfg.audio.enabled = false;
+    cfg.video.voodoo_enabled = false;
+
+    Machine machine(cfg);
+    machine.run_slice(42.0);
+    const std::string text = screen_text(machine);
+    drop_file(hdd);
+    if (text.find("no operating system") == std::string::npos) {
+        oldbox::test::fail(__FILE__, __LINE__, "formatter stubs did not report a non-bootable disk\n" + text);
+    }
 }
 
 TEST(machine_hard_reset_preserves_dram_and_cmos) {
@@ -680,6 +935,53 @@ TEST(machine_scheduler_clock_option_parses) {
     char b2[] = "32";
     char* slow[] = {a0, b1, b2};
     CHECK_EQ(parse_command_line(3, slow).config.sched_mhz, 32u);
+}
+
+TEST(machine_scheduler_clock_changes_live_and_keeps_time_continuous) {
+    ResetRom rom;
+    SystemConfig cfg = rom.config();
+    cfg.sched_mhz = 1; // one cycle per microsecond
+    Machine m(cfg);
+    m.bus().io_write8(0x92, 0x02); // FAST_A20
+    m.run_slice(0.5);
+    CHECK_EQ(m.cpu().state().cycles, u64(500'000));
+    const double t0 = m.emulated_seconds();
+    CHECK(std::abs(t0 - 0.5) < 1e-6);
+    const u64 irq_before = m.piix4().pit().irq0_count();
+
+    m.set_sched_mhz(4);
+    CHECK_EQ(m.sched_mhz(), 4u);
+    CHECK_EQ(m.cpu().mhz(), 4u);
+    CHECK_EQ(m.cpu().state().cycles, u64(500'000)); // the clock does not move cycles
+    CHECK(std::abs(m.emulated_seconds() - t0) < 1e-6);
+
+    // Another half second at the new clock is 2,000,000 cycles.
+    m.run_slice(0.5);
+    CHECK_EQ(m.cpu().state().cycles, u64(2'500'000));
+    CHECK(std::abs(m.emulated_seconds() - 1.0) < 1e-5);
+
+    // The PIT converts cycles to time with the new clock, so the second
+    // emulated half second produces the same ~9 IRQ0 pulses as the first.
+    const u64 delta_irq = m.piix4().pit().irq0_count() - irq_before;
+    CHECK(delta_irq >= 8 && delta_irq <= 10);
+
+    // Frame pacing follows the new scheduler clock.
+    const u64 before_frame = m.cpu().state().cycles;
+    m.run_frame();
+    CHECK_EQ(m.cpu().state().cycles - before_frame, u64(4'000'000 / 60));
+    CHECK(std::abs(m.emulated_seconds() - (1.0 + double(4'000'000 / 60) / 4'000'000.0)) < 1e-5);
+
+    // Values outside the documented range are rejected and change nothing.
+    for (const u32 bad : {0u, 1025u, 1'000'000u}) {
+        bool threw = false;
+        try {
+            m.set_sched_mhz(bad);
+        } catch (const Error&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    CHECK_EQ(m.sched_mhz(), 4u);
 }
 
 TEST(press_key_combo_sends_modifiers_down_then_up) {
