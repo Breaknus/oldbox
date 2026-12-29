@@ -55,6 +55,17 @@ inline uint8x16_t expand_rgb565_taps(const std::array<u16, 4>& packed) {
     return interleave_texture_channels(vsri_n_u8(br, br, 5), vsri_n_u8(ga, ga, 6));
 }
 
+inline uint8x16_t expand_argb1555_taps(const std::array<u16, 4>& packed) {
+    const auto taps = vld1_u16(packed.data());
+    // Put each color in the high five bits of its byte. Replicating the
+    // high bits below also preserves the all-zero or all-one alpha byte.
+    const auto br = vsli_n_u16(vshl_n_u16(taps, 3), vshr_n_u16(taps, 7), 8);
+    const auto alpha = vcltz_s16(vreinterpret_s16_u16(taps));
+    const auto ga = vsli_n_u16(vshr_n_u16(taps, 2), alpha, 8);
+    const auto bgra = interleave_texture_channels(vreinterpret_u8_u16(br), vreinterpret_u8_u16(ga));
+    return vsriq_n_u8(bgra, bgra, 5);
+}
+
 inline uint8x16_t expand_argb4444_taps(const std::array<u16, 4>& packed) {
     const auto bytes = vreinterpret_u8_u16(vld1_u16(packed.data()));
     const auto br = vand_u8(bytes, vdup_n_u8(0x0f));
@@ -94,6 +105,16 @@ inline __m128i expand_rgb565_taps(const std::array<u16, 4>& packed) {
     const auto br8 = _mm_or_si128(br, _mm_and_si128(_mm_srli_epi16(br, 5), _mm_set1_epi16(0x0707)));
     const auto ga8 = _mm_or_si128(ga, _mm_and_si128(_mm_srli_epi16(ga, 6), _mm_set1_epi16(0x0303)));
     return _mm_unpacklo_epi8(br8, ga8);
+}
+
+inline __m128i expand_argb1555_taps(const std::array<u16, 4>& packed) {
+    const auto taps = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(packed.data()));
+    const auto blue = _mm_and_si128(_mm_slli_epi16(taps, 3), _mm_set1_epi16(0x00f8));
+    const auto red = _mm_and_si128(_mm_slli_epi16(taps, 1), _mm_set1_epi16(-2048)); // 0xf800
+    const auto green = _mm_and_si128(_mm_srli_epi16(taps, 2), _mm_set1_epi16(0x00f8));
+    const auto alpha = _mm_slli_epi16(_mm_srai_epi16(taps, 15), 8);
+    const auto bgra = _mm_unpacklo_epi8(_mm_or_si128(blue, red), _mm_or_si128(green, alpha));
+    return _mm_or_si128(bgra, _mm_and_si128(_mm_srli_epi16(bgra, 5), _mm_set1_epi16(0x0707)));
 }
 
 inline __m128i expand_argb4444_taps(const std::array<u16, 4>& packed) {

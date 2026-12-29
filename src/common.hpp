@@ -53,6 +53,15 @@ void logf(LogLevel level, std::string_view component, std::format_string<Args...
 
 struct Error : std::runtime_error { using std::runtime_error::runtime_error; };
 
+// A sub-tick accumulator (cycles*1000 mod cpu_mhz) counts in 1/cpu_mhz units
+// of its time base.  When the scheduler clock changes, rescale the remainder
+// so the elapsed-time phase of the device stays continuous.
+[[nodiscard]] inline u64 rescale_clock_remainder(u64 remainder, u32 old_mhz, u32 new_mhz) {
+    if (!old_mhz || !new_mhz || old_mhz == new_mhz) return remainder;
+    const u64 scaled = (remainder * u64(new_mhz)) / u64(old_mhz);
+    return scaled < new_mhz ? scaled : u64(new_mhz) - 1;
+}
+
 std::vector<u8> read_file(const std::string& path);
 void write_file(const std::string& path, std::span<const u8> data);
 std::string hex(u64 value, unsigned digits = 0);

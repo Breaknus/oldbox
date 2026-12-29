@@ -39,7 +39,7 @@ public:
     explicit Uhci(Bus& bus, u32 cpu_mhz = 48);
     void reset();
     void tick(u64 cpu_cycles);
-    void set_cpu_mhz(u32 mhz) { cpu_mhz_ = mhz ? mhz : 1; }
+    void set_cpu_mhz(u32 mhz);
 
     void set_irq_callback(IrqFn fn) { irq_ = std::move(fn); update_irq(); }
     void set_smi_callback(SmiFn fn) { smi_ = std::move(fn); }
